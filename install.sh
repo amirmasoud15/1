@@ -1,68 +1,62 @@
 #!/usr/bin/env bash
-# Simorgh portable installer — works on ANY Linux distro with Python 3.10+.
-# No package manager, no root required. Installs into ~/.local.
+# Simorgh installer — builds the single Rust binary and installs it.
+# Simorgh has ZERO external crate dependencies: once Rust is installed, the
+# build is fully offline (nothing is downloaded from crates.io).
 set -euo pipefail
 
-APP=simorgh
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
-LIBDIR="$PREFIX/lib/$APP"
-BINDIR="$PREFIX/bin"
-APPSDIR="$PREFIX/share/applications"
+BIN_DIR="$PREFIX/bin"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "🦅 Simorgh installer"
+echo "==> Simorgh installer (Rust, no Wine)"
 
-# --- check python -----------------------------------------------------------
-PY=""
-for cand in python3 python3.12 python3.11 python3.10; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)'; then
-      PY="$cand"; break
-    fi
-  fi
-done
-if [ -z "$PY" ]; then
-  echo "✖ Python 3.10+ is required. Install it with your distro's package manager." >&2
-  exit 1
+# 1. Locate cargo/rustc.
+if ! command -v cargo >/dev/null 2>&1; then
+    cat >&2 <<'MSG'
+error: cargo (Rust) was not found.
+
+Simorgh is written in Rust and needs the Rust toolchain to build. Install it
+once (any distro), then re-run this script:
+
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+    source "$HOME/.cargo/env"
+
+Or use your distro's package, e.g.:
+    Debian/Ubuntu:  sudo apt install cargo rustc
+    Fedora:         sudo dnf install cargo rustc
+    Arch:           sudo pacman -S rust
+
+No other dependencies are required — Simorgh uses only the Rust standard
+library, so the build itself is fully offline.
+MSG
+    exit 1
 fi
-echo "  python : $($PY --version)"
 
-# --- copy files -------------------------------------------------------------
-mkdir -p "$LIBDIR" "$BINDIR" "$APPSDIR"
-rm -rf "$LIBDIR/simorgh"
-cp -r "$SRC/simorgh" "$LIBDIR/simorgh"
-cp "$SRC/bin/simorgh" "$BINDIR/simorgh"
-chmod +x "$BINDIR/simorgh"
+echo "==> Using $(cargo --version)"
 
-# --- desktop entry ----------------------------------------------------------
-cat > "$APPSDIR/simorgh.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Simorgh
-Name[fa]=سیمرغ
-Comment=Run Windows games on Linux — clean & fast
-Comment[fa]=اجرای بازی‌های ویندوزی روی لینوکس — تمیز و سریع
-Exec=$BINDIR/simorgh ui
-Icon=applications-games
-Terminal=false
-Categories=Game;
-StartupNotify=true
-EOF
+# 2. Build the release binary (offline: no crates to fetch).
+cd "$SCRIPT_DIR"
+echo "==> Building (cargo build --release)…"
+cargo build --release --offline 2>/dev/null || cargo build --release
 
-# --- initialize (fail loudly if the installed launcher is broken) -----------
-"$BINDIR/simorgh" init
+# 3. Install.
+mkdir -p "$BIN_DIR"
+install -m 0755 "$SCRIPT_DIR/target/release/simorgh" "$BIN_DIR/simorgh"
+echo "==> Installed: $BIN_DIR/simorgh"
 
-echo
-echo "✔ Installed to $LIBDIR"
-echo "✔ Command : $BINDIR/simorgh"
-case ":$PATH:" in
-  *":$BINDIR:"*) ;;
-  *) echo "⚠ Add $BINDIR to your PATH:  export PATH=\"$BINDIR:\$PATH\"" ;;
-esac
-echo
-echo "Next steps:"
-echo "  simorgh doctor                 # check your system"
-echo "  simorgh runtime install proton-ge   # x86_64: best default runtime"
-echo "  simorgh add \"My Game\" /path/to/game.exe"
-echo "  simorgh run my-game"
-echo "  simorgh ui                     # web dashboard"
+# 4. Verify with the built-in self-tests.
+echo "==> Running self-tests…"
+"$BIN_DIR/simorgh" selftest
+
+cat <<MSG
+
+Done. Make sure '$BIN_DIR' is on your PATH, then try:
+    simorgh doctor
+    simorgh info path/to/program.exe
+    simorgh run  path/to/program.exe --echo
+
+Note: Simorgh is a from-scratch interpreter core. It runs x64 Windows PE
+programs that use the implemented Win32 API subset. Full Windows parity
+(GUI, DirectX, the complete NT syscall surface) is a large ongoing effort —
+see README.md for the honest scope and roadmap.
+MSG

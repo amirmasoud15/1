@@ -1,0 +1,378 @@
+//! Built-in self-tests: hand-encoded x86-64 programs plus a synthetic PE builder.
+//!
+//! These mirror the verification harness exactly and are used by BOTH
+//! `simorgh selftest` and the integration test-suite, so the shipped binary can
+//! prove its own correctness on the user's machine with no external tooling.
+
+use crate::cpu::{Cpu, RSP};
+use crate::memory::GuestMemory;
+use crate::win32::{self, THUNK_BASE};
+
+const CODE: u64 = 0x10000;
+const MSG: u64 = 0x11000;
+const WF: u64 = THUNK_BASE;          // WriteFile
+const EP: u64 = THUNK_BASE + 16;     // ExitProcess
+
+pub struct TestResult {
+    pub name: &'static str,
+    pub passed: bool,
+    pub detail: String,
+}
+
+fn base_cpu() -> Cpu {
+    let mut cpu = Cpu::new(GuestMemory::new());
+    win32::register_builtins(&mut cpu);
+    cpu.r[RSP] = 0x800000;
+    cpu
+}
+
+fn imm32(v: u32) -> [u8; 4] { v.to_le_bytes() }
+fn imm64(v: u64) -> [u8; 8] { v.to_le_bytes() }
+
+/// mov rax, EP ; call rax ; hlt  — exit with ECX already set.
+fn exit_via_thunk(code: &mut Vec<u8>) {
+    code.push(0x48); code.push(0xB8); code.extend_from_slice(&imm64(EP));
+    code.push(0xFF); code.push(0xD0);
+    code.push(0xF4);
+}
+
+// ---- test 1: sum 1..10 = 55 (loop / CMP / Jcc) ----
+fn arith() -> (bool, String) {
+    let mut c = Vec::new();
+    c.extend_from_slice(&[0x31, 0xC0]);                 // xor eax,eax
+    c.push(0xB9); c.extend_from_slice(&imm32(1));       // mov ecx,1
+    let loop_pos = c.len();
+    c.extend_from_slice(&[0x01, 0xC8]);                 // add eax,ecx
+    c.extend_from_slice(&[0xFF, 0xC1]);                 // inc ecx
+    c.extend_from_slice(&[0x83, 0xF9, 0x0B]);           // cmp ecx,11
+    let rel = loop_pos as i64 - (c.len() as i64 + 2);
+    c.push(0x75); c.push(rel as u8);                    // jne loop
+    c.extend_from_slice(&[0x89, 0xC1]);                 // mov ecx,eax
+    exit_via_thunk(&mut c);
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.exit_code == Some(55) => (true, "sum 1..10 = 55".into()),
+        Ok(_) => (false, format!("exit={:?}", cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 2: hello via WriteFile thunk (LEA rip-relative, MOV imm64, CALL) ----
+fn hello() -> (bool, String) {
+    let msg = b"Hello from Simorgh!\n";
+    let mut c = Vec::new();
+    c.extend_from_slice(&[0x48, 0xC7, 0xC1]); c.extend_from_slice(&imm32(-11i32 as u32)); // mov rcx,-11
+    let lea = c.len();
+    c.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx,[rip+msg]
+    c.push(0x49); c.push(0xB8); c.extend_from_slice(&imm64(msg.len() as u64)); // mov r8,len
+    c.extend_from_slice(&[0x4D, 0x31, 0xC9]);             // xor r9,r9
+    c.push(0x48); c.push(0xB8); c.extend_from_slice(&imm64(WF)); c.extend_from_slice(&[0xFF, 0xD0]); // call WriteFile
+    c.extend_from_slice(&[0x31, 0xC9]);                   // xor ecx,ecx
+    exit_via_thunk(&mut c);
+    let disp = MSG as i64 - (CODE as i64 + lea as i64 + 7);
+    c[lea + 3..lea + 7].copy_from_slice(&imm32(disp as u32));
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.mem.write(MSG, msg); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.output == msg && cpu.exit_code == Some(0) =>
+            (true, "WriteFile thunk + ExitProcess".into()),
+        Ok(_) => (false, format!("output={:?} exit={:?}", cpu.output, cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 3: 5! = 120 (CALL/RET/IMUL/Jcc) ----
+fn factorial() -> (bool, String) {
+    let mut c = Vec::new();
+    c.push(0xB9); c.extend_from_slice(&imm32(5));         // mov ecx,5
+    let call_pos = c.len();
+    c.push(0xE8); c.extend_from_slice(&[0, 0, 0, 0]);     // call fact
+    c.extend_from_slice(&[0x89, 0xC1]);                   // mov ecx,eax
+    exit_via_thunk(&mut c);
+    let fact_pos = c.len();
+    c.push(0xB8); c.extend_from_slice(&imm32(1));         // mov eax,1
+    c.extend_from_slice(&[0x83, 0xF9, 0x01]);             // cmp ecx,1
+    let jle = c.len(); c.extend_from_slice(&[0x7E, 0x00]);// jle done
+    let loop_pos = c.len();
+    c.extend_from_slice(&[0x0F, 0xAF, 0xC1]);             // imul eax,ecx
+    c.extend_from_slice(&[0xFF, 0xC9]);                   // dec ecx
+    c.extend_from_slice(&[0x83, 0xF9, 0x01]);             // cmp ecx,1
+    let rel = loop_pos as i64 - (c.len() as i64 + 2);
+    c.push(0x7F); c.push(rel as u8);                      // jg loop
+    let done = c.len(); c.push(0xC3);                     // ret
+    c[jle + 1] = (done as i64 - (jle as i64 + 2)) as u8;
+    c[call_pos + 1..call_pos + 5].copy_from_slice(&imm32((fact_pos as i64 - (call_pos as i64 + 5)) as u32));
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.exit_code == Some(120) => (true, "5! = 120 (CALL/RET/IMUL/Jcc)".into()),
+        Ok(_) => (false, format!("exit={:?}", cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 4: syscall bridge write + exit ----
+fn syscall_bridge() -> (bool, String) {
+    let msg = b"syscall bridge OK\n";
+    let mut c = Vec::new();
+    c.push(0xB8); c.extend_from_slice(&imm32(1));         // mov eax,1 (write)
+    c.push(0xBF); c.extend_from_slice(&imm32(-11i32 as u32)); // mov edi,-11
+    let lea = c.len();
+    c.extend_from_slice(&[0x48, 0x8D, 0x35, 0, 0, 0, 0]); // lea rsi,[rip+msg]
+    c.push(0xBA); c.extend_from_slice(&imm32(msg.len() as u32)); // mov edx,len
+    c.extend_from_slice(&[0x0F, 0x05]);                   // syscall
+    c.push(0xB8); c.extend_from_slice(&imm32(2));         // mov eax,2 (exit)
+    c.extend_from_slice(&[0x31, 0xFF]);                   // xor edi,edi
+    c.extend_from_slice(&[0x0F, 0x05]);                   // syscall
+    let disp = MSG as i64 - (CODE as i64 + lea as i64 + 7);
+    c[lea + 3..lea + 7].copy_from_slice(&imm32(disp as u32));
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.mem.write(MSG, msg); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.output == msg && cpu.exit_code == Some(0) =>
+            (true, "syscall write+exit".into()),
+        Ok(_) => (false, format!("output={:?} exit={:?}", cpu.output, cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 5: extended CPU (shifts/SETcc/MOVZX/DIV/NEG/IMUL-imm8/PUSH/POP) ----
+fn cpu_extended() -> (bool, String) {
+    let mut c = Vec::new();
+    c.push(0xB8); c.extend_from_slice(&imm32(1));         // mov eax,1
+    c.extend_from_slice(&[0xC1, 0xE0, 0x04]);             // shl eax,4 -> 16
+    c.extend_from_slice(&[0xD1, 0xE8]);                   // shr eax,1 -> 8
+    c.push(0xB9); c.extend_from_slice(&imm32(-16i32 as u32)); // mov ecx,-16
+    c.extend_from_slice(&[0xD1, 0xF9]);                   // sar ecx,1 -> -8
+    c.extend_from_slice(&[0x01, 0xC8]);                   // add eax,ecx -> 0
+    c.extend_from_slice(&[0x0F, 0x94, 0xC2]);             // sete dl -> 1
+    c.extend_from_slice(&[0x0F, 0xB6, 0xC2]);             // movzx eax,dl -> 1
+    c.push(0xB9); c.extend_from_slice(&imm32(7));         // mov ecx,7
+    c.extend_from_slice(&[0x39, 0xC8]);                   // cmp eax,ecx
+    c.extend_from_slice(&[0x0F, 0x9C, 0xC2]);             // setl dl -> 1
+    c.extend_from_slice(&[0x0F, 0xB6, 0xD2]);             // movzx edx,dl
+    c.extend_from_slice(&[0x01, 0xD0]);                   // add eax,edx -> 2
+    c.push(0xB8); c.extend_from_slice(&imm32(100));       // mov eax,100
+    c.extend_from_slice(&[0x31, 0xD2]);                   // xor edx,edx
+    c.push(0xB9); c.extend_from_slice(&imm32(7));         // mov ecx,7
+    c.extend_from_slice(&[0xF7, 0xF1]);                   // div ecx -> eax=14 edx=2
+    c.extend_from_slice(&[0x01, 0xD0]);                   // add eax,edx -> 16
+    c.push(0xB9); c.extend_from_slice(&imm32(-5i32 as u32)); // mov ecx,-5
+    c.extend_from_slice(&[0xF7, 0xD9]);                   // neg ecx -> 5
+    c.extend_from_slice(&[0x01, 0xC8]);                   // add eax,ecx -> 21
+    c.extend_from_slice(&[0x6B, 0xC0, 0x03]);             // imul eax,eax,3 -> 63
+    c.extend_from_slice(&[0x50, 0x5B, 0x89, 0xD8]);       // push rax; pop rbx; mov eax,ebx
+    c.extend_from_slice(&[0x89, 0xC1]);                   // mov ecx,eax
+    exit_via_thunk(&mut c);
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.exit_code == Some(63) => (true, "shifts/SETcc/MOVZX/DIV/NEG/IMUL/PUSH/POP -> 63".into()),
+        Ok(_) => (false, format!("exit={:?}", cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 6: 64-bit SBB/ADC borrow/carry chain ----
+fn sbb_adc() -> (bool, String) {
+    let mut c = Vec::new();
+    c.extend_from_slice(&[0x48, 0x31, 0xC0]);             // xor rax,rax
+    c.extend_from_slice(&[0x48, 0x83, 0xE8, 0x01]);       // sub rax,1 (CF=1)
+    c.push(0x48); c.push(0xBA); c.extend_from_slice(&imm64(5)); // mov rdx,5
+    c.extend_from_slice(&[0x48, 0x83, 0xDA, 0x00]);       // sbb rdx,0 -> 4 (CF=0)
+    c.extend_from_slice(&[0x48, 0x83, 0xFA, 0x05]);       // cmp rdx,5 (CF=1)
+    c.extend_from_slice(&[0x48, 0x83, 0xD2, 0x00]);       // adc rdx,0 -> 5
+    c.extend_from_slice(&[0x89, 0xD1]);                   // mov ecx,edx
+    exit_via_thunk(&mut c);
+    let mut cpu = base_cpu();
+    cpu.mem.write(CODE, &c); cpu.rip = CODE;
+    match cpu.run() {
+        Ok(_) if cpu.exit_code == Some(5) => (true, "64-bit SBB/ADC chain -> 5".into()),
+        Ok(_) => (false, format!("exit={:?}", cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PE builder (one .text section, real import directory + IAT).
+// Mirrors the verification harness `build_pe`.
+// ---------------------------------------------------------------------------
+
+/// Build a minimal PE32+ image with one `.text` section containing `code`,
+/// `msg`, and a real import table for `imports` (dll, [functions]).
+/// Returns (raw_bytes, section_rva, msg_offset_in_section).
+pub fn build_pe(code: &[u8], msg: &[u8], imports: &[(&str, &[&str])]) -> (Vec<u8>, u32, usize) {
+    let sec_rva: u32 = 0x1000;
+    let base: u64 = 0x1_4000_0000;
+    let msg_off = code.len();
+    let mut p = msg_off + msg.len();
+    let idir_off = p; p += 20 * imports.len() + 20;
+    let thunks_off = p;
+    let thunk_count: usize = imports.iter().map(|(_, f)| f.len() + 1).sum();
+    p += 8 * thunk_count;
+    let names_off = p;
+
+    // names blob
+    let mut blob: Vec<u8> = Vec::new();
+    let mut dll_name_rvas = Vec::new();
+    let mut fn_name_rvas: Vec<Vec<usize>> = Vec::new();
+    for (dll, funcs) in imports {
+        dll_name_rvas.push(names_off + blob.len());
+        blob.extend_from_slice(dll.as_bytes()); blob.push(0);
+        let mut fr = Vec::new();
+        for f in *funcs {
+            fr.push(names_off + blob.len());
+            blob.extend_from_slice(&[0, 0]); // hint = 0
+            blob.extend_from_slice(f.as_bytes()); blob.push(0);
+        }
+        fn_name_rvas.push(fr);
+    }
+    let total = names_off + blob.len();
+
+    let mut sec = vec![0u8; total];
+    sec[..code.len()].copy_from_slice(code);
+    sec[msg_off..msg_off + msg.len()].copy_from_slice(msg);
+    sec[names_off..names_off + blob.len()].copy_from_slice(&blob);
+
+    let mut thunk_base_off = thunks_off;
+    for (k, (dll, funcs)) in imports.iter().enumerate() {
+        let _ = dll;
+        let ilt_rva = sec_rva + thunk_base_off as u32;
+        let o = idir_off + k * 20;
+        sec[o..o + 4].copy_from_slice(&ilt_rva.to_le_bytes());          // OriginalFirstThunk
+        sec[o + 12..o + 16].copy_from_slice(&(sec_rva + dll_name_rvas[k] as u32).to_le_bytes()); // Name
+        sec[o + 16..o + 20].copy_from_slice(&ilt_rva.to_le_bytes());    // FirstThunk (IAT)
+        for (j, _) in funcs.iter().enumerate() {
+            let to = thunk_base_off + j * 8;
+            let v = sec_rva + fn_name_rvas[k][j] as u32;
+            sec[to..to + 8].copy_from_slice(&(v as u64).to_le_bytes());
+        }
+        thunk_base_off += 8 * (funcs.len() + 1);
+    }
+
+    // DOS header
+    let mut dos = vec![0u8; 0x80];
+    dos[0..2].copy_from_slice(b"MZ");
+    dos[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    // COFF
+    let mut coff = vec![0u8; 20];
+    coff[0..2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+    coff[2..4].copy_from_slice(&1u16.to_le_bytes());      // 1 section
+    coff[16..18].copy_from_slice(&240u16.to_le_bytes());  // opt size
+    coff[18..20].copy_from_slice(&0x22u16.to_le_bytes()); // characteristics
+    // Optional header (PE32+)
+    let mut opt = vec![0u8; 240];
+    opt[0..2].copy_from_slice(&0x20bu16.to_le_bytes());   // magic
+    opt[16..20].copy_from_slice(&sec_rva.to_le_bytes());  // entry rva
+    opt[24..32].copy_from_slice(&base.to_le_bytes());     // image base
+    opt[56..60].copy_from_slice(&(sec_rva + total as u32).to_le_bytes()); // size of image
+    opt[68..70].copy_from_slice(&3u16.to_le_bytes());     // console subsystem
+    opt[112 + 8..112 + 12].copy_from_slice(&(sec_rva + idir_off as u32).to_le_bytes()); // import dir rva
+    opt[112 + 12..112 + 16].copy_from_slice(&(20 * imports.len() as u32 + 20).to_le_bytes()); // import dir size
+
+    let mut raw = dos;
+    raw.extend_from_slice(b"PE\0\0");
+    raw.extend_from_slice(&coff);
+    raw.extend_from_slice(&opt);
+    // section header
+    let mut sh = vec![0u8; 40];
+    sh[0..5].copy_from_slice(b".text");
+    sh[8..12].copy_from_slice(&(total as u32).to_le_bytes());   // virtual size
+    sh[12..16].copy_from_slice(&sec_rva.to_le_bytes());         // virtual address
+    sh[16..20].copy_from_slice(&(total as u32).to_le_bytes());  // raw size
+    sh[20..24].copy_from_slice(&0x400u32.to_le_bytes());        // raw ptr
+    sh[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());  // characteristics
+    raw.extend_from_slice(&sh);
+    // pad headers to 0x400
+    while raw.len() < 0x400 { raw.push(0); }
+    raw.extend_from_slice(&sec);
+    (raw, sec_rva, msg_off)
+}
+
+// ---- test 7: PE end-to-end (parse -> load -> IAT resolve -> indirect CALL) ----
+fn pe_end_to_end() -> (bool, String) {
+    // mov ecx,55 ; call [rip+IAT.ExitProcess] ; hlt
+    let mut code = Vec::new();
+    code.push(0xB9); code.extend_from_slice(&imm32(55));
+    let call_pos = code.len();
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    code.push(0xF4);
+    let imports: &[(&str, &[&str])] = &[("kernel32.dll", &["ExitProcess"])];
+    // first pass to learn IAT rva
+    let (raw0, _, _) = build_pe(&code, b"", imports);
+    let pe0 = match crate::pe::PeFile::parse(raw0) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let iat_rva = pe0.imports[0].iat_rva;
+    let base = pe0.image_base;
+    let rip_after = base + 0x1000 + call_pos as u64 + 6;
+    let disp = (base + iat_rva as u64) as i64 - rip_after as i64;
+    code[call_pos + 2..call_pos + 6].copy_from_slice(&imm32(disp as u32));
+    let (raw, _, _) = build_pe(&code, b"", imports);
+    match crate::run_pe_bytes(raw, false, 1_000_000) {
+        Ok(rep) if rep.exit_code == Some(55) && rep.unresolved_imports.is_empty() =>
+            (true, "parse->load->IAT->indirect CALL->ExitProcess(55)".into()),
+        Ok(rep) => (false, format!("exit={:?} unresolved={:?}", rep.exit_code, rep.unresolved_imports)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 8: hello through a real PE import table (WriteFile + ExitProcess) ----
+fn hello_iat() -> (bool, String) {
+    let msg = b"Hello via IAT!\n";
+    let written: u64 = 0x1_4010_0000;
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0xC7, 0xC1]); code.extend_from_slice(&imm32(-11i32 as u32)); // mov rcx,-11
+    let lea = code.len(); code.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx,[rip+msg]
+    code.push(0x49); code.push(0xB8); code.extend_from_slice(&imm64(msg.len() as u64)); // mov r8,len
+    let l9 = code.len(); code.extend_from_slice(&[0x4C, 0x8D, 0x0D, 0, 0, 0, 0]); // lea r9,[rip+written]
+    let wpos = code.len(); code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [IAT.WriteFile]
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx,ecx
+    let epos = code.len(); code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [IAT.ExitProcess]
+    code.push(0xF4);
+    let imports: &[(&str, &[&str])] = &[("kernel32.dll", &["WriteFile", "ExitProcess"])];
+    let (raw0, sec_rva, msg_off) = build_pe(&code, msg, imports);
+    let pe0 = match crate::pe::PeFile::parse(raw0) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let base = pe0.image_base;
+    let iat = base + pe0.imports[0].iat_rva as u64;
+    let msg_addr = base + sec_rva as u64 + msg_off as u64;
+    let rip = |pos: usize, len: usize| base + sec_rva as u64 + pos as u64 + len as u64;
+    code[lea + 3..lea + 7].copy_from_slice(&imm32((msg_addr as i64 - rip(lea, 7) as i64) as u32));
+    code[l9 + 3..l9 + 7].copy_from_slice(&imm32((written as i64 - rip(l9, 7) as i64) as u32));
+    code[wpos + 2..wpos + 6].copy_from_slice(&imm32(((iat) as i64 - rip(wpos, 6) as i64) as u32));
+    code[epos + 2..epos + 6].copy_from_slice(&imm32(((iat + 8) as i64 - rip(epos, 6) as i64) as u32));
+    let (raw, _, _) = build_pe(&code, msg, imports);
+    // run via the low-level path so we can inspect the written-bytes slot
+    let pe = match crate::pe::PeFile::parse(raw) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let mut cpu = Cpu::new(GuestMemory::new());
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(crate::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = crate::STACK_TOP;
+    cpu.rip = entry;
+    match cpu.run() {
+        Ok(_) if cpu.output == msg && cpu.exit_code == Some(0)
+              && cpu.mem.r32(written) == msg.len() as u32 && unres.is_empty() =>
+            (true, "WriteFile+ExitProcess through real PE import table".into()),
+        Ok(_) => (false, format!("output={:?} exit={:?} written={}", cpu.output, cpu.exit_code, cpu.mem.r32(written))),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+/// Run every built-in self-test and return per-test results.
+pub fn run_all() -> Vec<TestResult> {
+    let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
+        ("arith", arith),
+        ("hello", hello),
+        ("factorial", factorial),
+        ("syscall_bridge", syscall_bridge),
+        ("cpu_extended", cpu_extended),
+        ("sbb_adc", sbb_adc),
+        ("pe_end_to_end", pe_end_to_end),
+        ("hello_iat", hello_iat),
+    ];
+    tests.into_iter().map(|(name, f)| {
+        let (passed, detail) = f();
+        TestResult { name, passed, detail }
+    }).collect()
+}

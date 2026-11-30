@@ -1,117 +1,184 @@
-# 🦅 Simorgh — سیمرغ
+<div dir="rtl">
 
-**یک لایه اجرای تمیز و سریع برای بازی‌های ویندوزی — روی هر لینوکس، x86_64 و ARM64.**
+# سیمرغ (Simorgh)
 
-سیمرغ یک سیستم واحد است که روی هر توزیع لینوکس نصب می‌شود، سخت‌افزار/کرنل/GPU شما را تشخیص می‌دهد، بهترین پشته اجرا را می‌چیند و بازی‌های ویندوزی را با تنظیمات بهینه per-game اجرا می‌کند. الهام‌گرفته از **Proton، Hangover، Winlator، Lutris، Bottles و SteamOS** — همه در یک تجربه یکپارچه.
+**یک لایهٔ اجرای یکپارچهٔ ویندوز برای لینوکس — تماماً به زبان Rust، بدون Wine.**
 
-> بدون هیچ وابستگی خارجی — فقط کتابخانه استاندارد پایتون 3.10+.
+سیمرغ یک لایهٔ سازگاریِ «از صفر» است: به‌جای تکیه بر Wine یا Proton یا هر
+مترجم خارجی، خودش یک مفسر x86-64، یک بارگذار PE، یک لایهٔ Win32 API و یک پل
+syscall دارد که همگی در یک کریتِ Rust با **صفر وابستگی خارجی** (فقط کتابخانهٔ
+استاندارد) نوشته شده‌اند. هدف، یک «چیزِ واحد» است، نه انبوهی از درایورها و
+اجزای پراکنده.
+
+</div>
 
 ---
 
-## ✨ چه کاری می‌کند
+<div dir="rtl">
 
-- **Doctor هوشمند:** معماری، کرنل، NTSYNC، اندازه صفحه، Vulkan، GPU، RAM و ابزارها را بررسی می‌کند و دقیقاً می‌گوید چه کم است و چطور رفعش کنید (با امتیاز سلامت).
-- **تشخیص خودکار بازی:** معماری هر `.exe` را از هدر PE می‌خواند (x86 / x64 / ARM64 / ARM64EC) — بدون اجرا.
-- **انتخاب هوشمند runtime:** روی x86_64 → Proton-GE/Wine؛ روی ARM64 → Hangover (FEX برای x64، Box64 برای x86).
-- **Prefix جدا per-game:** تنظیمات و DLLهای هر بازی ایزوله است (الگوی Winlator/Bottles).
-- **پروفایل‌های تنظیم:** performance / balanced / compatibility / battery / debug — با تنظیم خودکار FEX/Box64/DXVK/NTSYNC.
-- **پلن اجرای شفاف:** قبل از اجرا، دستور + محیط + یادداشت‌ها را ببینید (`--dry-run`).
-- **یکپارچه‌سازی:** GameMode، Gamescope، MangoHud، کش شیدر، Wayland.
-- **داشبورد وب دوزبانه (فا/EN):** مدیریت بازی‌ها، runtimeها و تنظیمات از مرورگر.
+## ⚠️ صادقانه دربارهٔ وضعیت فعلی
 
-## 🚀 نصب سریع (هر توزیعی، بدون root)
+سیمرغ در نسخهٔ `0.2` یک **هستهٔ مفسرِ واقعی و تست‌شده** است، نه یک جایگزین
+کامل Wine. آنچه امروز کار می‌کند:
+
+- ✅ تفسیر دستورات x86-64 (ALU، پرچم‌ها، شیفت‌ها، IMUL/DIV، Jcc/SETcc/CMOVcc،
+  CALL/RET/PUSH/POP، LEA، MOVZX/MOVSX، آدرس‌دهی RIP-relative و SIB)
+- ✅ بارگذاری فایل‌های PE ویندوز (PE32/PE32+)، تشخیص x86/x64/ARM64/ARM64EC،
+  جدول import و ساخت IAT
+- ✅ اجرای برنامه‌های x64 که از زیرمجموعهٔ پیاده‌سازی‌شدهٔ Win32 استفاده می‌کنند
+  (`WriteFile`, `ExitProcess`, `GetStdHandle`, `VirtualAlloc`, `HeapAlloc` و…)
+- ✅ پل syscall به سبک NT (`write` / `exit` / `alloc`)
+- ✅ **۲۷ تست خودکار که همگی پاس می‌شوند** (۸ تست end-to-end + ۱۳ واحد + ۶ integration)
+
+آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
+
+- ❌ رابط گرافیکی (Win32 GUI/DirectX/Vulkan)، صدا، شبکه
+- ❌ سطح کامل syscallهای NT و کتابخانه‌هایی مثل kernel32/user32/gdi32 به‌طور کامل
+- ❌ برنامه‌های x86 (۳۲ بیتی) و ARM64 به‌صورت اجرایی (فعلاً فقط تشخیص داده می‌شوند)
+- ❌ JIT/dynarec برای سرعت بالا (فعلاً مفسرِ correctness-first)
+
+**ادعای «اجرای عالیِ هر نرم‌افزار ویندوز» واقع‌بینانه نیست** — Wine حاصل
+۳۰ سال و میلیون‌ها خط کد است. سیمرغ یک پایهٔ یکپارچه و واقعی است که می‌تواند
+برنامه‌های سادهٔ x64 را اجرا کند و مسیر رشدش مشخص است. این صداقت، بخشی از
+طراحی است.
+
+</div>
+
+---
+
+<div dir="rtl">
+
+## معماری — یک خط لولهٔ واحد
+
+همهٔ اجزا یک مدل حافظهٔ مهمان (`GuestMemory`) را به اشتراک می‌گذارند:
+
+</div>
+
+```text
+  .exe (PE) ──> pe::PeFile ──> load_into(GuestMemory)
+                    │                 │
+                    └─ imports ─> win32::resolve_imports (IAT thunks)
+                                      │
+  cpu::Cpu::run ──> step() ──> CALL thunk ──> win32::dispatch_thunk
+                             └> SYSCALL    ──> win32::syscall
+```
+
+<div dir="rtl">
+
+| ماژول | نقش |
+|---|---|
+| `src/memory.rs` | حافظهٔ مهمانِ تُنُک (صفحه‌های ۴KiB)، پشتیبانی از image base بالا |
+| `src/cpu.rs` | مفسر x86-64؛ روی **هر معماری میزبان** (از جمله ARM64) اجرا می‌شود |
+| `src/pe.rs` | تحلیل و بارگذاری PE، تشخیص معماری، import و IAT |
+| `src/win32.rs` | لایهٔ Win32 به‌صورت thunk + پل syscall؛ بدون DLL واقعی ویندوز |
+| `src/selftest.rs` | برنامه‌های تست دست‌ساز + سازندهٔ PE مصنوعی |
+| `src/lib.rs` | API یکپارچه (`run_pe_bytes`, `run_pe_file`, `Report`) |
+| `src/main.rs` | CLI واحد: `run`, `info`, `selftest`, `doctor`, `version`, `help` |
+
+ایدهٔ thunk همان الگوی معماریِ FEX و Hangover است (مرزِ فراخوانی به کتابخانهٔ
+میزبان)، اما اینجا **به‌صورت بومی و یکپارچه** با مفسر ساخته شده — نه یک جزء
+جداگانه. پروژه‌های Wine/FEX/Box64/Hangover فقط **الگو** هستند، نه وابستگی.
+
+</div>
+
+---
+
+<div dir="rtl">
+
+## نصب — روی هر توزیع لینوکس
+
+سیمرغ فقط به ابزار Rust نیاز دارد و چون **هیچ کریت خارجی** ندارد، ساختش
+کاملاً آفلاین است (چیزی از crates.io دانلود نمی‌شود).
+
+</div>
 
 ```bash
+# 1) نصب Rust (یک‌بار، روی هر توزیعی)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+# یا بستهٔ توزیع: apt install cargo rustc / dnf install cargo rustc / pacman -S rust
+
+# 2) ساخت و نصب سیمرغ
 ./install.sh
-simorgh doctor
 ```
 
-## 🎮 استفاده
+<div dir="rtl">
+
+اسکریپت نصب، باینری را در `~/.local/bin/simorgh` می‌گذارد و بلافاصله
+self-testها را اجرا می‌کند. برای حذف: `./uninstall.sh`.
+
+اگر ترجیح می‌دهید دستی بسازید:
+
+</div>
 
 ```bash
-# نصب runtime (x86_64)
-simorgh runtime install proton-ge
-# روی ARM64:
-simorgh runtime install hangover
-
-# افزودن بازی
-simorgh add "My Game" /path/to/game.exe
-
-# دیدن پلن اجرا، سپس اجرا
-simorgh run my-game --dry-run
-simorgh run my-game
-
-# تنظیم per-game
-simorgh tune my-game --profile performance --gamescope true
-
-# داشبورد وب
-simorgh ui        # http://localhost:8384
+cargo build --release
+./target/release/simorgh selftest
 ```
-
-نصب آفلاین runtime (شبکه محدود):
-```bash
-simorgh runtime install dxvk --from-file ./dxvk-2.7.tar.gz
-```
-
-## 🧠 معماری
-
-```
-کاربر → CLI / داشبورد وب
-        → هسته (sysinfo+doctor · games · runtimes · launch · pe · prefix · config)
-        → اجراگرهای بیرونی (Proton · Wine/Hangover · DXVK · VKD3D · FEX · Box64)
-        → لینوکس میزبان (کرنل + Mesa/Vulkan + GPU)
-```
-
-سیمرغ **امولاتور جدیدی نیست**؛ موتورهای بالغ را هوشمندانه می‌چیند. ارزش آن در تشخیص خودکار، تنظیم per-game و تجربه کاربری یکپارچه است.
-
-## 📚 مستندات
-
-- [`docs/ARCHITECTURE.fa.md`](docs/ARCHITECTURE.fa.md) — معماری کامل، جدول الگوگیری از هر پروژه، چک‌لیست نیازمندی‌ها (ساخته‌شده/برنامه‌ریزی‌شده)، پروفایل‌ها، نقشه راه
-- [`docs/research-windows-on-arm64-linux.fa.md`](docs/research-windows-on-arm64-linux.fa.md) — تحقیق پایه: اجرای ویندوز روی لینوکس ARM64 و نقشه راه سیستم‌عامل
-
-## 🧪 تست
-
-```bash
-python3 -m unittest discover -s tests -v   # ۶۰ تست
-```
-
-## 📁 ساختار
-
-```
-simorgh/
-  cli.py              # رابط خط فرمان
-  core/
-    sysinfo.py        # تشخیص سیستم + doctor
-    pe.py             # تشخیص معماری exe.
-    games.py          # کتابخانه بازی
-    runtimes.py       # کشف/نصب/انتخاب runtime
-    prefix.py         # prefix per-game + DXVK/VKD3D
-    launch.py         # موتور پلن + پروفایل‌ها + اجرا
-    config.py         # تنظیمات سراسری
-    util.py           # ابزارهای مشترک
-  web/
-    server.py         # داشبورد وب (stdlib)
-    static/           # HTML/CSS/JS دوزبانه
-tests/                # ۶۰ تست واحد
-examples/             # نمونه PE مصنوعی برای تست تشخیص
-install.sh / uninstall.sh / pyproject.toml
-```
-
-## ⚠️ محدودیت‌ها (صادقانه)
-
-- آنتی‌چیت سطح کرنل (Valorant/CoD/BF6) قابل اجرا نیست.
-- DXVK به درایور Vulkan 1.3 نیاز دارد.
-- صفحه 16K (Apple Silicon) نیاز به کرنل 4K یا muvm دارد.
-- کیفیت اجرا = کیفیت Wine/FEX/DXVK + درایور شما؛ سیمرغ آن‌ها را بهینه می‌چیند.
-
-## 🗺️ نقشه راه
-
-v0.2: به‌روزرسانی خودکار، sandbox، اعلان دسکتاپ · v0.3: کاتالوگ سازگاری، HDR/VRR، AppImage · v1.0: ایمیج اختصاصی سیستم‌عامل (سیمرغ به‌عنوان شل) + OTA
-
-## 📄 پیش‌زمینه تحقیق
-
-این پروژه بر پایه تحقیق کامل [`docs/research-windows-on-arm64-linux.fa.md`](docs/research-windows-on-arm64-linux.fa.md) ساخته شده که وضعیت اکوسیستم (Wine 11.x، FEX، Box64، Hangover، Proton ARM/Steam Frame، CrossOver، Asahi) را تا نوامبر ۲۰۲۶ بررسی می‌کند.
 
 ---
 
-**Simorgh** — named after the mythical Persian bird of wisdom. 🦅
+<div dir="rtl">
+
+## استفاده
+
+</div>
+
+```bash
+simorgh doctor                 # گزارش آمادگی میزبان
+simorgh info program.exe       # بررسی PE (هر معماری: x86/x64/ARM64)
+simorgh run program.exe --echo # اجرای برنامهٔ x64 و نمایش خروجی
+simorgh selftest               # اجرای تست‌های درستیِ داخلی
+```
+
+<div dir="rtl">
+
+نمونهٔ خروجی `selftest` (همه پاس):
+
+</div>
+
+```text
+  [PASS] arith            sum 1..10 = 55
+  [PASS] hello            WriteFile thunk + ExitProcess
+  [PASS] factorial        5! = 120 (CALL/RET/IMUL/Jcc)
+  [PASS] syscall_bridge   syscall write+exit
+  [PASS] cpu_extended     shifts/SETcc/MOVZX/DIV/NEG/IMUL/PUSH/POP -> 63
+  [PASS] sbb_adc          64-bit SBB/ADC chain -> 5
+  [PASS] pe_end_to_end    parse->load->IAT->indirect CALL->ExitProcess(55)
+  [PASS] hello_iat        WriteFile+ExitProcess through real PE import table
+
+8/8 tests passed
+```
+
+---
+
+<div dir="rtl">
+
+## تست
+
+</div>
+
+```bash
+cargo test          # ۱۳ تست واحد + ۶ تست integration
+simorgh selftest    # ۸ تست end-to-end داخل خود باینری
+```
+
+<div dir="rtl">
+
+## نقشهٔ راه
+
+۱. **گسترش سطح Win32** — فایل/حافظه/رجیستری/پردازش به‌صورت بومی در Rust.
+۲. **مفسر x86 (۳۲ بیتی)** و سپس اجرای ARM64 روی میزبان ARM64.
+۳. **JIT/dynarec** (x86→ARM64 و x86→x86) به سبک FEX/Box64 برای سرعت.
+۴. **لایهٔ گرافیکی** — نگاشت DXGI/Direct3D به Vulkan میزبان.
+۵. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
+
+هر مرحله، همان مدل حافظه و همان لایهٔ thunk را حفظ می‌کند — این یعنی
+«یک چیزِ واحد» که رشد می‌کند، نه انبوهی از اجزای ناهماهنگ.
+
+## پروانه
+
+MIT. پوشهٔ `legacy/` نسخهٔ اولیهٔ Python (بایگانی‌شده) است که با رویکرد
+orchestrationِ Wine ساخته شده بود و دیگر مسیرِ پروژه نیست.
+
+</div>

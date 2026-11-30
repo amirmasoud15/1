@@ -1,0 +1,263 @@
+//! Win32 API layer + NT-style syscall bridge — implemented from scratch in Rust.
+//!
+//! Instead of loading real Windows DLLs (which is what Wine does), Simorgh
+//! resolves a PE's imports to *thunks*: small synthetic addresses in a reserved
+//! region (0x0000_7F00_0000_0000). When the guest CALLs one of these addresses,
+//! the CPU dispatches to a native Rust implementation of the API. This is the
+//! same architectural idea as FEX's thunking and Hangover's DLL boundary, but
+//! built natively and unified with the interpreter — no external components.
+//!
+//! Windows x64 calling convention: RCX, RDX, R8, R9 (then stack).
+//! Simorgh syscall bridge:        RAX = nr, args RDI, RSI, RDX, R10, R8, R9.
+
+use std::io::Write;
+
+use crate::cpu::{Cpu, RAX, RCX, RDX, RDI, RSI};
+use crate::error::{Error, Result};
+use crate::memory::PAGE;
+use crate::pe::PeFile;
+
+pub const THUNK_BASE: u64 = 0x0000_7F00_0000_0000;
+pub const THUNK_STRIDE: u64 = 16;
+
+// Built-in thunk ids (address = THUNK_BASE + id * THUNK_STRIDE)
+pub const TH_WRITEFILE: u32 = 0;
+pub const TH_EXITPROCESS: u32 = 1;
+pub const TH_GETLASTERROR: u32 = 2;
+pub const TH_SETLASTERROR: u32 = 3;
+pub const TH_GETSTDHANDLE: u32 = 4;
+pub const TH_VIRTUALALLOC: u32 = 5;
+pub const TH_VIRTUALFREE: u32 = 6;
+pub const TH_GETMODULEHANDLEA: u32 = 7;
+pub const TH_GETMODULEHANDLEW: u32 = 8;
+pub const TH_GETPROCESSHEAP: u32 = 9;
+pub const TH_HEAPALLOC: u32 = 10;
+pub const TH_HEAPFREE: u32 = 11;
+
+const STUB_BASE: u32 = 1000;
+const FAKE_HEAP: u64 = 0x00AA_0000;
+
+const BUILTINS: &[(u32, &str)] = &[
+    (TH_WRITEFILE, "kernel32!WriteFile"),
+    (TH_EXITPROCESS, "kernel32!ExitProcess"),
+    (TH_GETLASTERROR, "kernel32!GetLastError"),
+    (TH_SETLASTERROR, "kernel32!SetLastError"),
+    (TH_GETSTDHANDLE, "kernel32!GetStdHandle"),
+    (TH_VIRTUALALLOC, "kernel32!VirtualAlloc"),
+    (TH_VIRTUALFREE, "kernel32!VirtualFree"),
+    (TH_GETMODULEHANDLEA, "kernel32!GetModuleHandleA"),
+    (TH_GETMODULEHANDLEW, "kernel32!GetModuleHandleW"),
+    (TH_GETPROCESSHEAP, "kernel32!GetProcessHeap"),
+    (TH_HEAPALLOC, "kernel32!HeapAlloc"),
+    (TH_HEAPFREE, "kernel32!HeapFree"),
+];
+
+/// Register all built-in thunks on the CPU so direct calls work.
+pub fn register_builtins(cpu: &mut Cpu) {
+    for &(id, name) in BUILTINS {
+        cpu.thunks.insert(THUNK_BASE + id as u64 * THUNK_STRIDE, id);
+        cpu.thunk_labels.insert(id, name.to_string());
+    }
+}
+
+fn builtin_id(func: &str) -> Option<u32> {
+    Some(match func {
+        "WriteFile" => TH_WRITEFILE,
+        "ExitProcess" => TH_EXITPROCESS,
+        "GetLastError" => TH_GETLASTERROR,
+        "SetLastError" => TH_SETLASTERROR,
+        "GetStdHandle" => TH_GETSTDHANDLE,
+        "VirtualAlloc" => TH_VIRTUALALLOC,
+        "VirtualFree" => TH_VIRTUALFREE,
+        "GetModuleHandleA" => TH_GETMODULEHANDLEA,
+        "GetModuleHandleW" => TH_GETMODULEHANDLEW,
+        "GetProcessHeap" => TH_GETPROCESSHEAP,
+        "HeapAlloc" => TH_HEAPALLOC,
+        "HeapFree" => TH_HEAPFREE,
+        _ => return None,
+    })
+}
+
+/// Resolve a PE's import table against the built-in API set and patch the IAT.
+/// Unknown imports get a stub thunk that warns once and returns 0, so the
+/// program degrades gracefully instead of crashing on an unmapped address.
+/// Returns the list of unresolved "dll!function" names.
+pub fn resolve_imports(cpu: &mut Cpu, pe: &PeFile) -> Vec<String> {
+    let ptr_size: u64 = if pe.arch.bits() == 64 { 8 } else { 4 };
+    let mut unresolved = Vec::new();
+    let mut next_stub = STUB_BASE;
+    for imp in &pe.imports {
+        for (i, func) in imp.functions.iter().enumerate() {
+            let id = match builtin_id(func) {
+                Some(id) => id,
+                None => {
+                    let id = next_stub;
+                    next_stub += 1;
+                    let label = format!("{}!{}", imp.dll, func);
+                    cpu.thunk_labels.insert(id, label.clone());
+                    unresolved.push(label);
+                    id
+                }
+            };
+            let addr = THUNK_BASE + id as u64 * THUNK_STRIDE;
+            cpu.thunks.insert(addr, id);
+            let slot = pe.image_base + imp.iat_rva as u64 + i as u64 * ptr_size;
+            cpu.mem.write_sz(slot, ptr_size as u8, addr);
+        }
+    }
+    unresolved
+}
+
+/// Bump allocator shared by VirtualAlloc / HeapAlloc / syscall-alloc.
+/// Pages are fresh (zeroed) and never reused, which matches HEAP_ZERO_MEMORY
+/// semantics and keeps the model simple and safe.
+fn alloc(cpu: &mut Cpu, size: u64) -> u64 {
+    let rounded = (size + PAGE - 1) & !(PAGE - 1);
+    let ptr = cpu.alloc_brk;
+    cpu.mem.map(ptr, rounded.max(PAGE));
+    cpu.alloc_brk = ptr.wrapping_add(rounded.max(PAGE));
+    ptr
+}
+
+fn emit(cpu: &mut Cpu, data: &[u8]) {
+    cpu.output.extend_from_slice(data);
+    if cpu.echo_stdout {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(data);
+        let _ = out.flush();
+    }
+}
+
+/// Execute a Win32 thunk. Returns the value placed in RAX.
+pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
+    match id {
+        TH_WRITEFILE => {
+            // RCX=handle, RDX=buf, R8=len, R9=lpNumberOfBytesWritten
+            let buf = cpu.r[RDX];
+            let len = cpu.r[8];
+            let data = cpu.mem.read(buf, len as usize);
+            emit(cpu, &data);
+            if cpu.r[9] != 0 {
+                cpu.mem.w32(cpu.r[9], data.len() as u32);
+            }
+            1
+        }
+        TH_EXITPROCESS => {
+            cpu.exit_code = Some(cpu.r[RCX] as u32);
+            cpu.halted = true;
+            0
+        }
+        TH_GETLASTERROR => cpu.last_error as u64,
+        TH_SETLASTERROR => {
+            cpu.last_error = cpu.r[RCX] as u32;
+            0
+        }
+        TH_GETSTDHANDLE => {
+            // DWORD nStdHandle (-10/-11/-12) → sign-extended pseudo-handle
+            crate::cpu::sext(cpu.r[RCX] & 0xFFFF_FFFF, 4)
+        }
+        TH_VIRTUALALLOC => {
+            let addr = cpu.r[RCX];
+            let size = cpu.r[RDX];
+            if addr == 0 {
+                alloc(cpu, size)
+            } else {
+                cpu.mem.map(addr, (size + PAGE - 1) & !(PAGE - 1));
+                addr
+            }
+        }
+        TH_VIRTUALFREE => 1,
+        TH_GETMODULEHANDLEA | TH_GETMODULEHANDLEW => {
+            if cpu.r[RCX] == 0 { cpu.image_base } else { 0 }
+        }
+        TH_GETPROCESSHEAP => FAKE_HEAP,
+        TH_HEAPALLOC => alloc(cpu, cpu.r[8]),
+        TH_HEAPFREE => 1,
+        _ => {
+            // Unimplemented API stub: warn once, return 0 (graceful degradation).
+            let label = cpu.thunk_labels.get(&id).cloned()
+                .unwrap_or_else(|| format!("thunk#{id}"));
+            let msg = format!("unimplemented Win32 API called: {label} (returned 0)");
+            if !cpu.warnings.contains(&msg) {
+                cpu.warnings.push(msg);
+            }
+            0
+        }
+    }
+}
+
+/// NT-style syscall bridge (SYSCALL instruction).
+/// RAX = number; args RDI, RSI, RDX, R10, R8, R9.
+///   1 = write(handle, buf, len)   2 = exit(code)   3 = alloc(size) -> ptr
+pub fn syscall(cpu: &mut Cpu) -> Result<()> {
+    let nr = cpu.r[RAX];
+    match nr {
+        1 => {
+            let data = cpu.mem.read(cpu.r[RSI], cpu.r[RDX] as usize);
+            emit(cpu, &data);
+            cpu.r[RAX] = data.len() as u64;
+        }
+        2 => {
+            cpu.exit_code = Some(cpu.r[RDI] as u32);
+            cpu.halted = true;
+        }
+        3 => {
+            let ptr = alloc(cpu, cpu.r[RDI]);
+            cpu.r[RAX] = ptr;
+        }
+        _ => return Err(Error::Unsupported(format!("syscall {nr}"))),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::GuestMemory;
+
+    #[test]
+    fn writefile_uses_r8_r9() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        register_builtins(&mut cpu);
+        cpu.mem.write(0x5000, b"abcd");
+        cpu.r[RDX] = 0x5000;      // buf
+        cpu.r[8] = 4;             // len  (R8, NOT RBX)
+        cpu.r[9] = 0x6000;        // written*
+        let ret = dispatch_thunk(&mut cpu, TH_WRITEFILE);
+        assert_eq!(ret, 1);
+        assert_eq!(cpu.output, b"abcd");
+        assert_eq!(cpu.mem.r32(0x6000), 4);
+    }
+
+    #[test]
+    fn exit_process_sets_code() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.r[RCX] = 42;
+        dispatch_thunk(&mut cpu, TH_EXITPROCESS);
+        assert_eq!(cpu.exit_code, Some(42));
+        assert!(cpu.halted);
+    }
+
+    #[test]
+    fn syscall_write_exit() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.write(0x7000, b"hi");
+        cpu.r[RAX] = 1; cpu.r[RSI] = 0x7000; cpu.r[RDX] = 2;
+        syscall(&mut cpu).unwrap();
+        assert_eq!(cpu.r[RAX], 2);
+        assert_eq!(cpu.output, b"hi");
+        cpu.r[RAX] = 2; cpu.r[RDI] = 7;
+        syscall(&mut cpu).unwrap();
+        assert_eq!(cpu.exit_code, Some(7));
+        assert!(cpu.halted);
+    }
+
+    #[test]
+    fn alloc_is_zeroed_and_bumps() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        let p1 = alloc(&mut cpu, 100);
+        let p2 = alloc(&mut cpu, 100);
+        assert!(p2 > p1);
+        assert_eq!(cpu.mem.r64(p1), 0);
+    }
+}

@@ -1,19 +1,12 @@
 #!/usr/bin/env bash
-# Remove the Simorgh program (keeps your games/prefixes unless --purge).
+# Remove the Simorgh binary installed by install.sh.
 set -euo pipefail
 PREFIX="${PREFIX:-$HOME/.local}"
-PURGE="${1:-}"
-
-rm -rf "$PREFIX/lib/simorgh"
-rm -f "$PREFIX/bin/simorgh"
-rm -f "$PREFIX/share/applications/simorgh.desktop"
-echo "✔ Simorgh program removed."
-
-if [ "$PURGE" = "--purge" ]; then
-  rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/simorgh"
-  rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/simorgh"
-  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/simorgh"
-  echo "✔ All data, prefixes and config removed."
+BIN="$PREFIX/bin/simorgh"
+if [ -f "$BIN" ]; then
+    rm -f "$BIN"
+    echo "Removed $BIN"
 else
-  echo "  Your games/prefixes were kept. To remove everything: ./uninstall.sh --purge"
+    echo "Nothing to remove at $BIN"
 fi
+echo "Note: user data (if any) lives in ~/.local/share/simorgh and is left untouched."
