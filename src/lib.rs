@@ -54,15 +54,20 @@ pub const PEB_ADDR: u64 = 0x0030_0000;
 /// `max_steps` bounds execution (a safety net against infinite loops).
 pub fn run_pe_bytes(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<Report> {
     let pe = PeFile::parse(raw)?;
-    if pe.arch != Arch::X64 {
-        return Err(Error::Unsupported(format!(
-            "guest architecture '{}' is not executable by the x64 interpreter yet \
-             (x86/ARM64 execution is on the roadmap); use `simorgh info` to inspect it",
-            pe.arch.name()
-        )));
-    }
+    let mode = match pe.arch {
+        Arch::X64 => 64u8,
+        Arch::X86 => 32u8,
+        other => {
+            return Err(Error::Unsupported(format!(
+                "guest architecture '{}' is not executable yet (ARM execution is on \
+                 the roadmap); use `simorgh info` to inspect it",
+                other.name()
+            )));
+        }
+    };
 
     let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = mode;
     win32::register_builtins(&mut cpu);
 
     let entry = pe.load_into(&mut cpu.mem);
@@ -73,7 +78,9 @@ pub fn run_pe_bytes(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<Report> 
     cpu.mem.map(STACK_TOP - 0x10_0000, 0x10_0000);
     cpu.mem.map(PEB_ADDR, 0x1000);
     cpu.r[cpu::RSP] = STACK_TOP;
-    cpu.r[cpu::RCX] = PEB_ADDR; // RCX = PEB at process entry (Windows x64)
+    if mode == 64 {
+        cpu.r[cpu::RCX] = PEB_ADDR; // RCX = PEB at process entry (Windows x64)
+    }
     cpu.rip = entry;
     cpu.echo_stdout = echo;
     cpu.max_steps = max_steps;

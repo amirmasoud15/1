@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 8);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -60,6 +60,21 @@ fn stack_setup_and_exit() {
     let rep = simorgh::run_pe_bytes(raw, false, 100_000).unwrap();
     assert_eq!(rep.exit_code, Some(7));
     assert!(rep.steps > 0);
+}
+
+#[test]
+fn bundled_examples_run() {
+    // The shipped sample PEs must actually execute and print their greeting.
+    for (name, expected) in [
+        ("examples/hello.exe", "Hello from Simorgh!\n"),
+        ("examples/hello32.exe", "Hello from Simorgh x86!\n"),
+    ] {
+        let rep = simorgh::run_pe_file(std::path::Path::new(name), false, 1_000_000)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(rep.exit_code, Some(0), "{name} exit code");
+        assert_eq!(rep.output, expected.as_bytes(), "{name} output");
+        assert!(rep.unresolved_imports.is_empty(), "{name} imports");
+    }
 }
 
 #[test]

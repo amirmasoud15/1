@@ -18,6 +18,8 @@ use crate::memory::PAGE;
 use crate::pe::PeFile;
 
 pub const THUNK_BASE: u64 = 0x0000_7F00_0000_0000;
+/// 32-bit guests cannot address THUNK_BASE, so they use a low reserved region.
+pub const THUNK_BASE32: u64 = 0x7F00_0000;
 pub const THUNK_STRIDE: u64 = 16;
 
 // Built-in thunk ids (address = THUNK_BASE + id * THUNK_STRIDE)
@@ -56,7 +58,36 @@ const BUILTINS: &[(u32, &str)] = &[
 pub fn register_builtins(cpu: &mut Cpu) {
     for &(id, name) in BUILTINS {
         cpu.thunks.insert(THUNK_BASE + id as u64 * THUNK_STRIDE, id);
+        cpu.thunks.insert(THUNK_BASE32 + id as u64 * THUNK_STRIDE, id);
         cpu.thunk_labels.insert(id, name.to_string());
+    }
+}
+
+/// Read Win32 argument `n` using the guest's calling convention.
+/// x64: RCX/RDX/R8/R9. x86 (stdcall): stack above the return address.
+fn arg(cpu: &Cpu, n: u64) -> u64 {
+    if cpu.mode == 32 {
+        cpu.mem.r32(cpu.r[crate::cpu::RSP].wrapping_add(4 + n * 4)) as u64
+    } else {
+        match n { 0 => cpu.r[RCX], 1 => cpu.r[RDX], 2 => cpu.r[8], 3 => cpu.r[9], _ => 0 }
+    }
+}
+
+/// Number of stack arguments a stdcall API cleans up itself (x86 only).
+pub fn stdcall_nargs(id: u32) -> u64 {
+    match id {
+        TH_WRITEFILE => 5,
+        TH_EXITPROCESS => 1,
+        TH_GETLASTERROR => 0,
+        TH_SETLASTERROR => 1,
+        TH_GETSTDHANDLE => 1,
+        TH_VIRTUALALLOC => 4,
+        TH_VIRTUALFREE => 3,
+        TH_GETMODULEHANDLEA | TH_GETMODULEHANDLEW => 1,
+        TH_GETPROCESSHEAP => 0,
+        TH_HEAPALLOC => 3,
+        TH_HEAPFREE => 3,
+        _ => 0,
     }
 }
 
@@ -84,6 +115,7 @@ fn builtin_id(func: &str) -> Option<u32> {
 /// Returns the list of unresolved "dll!function" names.
 pub fn resolve_imports(cpu: &mut Cpu, pe: &PeFile) -> Vec<String> {
     let ptr_size: u64 = if pe.arch.bits() == 64 { 8 } else { 4 };
+    let thunk_base = if pe.arch.bits() == 64 { THUNK_BASE } else { THUNK_BASE32 };
     let mut unresolved = Vec::new();
     let mut next_stub = STUB_BASE;
     for imp in &pe.imports {
@@ -99,7 +131,7 @@ pub fn resolve_imports(cpu: &mut Cpu, pe: &PeFile) -> Vec<String> {
                     id
                 }
             };
-            let addr = THUNK_BASE + id as u64 * THUNK_STRIDE;
+            let addr = thunk_base + id as u64 * THUNK_STRIDE;
             cpu.thunks.insert(addr, id);
             let slot = pe.image_base + imp.iat_rva as u64 + i as u64 * ptr_size;
             cpu.mem.write_sz(slot, ptr_size as u8, addr);
@@ -129,36 +161,39 @@ fn emit(cpu: &mut Cpu, data: &[u8]) {
 }
 
 /// Execute a Win32 thunk. Returns the value placed in RAX.
+/// Arguments are read via `arg`, which honors x64 register vs x86 stdcall
+/// stack conventions transparently.
 pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
     match id {
         TH_WRITEFILE => {
-            // RCX=handle, RDX=buf, R8=len, R9=lpNumberOfBytesWritten
-            let buf = cpu.r[RDX];
-            let len = cpu.r[8];
+            // handle, buf, len, lpNumberOfBytesWritten, lpOverlapped
+            let buf = arg(cpu, 1);
+            let len = arg(cpu, 2);
+            let written = arg(cpu, 3);
             let data = cpu.mem.read(buf, len as usize);
             emit(cpu, &data);
-            if cpu.r[9] != 0 {
-                cpu.mem.w32(cpu.r[9], data.len() as u32);
+            if written != 0 {
+                cpu.mem.w32(written, data.len() as u32);
             }
             1
         }
         TH_EXITPROCESS => {
-            cpu.exit_code = Some(cpu.r[RCX] as u32);
+            cpu.exit_code = Some(arg(cpu, 0) as u32);
             cpu.halted = true;
             0
         }
         TH_GETLASTERROR => cpu.last_error as u64,
         TH_SETLASTERROR => {
-            cpu.last_error = cpu.r[RCX] as u32;
+            cpu.last_error = arg(cpu, 0) as u32;
             0
         }
         TH_GETSTDHANDLE => {
             // DWORD nStdHandle (-10/-11/-12) → sign-extended pseudo-handle
-            crate::cpu::sext(cpu.r[RCX] & 0xFFFF_FFFF, 4)
+            crate::cpu::sext(arg(cpu, 0) & 0xFFFF_FFFF, 4)
         }
         TH_VIRTUALALLOC => {
-            let addr = cpu.r[RCX];
-            let size = cpu.r[RDX];
+            let addr = arg(cpu, 0);
+            let size = arg(cpu, 1);
             if addr == 0 {
                 alloc(cpu, size)
             } else {
@@ -168,10 +203,10 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_VIRTUALFREE => 1,
         TH_GETMODULEHANDLEA | TH_GETMODULEHANDLEW => {
-            if cpu.r[RCX] == 0 { cpu.image_base } else { 0 }
+            if arg(cpu, 0) == 0 { cpu.image_base } else { 0 }
         }
         TH_GETPROCESSHEAP => FAKE_HEAP,
-        TH_HEAPALLOC => alloc(cpu, cpu.r[8]),
+        TH_HEAPALLOC => alloc(cpu, arg(cpu, 2)),
         TH_HEAPFREE => 1,
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).

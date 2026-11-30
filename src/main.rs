@@ -33,15 +33,15 @@ fn print_help() {
     println!("Simorgh {VERSION} — a unified, from-scratch Windows runtime for Linux (Rust, no Wine)");
     println!();
     println!("USAGE:");
-    println!("  simorgh run <file.exe> [--echo] [--max-steps N]   Execute a Windows x64 PE");
+    println!("  simorgh run <file.exe> [--echo] [--max-steps N]   Execute a Windows x64/x86 PE");
     println!("  simorgh info <file.exe>                           Inspect a PE (x86/x64/ARM64)");
     println!("  simorgh selftest                                  Run built-in correctness tests");
     println!("  simorgh doctor                                    Host readiness report");
     println!("  simorgh version                                   Print version");
     println!("  simorgh help                                      Show this help");
     println!();
-    println!("NOTE: This is a from-scratch interpreter core. It runs x64 PE programs that");
-    println!("      use the implemented Win32 API subset; it is not yet full Windows parity.");
+    println!("NOTE: This is a from-scratch interpreter core. It runs x64 and x86 PE programs");
+    println!("      that use the implemented Win32 API subset; it is not yet full Windows parity.");
 }
 
 fn flag_value(rest: &[String], name: &str) -> Option<String> {
@@ -129,7 +129,7 @@ fn cmd_doctor() -> ExitCode {
     println!("Simorgh {VERSION} — host readiness report");
     println!("  host OS:        {}", std::env::consts::OS);
     println!("  host arch:      {}", std::env::consts::ARCH);
-    println!("  guest support:  x64 interpreter (runs on any host arch, incl. ARM64)");
+    println!("  guest support:  x64 + x86 interpreter (runs on any host arch, incl. ARM64)");
     println!("  dependencies:   none (std-only Rust, no Wine/Proton/external translator)");
     if let Ok(v) = std::fs::read_to_string("/proc/version") {
         println!("  kernel:         {}", v.trim());
