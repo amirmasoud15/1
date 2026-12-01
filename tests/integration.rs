@@ -83,3 +83,30 @@ fn rsp_is_initialized() {
     cpu.r[RSP] = simorgh::STACK_TOP;
     assert_eq!(cpu.r[RSP], 0x800000);
 }
+
+#[test]
+fn game_initializes_and_renders() {
+    // The shipped Pong PE must init a 320x240 software display and present
+    // frames through the JIT + simorgh! thunks. The game paces itself to
+    // 120 FPS in real time, so we bound the steps and inspect the shared
+    // display afterwards (a step-limit fault after a few frames is expected).
+    let raw = std::fs::read("examples/game.exe").expect("examples/game.exe present");
+    let display = simorgh::display::new_shared();
+    let probe = display.clone();
+    let _ = simorgh::run_pe_game(raw, display, 1_200_000);
+    let s = probe.lock().unwrap();
+    assert_eq!(s.width, 320, "display width");
+    assert_eq!(s.height, 240, "display height");
+    assert!(s.frames >= 1, "expected >=1 presented frame, got {}", s.frames);
+}
+
+#[test]
+fn jit_matches_interpreter_on_hello() {
+    // The JIT path and the interpreter must agree on a real bundled PE.
+    let raw = std::fs::read("examples/hello.exe").expect("hello.exe present");
+    let jit = simorgh::run_pe_bytes_opts(raw.clone(), false, 1_000_000, true).unwrap();
+    let interp = simorgh::run_pe_bytes_opts(raw, false, 1_000_000, false).unwrap();
+    assert_eq!(jit.exit_code, interp.exit_code);
+    assert_eq!(jit.output, interp.output);
+    assert_eq!(jit.output, b"Hello from Simorgh!\n");
+}

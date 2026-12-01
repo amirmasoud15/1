@@ -1,0 +1,171 @@
+//! Live software-framebuffer display — the "screen" for Simorgh games.
+//!
+//! A guest renders pixels into a framebuffer in guest memory and calls the
+//! `SimorghPresent` thunk each frame. The host copies that framebuffer into a
+//! shared buffer and serves it over a tiny std-only HTTP server: a browser
+//! canvas polls `/fb` (raw RGBA) and draws it, while keyboard events are POSTed
+//! back to `/key` and become guest input via `SimorghGetKeys`. This is a real,
+//! measurable present loop — the host timestamps each frame to report FPS.
+//!
+//! No external crates: `std::net::TcpListener` + `std::thread` only.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+// Guest key bitmask (returned by SimorghGetKeys / GetAsyncKeyState mapping).
+pub const KEY_LEFT: u32 = 1;
+pub const KEY_RIGHT: u32 = 2;
+pub const KEY_UP: u32 = 4;
+pub const KEY_DOWN: u32 = 8;
+pub const KEY_SPACE: u32 = 16;
+pub const KEY_ESC: u32 = 32;
+
+pub struct DisplayShared {
+    pub width: u32,
+    pub height: u32,
+    pub fb: Vec<u8>,          // RGBA8, width*height*4
+    pub frames: u64,
+    pub keys: u32,
+    pub running: bool,
+    pub first_present: Option<Instant>,
+    pub last_present: Instant,
+    pub started: Instant,
+}
+
+impl DisplayShared {
+    pub fn new() -> DisplayShared {
+        DisplayShared {
+            width: 0, height: 0, fb: Vec::new(), frames: 0, keys: 0,
+            running: true, first_present: None, last_present: Instant::now(),
+            started: Instant::now(),
+        }
+    }
+    pub fn init(&mut self, w: u32, h: u32) {
+        self.width = w; self.height = h;
+        self.fb = vec![0u8; (w as usize) * (h as usize) * 4];
+    }
+    pub fn present(&mut self, pixels: &[u8]) {
+        let n = pixels.len().min(self.fb.len());
+        self.fb[..n].copy_from_slice(&pixels[..n]);
+        self.frames += 1;
+        let now = Instant::now();
+        if self.first_present.is_none() { self.first_present = Some(now); }
+        self.last_present = now;
+    }
+    pub fn fps(&self) -> f64 {
+        match self.first_present {
+            Some(first) if self.frames > 1 => {
+                let secs = self.last_present.duration_since(first).as_secs_f64();
+                if secs > 0.0 { (self.frames - 1) as f64 / secs } else { 0.0 }
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+pub type Shared = Arc<Mutex<DisplayShared>>;
+
+pub fn new_shared() -> Shared { Arc::new(Mutex::new(DisplayShared::new())) }
+
+const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
+<title>Simorgh Display</title>
+<style>
+ body{background:#0b0e14;color:#cdd6f4;font-family:system-ui,monospace;margin:0;
+      display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px}
+ h1{font-size:18px;margin:4px;color:#89b4fa}
+ canvas{image-rendering:pixelated;border:2px solid #313244;background:#000;
+        width:640px;height:480px;max-width:95vw}
+ #hud{font-size:14px;color:#a6e3a1}
+ .hint{font-size:12px;color:#6c7086}
+</style></head><body>
+<h1>سیمرغ — Simorgh Live Display</h1>
+<canvas id="c" width="320" height="240"></canvas>
+<div id="hud">connecting…</div>
+<div class="hint">Arrow keys / WASD to move · Space · Esc</div>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W=320,H=240;
+async function frame(){
+ try{
+  const r=await fetch('/fb');const b=new Uint8ClampedArray(await r.arrayBuffer());
+  if(b.length===W*H*4){ctx.putImageData(new ImageData(b,W,H),0,0);}
+ }catch(e){}
+ requestAnimationFrame(frame);
+}
+async function stats(){
+ try{
+  const s=await (await fetch('/stats')).json();
+  if(s.width&&s.width!==W){W=s.width;H=s.height;cv.width=W;cv.height=H;}
+  document.getElementById('hud').textContent=
+   `frames: ${s.frames} · guest FPS: ${s.fps.toFixed(1)} · ${s.width}×${s.height} · ${s.running?'running':'finished'}`;
+ }catch(e){}
+ setTimeout(stats,400);
+}
+const KEYMAP={ArrowLeft:1,ArrowRight:2,ArrowUp:4,ArrowDown:8,a:1,d:2,w:4,s:8,' ':16,Escape:32};
+function send(code,down){fetch('/key',{method:'POST',body:code+','+(down?1:0)});}
+addEventListener('keydown',e=>{const c=KEYMAP[e.key];if(c){send(c,1);e.preventDefault();}});
+addEventListener('keyup',e=>{const c=KEYMAP[e.key];if(c){send(c,0);e.preventDefault();}});
+frame();stats();
+</script></body></html>"#;
+
+fn handle(mut stream: TcpStream, shared: &Shared) {
+    let mut buf = [0u8; 4096];
+    let n = match stream.read(&mut buf) { Ok(n) => n, Err(_) => return };
+    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let line = req.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+
+    let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
+        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
+        ("GET", "/fb") => {
+            let s = shared.lock().unwrap();
+            ("200 OK", "application/octet-stream", s.fb.clone())
+        }
+        ("GET", "/stats") => {
+            let s = shared.lock().unwrap();
+            let json = format!(
+                "{{\"frames\":{},\"fps\":{:.2},\"width\":{},\"height\":{},\"running\":{}}}",
+                s.frames, s.fps(), s.width, s.height, s.running);
+            ("200 OK", "application/json", json.into_bytes())
+        }
+        ("POST", "/key") => {
+            // body: "code,down"
+            if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                let mut it = body.trim().split(',');
+                let code: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let down: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let mut s = shared.lock().unwrap();
+                if down != 0 { s.keys |= code; } else { s.keys &= !code; }
+            }
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    };
+    let head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status, ctype, body.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
+    let _ = stream.flush();
+}
+
+/// Spawn the display HTTP server on 0.0.0.0:port. Returns the join handle.
+pub fn serve(shared: Shared, port: u16) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let listener = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => l,
+            Err(e) => { eprintln!("[display] cannot bind port {port}: {e}"); return; }
+        };
+        eprintln!("[display] serving on http://0.0.0.0:{port}");
+        for stream in listener.incoming() {
+            if let Ok(s) = stream {
+                let sh = shared.clone();
+                std::thread::spawn(move || handle(s, &sh));
+            }
+        }
+    })
+}

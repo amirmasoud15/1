@@ -35,6 +35,17 @@ pub const TH_GETMODULEHANDLEW: u32 = 8;
 pub const TH_GETPROCESSHEAP: u32 = 9;
 pub const TH_HEAPALLOC: u32 = 10;
 pub const TH_HEAPFREE: u32 = 11;
+// Timing / frame-pacing APIs (what a game loop needs).
+pub const TH_QUERYPERFCOUNTER: u32 = 12;
+pub const TH_QUERYPERFFREQ: u32 = 13;
+pub const TH_GETTICKCOUNT64: u32 = 14;
+pub const TH_GETTICKCOUNT: u32 = 15;
+pub const TH_SLEEP: u32 = 16;
+pub const TH_GETASYNCKEYSTATE: u32 = 17;
+// Simorgh display extension (simorgh.dll) — software framebuffer present loop.
+pub const TH_DISP_INIT: u32 = 18;
+pub const TH_DISP_PRESENT: u32 = 19;
+pub const TH_DISP_KEYS: u32 = 20;
 
 const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -52,6 +63,15 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_GETPROCESSHEAP, "kernel32!GetProcessHeap"),
     (TH_HEAPALLOC, "kernel32!HeapAlloc"),
     (TH_HEAPFREE, "kernel32!HeapFree"),
+    (TH_QUERYPERFCOUNTER, "kernel32!QueryPerformanceCounter"),
+    (TH_QUERYPERFFREQ, "kernel32!QueryPerformanceFrequency"),
+    (TH_GETTICKCOUNT64, "kernel32!GetTickCount64"),
+    (TH_GETTICKCOUNT, "kernel32!GetTickCount"),
+    (TH_SLEEP, "kernel32!Sleep"),
+    (TH_GETASYNCKEYSTATE, "user32!GetAsyncKeyState"),
+    (TH_DISP_INIT, "simorgh!SimorghInit"),
+    (TH_DISP_PRESENT, "simorgh!SimorghPresent"),
+    (TH_DISP_KEYS, "simorgh!SimorghGetKeys"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -87,6 +107,15 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_GETPROCESSHEAP => 0,
         TH_HEAPALLOC => 3,
         TH_HEAPFREE => 3,
+        TH_QUERYPERFCOUNTER => 1,
+        TH_QUERYPERFFREQ => 1,
+        TH_GETTICKCOUNT64 => 0,
+        TH_GETTICKCOUNT => 0,
+        TH_SLEEP => 1,
+        TH_GETASYNCKEYSTATE => 1,
+        TH_DISP_INIT => 2,
+        TH_DISP_PRESENT => 1,
+        TH_DISP_KEYS => 0,
         _ => 0,
     }
 }
@@ -105,6 +134,15 @@ fn builtin_id(func: &str) -> Option<u32> {
         "GetProcessHeap" => TH_GETPROCESSHEAP,
         "HeapAlloc" => TH_HEAPALLOC,
         "HeapFree" => TH_HEAPFREE,
+        "QueryPerformanceCounter" => TH_QUERYPERFCOUNTER,
+        "QueryPerformanceFrequency" => TH_QUERYPERFFREQ,
+        "GetTickCount64" => TH_GETTICKCOUNT64,
+        "GetTickCount" => TH_GETTICKCOUNT,
+        "Sleep" => TH_SLEEP,
+        "GetAsyncKeyState" => TH_GETASYNCKEYSTATE,
+        "SimorghInit" => TH_DISP_INIT,
+        "SimorghPresent" => TH_DISP_PRESENT,
+        "SimorghGetKeys" => TH_DISP_KEYS,
         _ => return None,
     })
 }
@@ -208,6 +246,53 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_GETPROCESSHEAP => FAKE_HEAP,
         TH_HEAPALLOC => alloc(cpu, arg(cpu, 2)),
         TH_HEAPFREE => 1,
+        TH_QUERYPERFCOUNTER => {
+            let ptr = arg(cpu, 0);
+            let ns = cpu.start.elapsed().as_nanos() as u64;
+            if ptr != 0 { cpu.mem.w64(ptr, ns); }
+            1
+        }
+        TH_QUERYPERFFREQ => {
+            let ptr = arg(cpu, 0);
+            if ptr != 0 { cpu.mem.w64(ptr, 1_000_000_000); } // nanosecond resolution
+            1
+        }
+        TH_GETTICKCOUNT64 => cpu.start.elapsed().as_millis() as u64,
+        TH_GETTICKCOUNT => cpu.start.elapsed().as_millis() as u32 as u64,
+        TH_SLEEP => {
+            let ms = arg(cpu, 0);
+            if ms > 0 { std::thread::sleep(std::time::Duration::from_millis(ms.min(1000))); }
+            0
+        }
+        TH_GETASYNCKEYSTATE => {
+            let vk = arg(cpu, 0) & 0xFFFF;
+            let bit = match vk {
+                0x25 => crate::display::KEY_LEFT, 0x26 => crate::display::KEY_UP,
+                0x27 => crate::display::KEY_RIGHT, 0x28 => crate::display::KEY_DOWN,
+                0x20 => crate::display::KEY_SPACE, 0x1B => crate::display::KEY_ESC,
+                _ => 0,
+            };
+            let keys = cpu.display.as_ref().map(|d| d.lock().unwrap().keys).unwrap_or(0);
+            if keys & bit != 0 { 0x8000 } else { 0 }
+        }
+        TH_DISP_INIT => {
+            let (w, h) = (arg(cpu, 0) as u32, arg(cpu, 1) as u32);
+            if let Some(d) = &cpu.display { d.lock().unwrap().init(w, h); }
+            0
+        }
+        TH_DISP_PRESENT => {
+            let ptr = arg(cpu, 0);
+            if let Some(d) = &cpu.display {
+                let (w, h) = { let s = d.lock().unwrap(); (s.width, s.height) };
+                let n = (w as usize) * (h as usize) * 4;
+                if n > 0 {
+                    let pixels = cpu.mem.read(ptr, n);
+                    d.lock().unwrap().present(&pixels);
+                }
+            }
+            1
+        }
+        TH_DISP_KEYS => cpu.display.as_ref().map(|d| d.lock().unwrap().keys as u64).unwrap_or(0),
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).
             let label = cpu.thunk_labels.get(&id).cloned()

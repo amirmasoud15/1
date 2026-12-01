@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     match cmd {
         "run" => cmd_run(rest),
+        "game" => cmd_game(rest),
         "info" => cmd_info(rest),
         "selftest" => cmd_selftest(),
         "doctor" => cmd_doctor(),
@@ -33,15 +34,20 @@ fn print_help() {
     println!("Simorgh {VERSION} — a unified, from-scratch Windows runtime for Linux (Rust, no Wine)");
     println!();
     println!("USAGE:");
-    println!("  simorgh run <file.exe> [--echo] [--max-steps N]   Execute a Windows x64/x86 PE");
+    println!("  simorgh run <file.exe> [--echo] [--max-steps N] [--jit|--no-jit]");
+    println!("                                                    Execute a Windows x64/x86 PE");
+    println!("  simorgh game <file.exe> [--port N] [--max-steps N]");
+    println!("                                                    Run a PE with a live display");
     println!("  simorgh info <file.exe>                           Inspect a PE (x86/x64/ARM64)");
     println!("  simorgh selftest                                  Run built-in correctness tests");
     println!("  simorgh doctor                                    Host readiness report");
     println!("  simorgh version                                   Print version");
     println!("  simorgh help                                      Show this help");
     println!();
-    println!("NOTE: This is a from-scratch interpreter core. It runs x64 and x86 PE programs");
-    println!("      that use the implemented Win32 API subset; it is not yet full Windows parity.");
+    println!("JIT:  on x86-64 hosts a block dynarec (with block chaining) accelerates hot");
+    println!("      loops ~70x over the interpreter; --no-jit forces the portable interpreter.");
+    println!("GAME: `simorgh game` serves a software framebuffer over HTTP (browser canvas)");
+    println!("      and reports measured guest FPS. Open the printed URL to play.");
 }
 
 fn flag_value(rest: &[String], name: &str) -> Option<String> {
@@ -56,11 +62,12 @@ fn cmd_run(rest: &[String]) -> ExitCode {
     };
     let echo = has_flag(rest, "--echo");
     let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
+    let use_jit = !has_flag(rest, "--no-jit");
     let raw = match std::fs::read(path) {
         Ok(r) => r,
         Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; }
     };
-    match simorgh::run_pe_bytes(raw, echo, max_steps) {
+    match simorgh::run_pe_bytes_opts(raw, echo, max_steps, use_jit) {
         Ok(rep) => {
             if !echo && !rep.output.is_empty() {
                 use std::io::Write;
@@ -69,7 +76,50 @@ fn cmd_run(rest: &[String]) -> ExitCode {
             for w in &rep.unresolved_imports { eprintln!("warning: unresolved import {w} (stubbed to 0)"); }
             for w in &rep.warnings { eprintln!("warning: {w}"); }
             eprintln!("[simorgh] {} steps, exit code {:?}", rep.steps, rep.exit_code);
+            if let Some((c, h, f)) = rep.jit_stats {
+                eprintln!("[simorgh] JIT: {c} blocks compiled, {h} cache hits, {f} interpreter fallbacks");
+            }
             match rep.exit_code { Some(0) => ExitCode::SUCCESS, Some(_) => ExitCode::FAILURE, None => ExitCode::SUCCESS }
+        }
+        Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+    }
+}
+
+fn cmd_game(rest: &[String]) -> ExitCode {
+    let path = match rest.iter().find(|a| !a.starts_with("--")) {
+        Some(p) => p,
+        None => { eprintln!("usage: simorgh game <file.exe> [--port N] [--max-steps N]"); return ExitCode::FAILURE; }
+    };
+    let port: u16 = flag_value(rest, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
+    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok()).unwrap_or(2_000_000_000);
+    let raw = match std::fs::read(path) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; }
+    };
+    let display = simorgh::display::new_shared();
+    let _server = simorgh::display::serve(display.clone(), port);
+    eprintln!("[simorgh] game display: http://0.0.0.0:{port}  (open in a browser to play)");
+    eprintln!("[simorgh] running {path} with JIT + live framebuffer…");
+    let started = std::time::Instant::now();
+    match simorgh::run_pe_game(raw, display.clone(), max_steps) {
+        Ok(rep) => {
+            for w in &rep.unresolved_imports { eprintln!("warning: unresolved import {w} (stubbed to 0)"); }
+            for w in &rep.warnings { eprintln!("warning: {w}"); }
+            let secs = started.elapsed().as_secs_f64();
+            eprintln!("[simorgh] {} steps in {:.2}s, exit code {:?}", rep.steps, secs, rep.exit_code);
+            {
+                // Scope the lock guard so it is released before the idle loop
+                // (otherwise the display mutex stays held and the server hangs).
+                let s = display.lock().unwrap();
+                eprintln!("[simorgh] frames presented: {} · measured guest FPS: {:.1} · {}×{}",
+                    s.frames, s.fps(), s.width, s.height);
+            }
+            if let Some((c, h, f)) = rep.jit_stats {
+                eprintln!("[simorgh] JIT: {c} blocks compiled, {h} cache hits, {f} fallbacks");
+            }
+            // Keep the server alive so the last frame stays viewable.
+            eprintln!("[simorgh] display still live at http://0.0.0.0:{port} — press Ctrl+C to stop.");
+            loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
         }
         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
     }

@@ -27,11 +27,14 @@ pub mod cpu;
 pub mod pe;
 pub mod win32;
 pub mod selftest;
+pub mod jit;
+pub mod display;
 
 pub use error::{Error, Result};
 pub use memory::GuestMemory;
 pub use cpu::Cpu;
 pub use pe::{Arch, PeFile};
+pub use jit::Jit;
 
 /// Outcome of running a guest program.
 #[derive(Debug, Clone)]
@@ -41,6 +44,8 @@ pub struct Report {
     pub steps: u64,
     pub warnings: Vec<String>,
     pub unresolved_imports: Vec<String>,
+    /// (compiles, cache hits, interpreter fallbacks) when the JIT was used.
+    pub jit_stats: Option<(u64, u64, u64)>,
 }
 
 /// Default guest stack top (1 MiB stack grows down from here).
@@ -48,11 +53,32 @@ pub const STACK_TOP: u64 = 0x0080_0000;
 /// Minimal PEB page handed to the entry point in RCX (Windows x64 convention).
 pub const PEB_ADDR: u64 = 0x0030_0000;
 
-/// Parse, load and execute a PE image from raw bytes.
+/// Parse, load and execute a PE image from raw bytes (JIT enabled by default).
 ///
 /// `echo` streams guest output to the host stdout as it is produced.
 /// `max_steps` bounds execution (a safety net against infinite loops).
 pub fn run_pe_bytes(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<Report> {
+    run_pe_bytes_opts(raw, echo, max_steps, true)
+}
+
+/// Like [`run_pe_bytes`] but lets the caller disable the JIT (interpreter only).
+/// Used by the equivalence tests and as a fallback on non-x86-64 hosts.
+pub fn run_pe_bytes_opts(raw: Vec<u8>, echo: bool, max_steps: u64, use_jit: bool) -> Result<Report> {
+    let (mut cpu, unresolved) = prepare(raw, echo, max_steps)?;
+    execute(cpu, unresolved, use_jit, None)
+}
+
+/// Run a PE as a **game**: wire a live software display into the guest and
+/// execute with the JIT. The caller owns the display HTTP server (see
+/// [`display::serve`]); the guest drives it through the `simorgh!Simorgh*`
+/// thunks (init / present / keys) and Win32 timing + input APIs.
+pub fn run_pe_game(raw: Vec<u8>, display: display::Shared, max_steps: u64) -> Result<Report> {
+    let (mut cpu, unresolved) = prepare(raw, false, max_steps)?;
+    execute(cpu, unresolved, true, Some(display))
+}
+
+/// Parse + load a PE into a fresh CPU with stack/PEB/imports ready to run.
+fn prepare(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<(Cpu, Vec<String>)> {
     let pe = PeFile::parse(raw)?;
     let mode = match pe.arch {
         Arch::X64 => 64u8,
@@ -84,14 +110,35 @@ pub fn run_pe_bytes(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<Report> 
     cpu.rip = entry;
     cpu.echo_stdout = echo;
     cpu.max_steps = max_steps;
+    Ok((cpu, unresolved))
+}
 
-    let steps = cpu.run()?;
+/// Execute a prepared CPU, optionally with the JIT and a live display.
+fn execute(
+    mut cpu: Cpu,
+    unresolved: Vec<String>,
+    use_jit: bool,
+    display: Option<display::Shared>,
+) -> Result<Report> {
+    cpu.display = display.clone();
+    let (steps, jit_stats) = if use_jit {
+        let mut jit = Jit::new();
+        let s = jit::run_jit(&mut cpu, &mut jit)?;
+        (s, Some((jit.compiles, jit.hits, jit.fallbacks)))
+    } else {
+        (cpu.run()?, None)
+    };
+    if let Some(d) = &display {
+        let mut s = d.lock().unwrap();
+        s.running = false;
+    }
     Ok(Report {
         exit_code: cpu.exit_code,
         output: cpu.output,
         steps,
         warnings: cpu.warnings,
         unresolved_imports: unresolved,
+        jit_stats,
     })
 }
 

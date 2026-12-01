@@ -76,6 +76,10 @@ pub struct Cpu {
     pub image_base: u64,
     pub max_steps: u64,
     pub steps: u64,
+    /// Wall-clock reference for QueryPerformanceCounter / GetTickCount64.
+    pub start: std::time::Instant,
+    /// Optional live display (set by `simorgh game`); Present/GetKeys use it.
+    pub display: Option<crate::display::Shared>,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -89,7 +93,8 @@ impl Cpu {
             output: Vec::new(), echo_stdout: false, thunks: HashMap::new(),
             thunk_labels: HashMap::new(), warnings: Vec::new(),
             last_error: 0, alloc_brk: 0x2000_0000, image_base: 0,
-            max_steps: 5_000_000, steps: 0, cur_rex: 0,
+            max_steps: 5_000_000, steps: 0, start: std::time::Instant::now(),
+            display: None, cur_rex: 0,
         }
     }
 
@@ -372,6 +377,24 @@ impl Cpu {
         self.set(RAX, sz, q);
         self.set(RDX, sz, rem);
         Ok(())
+    }
+
+    /// If RIP points at a Win32 thunk, dispatch it and return to the caller.
+    /// Used by the JIT dispatcher (the CALL was emitted as push+exit). Returns
+    /// true if a thunk was handled.
+    pub fn jit_dispatch_thunk(&mut self) -> bool {
+        if let Some(&id) = self.thunks.get(&self.rip) {
+            let ret = win32::dispatch_thunk(self, id);
+            self.r[RAX] = ret & MASK64;
+            self.rip = self.pop();
+            if self.mode == 32 {
+                let n = win32::stdcall_nargs(id);
+                self.r[RSP] = self.r[RSP].wrapping_add(n * 4) & 0xFFFF_FFFF;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn call_target(&mut self, target: u64) {
