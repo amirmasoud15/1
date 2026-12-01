@@ -27,6 +27,9 @@ pub mod x87;
 pub mod cpu;
 pub mod pe;
 pub mod win32;
+pub mod sched;
+pub mod seh;
+pub mod window;
 pub mod selftest;
 pub mod jit;
 pub mod display;
@@ -111,6 +114,9 @@ fn prepare(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<(Cpu, Vec<String>
     cpu.rip = entry;
     cpu.echo_stdout = echo;
     cpu.max_steps = max_steps;
+    // Real TEB/PEB (FS:[0x18]/GS:[0x30] self, FS:[0x30] PEB, TLS array,
+    // command line) + main-thread registration for the scheduler.
+    cpu.init_process(pe.image_base);
     Ok((cpu, unresolved))
 }
 

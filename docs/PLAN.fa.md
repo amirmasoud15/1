@@ -13,11 +13,11 @@
 |---|---|
 | سرعت مفسر (پایهٔ v0.1) | ۱٫۹۳ MIPS |
 | سرعت مفسر (بهینهٔ v0.3) | ۱۶٫۸۳ MIPS |
-| سرعت JIT با زنجیرهٔ بلوک (v0.4/0.5) | **۱۲۳۰ MIPS** (~۶۵× مفسر) |
+| سرعت JIT با زنجیرهٔ بلوک (v0.4–0.6) | **۱۲۳۹ MIPS** (~۶۵× مفسر) |
 | بازی واقعی | Pong با رندر نرم‌افزاری ۳۲۰×۲۴۰ |
 | نرخ فریم اندازه‌گیری‌شده | **۱۲۰٫۰ FPS** (۳۶۰۰ فریم در ۳۰٫۰۰ ثانیه) |
 | fallback مفسر در بازی | **۰** (همهٔ دستورهای بازی JIT-پشتیبانی) |
-| تست‌ها | ۸۷ سبز (۶۷ واحد + ۱۱ selftest + ۹ integration) |
+| تست‌ها | ۱۰۵ سبز (۸۲ واحد + ۱۳ selftest + ۱۰ integration) |
 
 ---
 
@@ -174,6 +174,29 @@ v0.4؛ پایدارسازی ابزارهای فرّار در مخزن:
 **نتیجه:** ۸۷/۸۷ تست سبز (۱۴ x87 + ۳ reloc + ۵ فایل/sysinfo جدید)؛
 بنچمارک: مفسر ۱۹٫۴ / JIT ۱۲۲۸ MIPS بدون پس‌رفت؛ سند نواقص علامت خورد.
 
+## مرحلهٔ ۱۲ — ریسمان، SEH/TEB و پنجره/پیام (v0.6) ✅
+
+**کار:** ردیف‌های ۴/۵/۷ ماتریسِ شکاف + هدفِ جدیدِ کاربر (بازی‌های قدیمی مثل IGI 1):
+- `src/sched.rs` — مدل ریسمان مهمان cooperative: context کامل هر ریسمان
+  (GPR/XMM/x87/TEB/TLS)، زمان‌بند round-robin با quantum و blocking واقعی،
+  اشیاء همگام‌سازی (Event auto/manual، Mutex با مالکیت/بازگشتی/abandoned،
+  Semaphore، CriticalSection بازگشتی)، WaitForSingle/Multiple با timeout،
+  TlsAlloc/Get/Set با آرایهٔ TLS در TEB، Interlocked*. Sleep حالا ریسمان مهمان
+  را مسدود می‌کند (نه میزبان) و pacing تک‌ریسمانی حفظ شده.
+- `src/seh.rs` — SEH x86: زنجیرهٔ FS:[0]، RaiseException/RtlUnwind با
+  فراخوانی handler مهمان از طریق `Cpu::call_guest` (حلقهٔ مفسر تودرتو با
+  sentinel)، CONTEXT کامل، فیلتر unhandled.
+- `src/window.rs` — user32: کلاس/پنجره/صف پیام، DispatchMessage→WndProc مهمان،
+  GetMessage با blocking واقعی، نگاشت ورودی نمایشگر به WM_KEYDOWN/UP/CHAR.
+- `cpu.rs` — پیشوند FS/GS، دستورهای moffs (A0–A3)، call_guest، redirect_rip،
+  اتصال زمان‌بند به حلقه‌های مفسر/JIT؛ `init_process` TEB/PEB واقعی می‌سازد.
+- `docs/ROADMAP-IGI1.fa.md` — نقشهٔ راهِ اختصاصیِ Project IGI (D3D7).
+
+**پذیرش:** هر قابلیت با تست؛ برنامهٔ پنجره‌دار و چندریسمانی end-to-end؛ بدون پس‌رفت.
+
+**نتیجه:** ۱۰۵/۱۰۵ تست سبز (۹ ریسمان + ۴ SEH + ۲ پنجره + ۲ selftest جدید +
+۱ integration با IAT واقعی)؛ بنچمارک مفسر ۱۸٫۶ / JIT ۱۲۳۹ MIPS بدون پس‌رفت.
+
 ---
 
 ## چگونه بسازیم و اجرا کنیم
@@ -195,7 +218,7 @@ MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/minicargo \
 # ۵) بنچمارک JIT
 MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/mrustc tools/bench_jit.rs -o /tmp/bench \
     -O -C panic=unwind -L /tmp/mrustc/output-1.74.0 -L /tmp/simorgh-build \
-    --edition 2021 --crate-name bench --extern simorgh=/tmp/simorgh-build/libsimorgh-0_5_0.rlib
+    --edition 2021 --crate-name bench --extern simorgh=/tmp/simorgh-build/libsimorgh-0_6_0.rlib
 /tmp/bench
 ```
 

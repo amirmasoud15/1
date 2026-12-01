@@ -18,7 +18,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 
 ## ⚠️ صادقانه دربارهٔ وضعیت فعلی
 
-سیمرغ در نسخهٔ `0.5` یک **هستهٔ مفسرِ واقعی، سریع و تست‌شده به‌همراه یک JIT
+سیمرغ در نسخهٔ `0.6` یک **هستهٔ مفسرِ واقعی، سریع و تست‌شده به‌همراه یک JIT
 بلوکی و نمایشگر زندهٔ نرم‌افزاری** است که یک بازی واقعی را روی **۱۲۰ فریم بر
 ثانیه** اجرا می‌کند — نه یک جایگزین کامل Wine. آنچه امروز کار می‌کند:
 
@@ -39,7 +39,17 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   جدول `.reloc` (HIGHLOW/DIR64/HIGH/LOW/HIGHADJ) — پیش‌نیاز DLL و ASLR
 - ✅ **فایل I/O واقعی (جدید در ۰.۵)**: `CreateFileA/W/ReadFile/WriteFile/
   SetFilePointer/GetFileSize/CloseHandle` روی فایل‌های میزبان + `GetSystemInfo/
-  GetVersionExA/IsProcessorFeaturePresent/VirtualProtect` و ۱۵ API دیگر (۴۲ thunk)
+  GetVersionExA/IsProcessorFeaturePresent/VirtualProtect` و ۱۵ API دیگر (۱۲۸ thunk)
+- ✅ **ریسمان + همگام‌سازی (جدید در ۰.۶)**: مدل ریسمان مهمان با زمان‌بند
+  cooperative — `CreateThread/WaitForSingleObject/MultipleObjects، Event/Mutex/
+  Semaphore/CriticalSection، TLS، Interlocked*` (۹ تست سطح CPU + selftest + IAT)
+- ✅ **SEH x86 + TEB/PEB/FS/GS (جدید در ۰.۶)**: زنجیرهٔ `FS:[0]`،
+  `RaiseException/RtlUnwind` با فراخوانی handler مهمان، TEB/PEB واقعی
+  (`FS:[0x18]`/`FS:[0x30]`/`GS:[0x30]`) — ۴ تست
+- ✅ **پنجره + حلقهٔ پیام Win32 (جدید در ۰.۶)**: `RegisterClassEx/CreateWindowEx/
+  GetMessage/PeekMessage/DispatchMessage` با **WndProc مهمان**، PostQuitMessage،
+  GetClientRect، MessageBox و ~۴۵ API دیگر؛ ورودی نمایشگر به WM_KEYDOWN/CHAR.
+  یک برنامهٔ پنجره‌دارِ واقعی end-to-end اجرا می‌شود (selftest `window_loop`)
 - ✅ **اجرای برنامه‌های ۳۲ بیتی (x86)** با قرارداد فراخوانی **stdcall** — علاوه بر x64
 - ✅ بارگذاری PE32/PE32+، تشخیص x86/x64/ARM64/ARM64EC، جدول import و ساخت IAT
 - ✅ لایهٔ Win32 به‌صورت thunk (`WriteFile`, `ExitProcess`, `GetStdHandle`,
@@ -52,9 +62,9 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   با یک سرور HTTP فقط-std روی canvas مرورگر نمایش می‌دهد؛ ورودی کیبورد برمی‌گردد
 - ✅ **اجرای بازی واقعی روی ۱۲۰ FPS** — نمونهٔ Pong همراه (`examples/game.exe`)
   با رندر نرم‌افزاری، فیزیک برخورد، ورودی و ضربان‌سازی ۱۲۰ فریم (اندازه‌گیری‌شده)
-- ✅ **۸۷ تست خودکار که همگی پاس می‌شوند** (۱۱ end-to-end + ۶۷ واحد + ۹ integration،
+- ✅ **۱۰۵ تست خودکار که همگی پاس می‌شوند** (۱۳ end-to-end + ۸۲ واحد + ۱۰ integration،
   شامل ۱۰ تست هم‌ارزی تفاضلی JIT↔مفسر، ۱۴ تست x87، ۳ تست relocation،
-  ۵ تست فایل I/O و sysinfo، و تست رندر بازی)
+  ۵ تست فایل I/O، ۹ تست ریسمان، ۴ تست SEH، ۲ تست پنجره، و تست رندر بازی)
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
@@ -128,7 +138,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 ```text
 پایه (۰.۲):        ۱.۹۳ MIPS   (۷.۷۷ ثانیه)
 بهینه (۰.۳):      ~۱۷–۲۰ MIPS  (~۰.۸ ثانیه)   ← ~۹ برابر سریع‌تر
-JIT (۰.۴/۰.۵):    ۱۲۳۰ MIPS   (~۰.۰۱۲ ثانیه)  ← ~۶۵ برابر سریع‌تر از مفسر
+JIT (۰.۴–۰.۶):    ۱۲۳۹ MIPS   (~۰.۰۱۲ ثانیه)  ← ~۶۵ برابر سریع‌تر از مفسر
 ```
 
 <div dir="rtl">
@@ -268,8 +278,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۶۷ تست واحد + ۹ تست integration (شامل هم‌ارزی JIT و رندر بازی)
-simorgh selftest    # ۱۱ تست end-to-end داخل خود باینری
+cargo test          # ۸۲ تست واحد + ۱۰ تست integration (شامل هم‌ارزی JIT و رندر بازی)
+simorgh selftest    # ۱۳ تست end-to-end داخل خود باینری
 ```
 
 <div dir="rtl">

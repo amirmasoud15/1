@@ -4,7 +4,7 @@
 > شود تا بتواند یک بازی تجاریِ واقعی مثل **Darksiders II** (نسخهٔ ۲۰۱۲، PC) را
 > اجرا کند. هر شکاف با **شدت**، **وابستگی** و **تخمین تلاش** علامت‌گذاری شده تا
 > بشود آن را به issue/مرحله تبدیل کرد. مبنای تحلیل، کدِ مخزن در v0.4 بود؛
-> **به‌روزرسانی v0.5:** آیتم‌های انجام‌شده با ✅ و شمارهٔ تست علامت خورده‌اند.
+> **به‌روزرسانی v0.6:** آیتم‌های انجام‌شده با ✅ و شمارهٔ تست علامت خورده‌اند.
 >
 > راهنمای شدت: 🔴 بحرانی (بدون آن بازی اصلاً بالا نمی‌آید) · 🟠 مهم (بدون آن
 > بازی ناقص/خراب اجرا می‌شود) · 🟡 متوسط (کیفیت/سازگاری) · ⚪ اختیاری.
@@ -33,7 +33,7 @@
 
 ---
 
-## ۲. مبنای فعلی سیمرغ (v0.5)
+## ۲. مبنای فعلی سیمرغ (v0.6)
 
 آنچه **هست** (تا صادقانه شکاف را نسبت به آن بسنجیم):
 
@@ -51,7 +51,10 @@
   (+ `WriteFile` حالا روی دستهٔ فایل واقعی هم می‌نویسد).
 - پل syscall: فقط `write / exit / alloc`.
 - نمایشگر زندهٔ فریم‌بافر نرم‌افزاری (canvas مرورگر) — مخصوص دموی داخلی.
-- **۸۷ تست خودکار پاس**: ۶۷ واحد + ۱۱ selftest + ۹ integration.
+- **۱۰۵ تست خودکار پاس**: ۸۲ واحد + ۱۳ selftest + ۱۰ integration.
+- **ریسمان/همگام‌سازی، SEH x86، TEB/PEB/FS/GS و پنجره/پیام (v0.6)** —
+  مدل ریسمان مهمان cooperative، زنجیرهٔ exception، حلقهٔ پیام با WndProc مهمان.
+  thunkها حالا **۱۲۸** تا هستند (۴۲ تای v0.5 + ۸۶ تای جدید).
 
 آنچه **نیست** (در یک نگاه): سگمنت/TEB/PEB واقعی، SEH، ریسمان، بارگذاری DLL،
 TLS، منابع PE، رجیستری/همگام‌سازی، Direct3D، صدا، ورودیِ کامل، ویدیو،
@@ -87,13 +90,19 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   (با نگاشت ثبات‌های ۳۲-بیتی و ماسک آدرس) ساخته شود. تلاش: **زیاد**.
 - [ ] 🟠 **JIT برای SSE/x87**: حتی پس از افزودن به مفسر، مسیر داغِ بازی باید
   در JIT هم پوشش داده شود وگرنه fallback زیاد، FPS را نابود می‌کند. تلاش: زیاد.
-- [ ] 🟠 **سگمنت‌ها و TEB/PEB واقعی**: `FS:[0]` (زنجیرهٔ SEH)، `FS:[0x18]`
-  (TEB)، `FS:[0x30]` (PEB)، `GS` در x64. امروز فقط یک صفحهٔ PEB صفرشده داده
-  می‌شود. `mov eax, fs:[0x18]` و دسترسی به `NtTib` باید کار کند. تلاش: متوسط.
-- [ ] 🔴 **SEH / exceptions**: `__try/__except`، زنجیرهٔ `FS:[0]`،
-  `RtlDispatchException`، `RaiseException`، و تبدیل خطاهای میزبان (SIGSEGV)
-  به exception مهمان. بازی‌های ویندوزی برای crash-handling و حتی مسیر عادی
-  از SEH استفاده می‌کنند. تلاش: **زیاد**.
+- [x] 🟠 **سگمنت‌ها و TEB/PEB واقعی** — ✅ **انجام شد در v0.6**: پیشوندهای
+  FS/GS در مفسر اعمال می‌شوند؛ TEB کامل هر ریسمان (`FS:[0]` زنجیرهٔ SEH،
+  `FS:[0x18]` self، `FS:[0x2C]` آرایهٔ TLS، `FS:[0x30]` PEB، ClientId،
+  StackBase/Limit) و PEB (BeingDebugged، ImageBase، ProcessParameters با
+  CommandLine یونیکد). در x64 معادل `GS:[0x30]`/`GS:[0x60]`. تست
+  `fs_segment_reads_teb_and_peb` پاس. فایل: `src/sched.rs` (init_process).
+- [x] 🔴 **SEH / exceptions (x86)** — ✅ **انجام شد در v0.6**: زنجیرهٔ
+  `FS:[0]` (EXCEPTION_REGISTRATION_RECORD)، `RaiseException` با پیمایش زنجیره
+  و فراخوانی handler مهمان از طریق `call_guest` (ContinueExecution/ContinueSearch)،
+  CONTEXT کامل x86، فیلتر unhandled، و `RtlUnwind` با redirect. سگمنت‌های
+  FS/GS واقعی: `FS:[0x18]`=TEB، `FS:[0x30]`=PEB، `FS:[0x2C]`=TLS،
+  `GS:[0x30]`/`GS:[0x60]` در x64. **۴ تست + selftest ضمنی**. فایل: `src/seh.rs`.
+  ⚠️ SEH جدولی x64 (.pdata) هنوز پیاده نیست (بازی‌های هدف ۳۲-بیتی‌اند).
 - [ ] 🟡 **دستورهای متفرقه**: `CPUID` با برگ‌های واقعی (ویژگی‌های SSE/x87 را
   گزارش کند)، `RDTSC` با زمان واقعی، `XGETBV`, `FXSAVE/FXRSTOR`, `LDMXCSR/
   STMXCSR`, `MFENCE/SFENCE/LFENCE`, `CMPXCHG16B`, `MOVBE`. تلاش: کم تا متوسط.
@@ -143,7 +152,7 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 
 ### د) سطح Win32 هسته — 🔴 بحرانی
 
-بازی صدها API صدا می‌زند؛ در v0.5 حالا ۴۲ thunk هست (۲۱ تای v0.4 + ۲۱ تای جدید). مهم‌ترین‌های غایب:
+بازی صدها API صدا می‌زند؛ در v0.6 حالا ۱۲۸ thunk هست. مهم‌ترین‌های غایب:
 
 - [x] 🔴 **فایل I/O — هستهٔ خواندن/نوشتن** — ✅ **انجام شد در v0.5**:
   `CreateFileA/W` (پنج disposition، نگاشت مسیر ویندوز→میزبان با قرارداد
@@ -154,13 +163,18 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   GetFileAttributesEx, FindFirstFile/FindNextFile, CreateDirectory,
   GetFileInformationByHandle`. بازی ~۲۰ GB asset را از آرشیوها می‌خواند و
   فهرست‌کردن پوشه لازم می‌شود. تلاش: متوسط.
-- [ ] 🔴 **ریسمان و همگام‌سازی**: `CreateThread, _beginthreadex, ExitThread,
-  WaitForSingleObject/MultipleObjects, CreateEvent/SetEvent/ResetEvent,
-  CreateMutex, CreateSemaphore, InitializeCriticalSection/Enter/Leave/
-  DeleteCriticalSection, InterlockedCompareExchange/Increment/Exchange,
-  SleepEx, SwitchToThread, TlsAlloc`. موتور Phoenix و Havok و Wwise همه
-  چندریسمانی‌اند. **مدل ریسمان مهمان** (چند Cpu با حافظهٔ مشترک + زمان‌بند)
-  باید ساخته شود. تلاش: **بسیار زیاد**.
+- [x] 🔴 **ریسمان و همگام‌سازی** — ✅ **انجام شد در v0.6**: مدل ریسمان مهمان
+  (چند context با حافظهٔ مشترک + زمان‌بند cooperative با quantum و blocking
+  واقعی): `CreateThread/ExitThread/Resume/Suspend/SwitchToThread, SleepEx,
+  WaitForSingleObject(Ex)/WaitForMultipleObjects (تک/همه، timeout)،
+  CreateEventA/W/SetEvent/ResetEvent/PulseEvent (auto/manual)،
+  CreateMutexA/W/ReleaseMutex (مالکیت + بازگشتی + abandoned)،
+  CreateSemaphoreA/W/ReleaseSemaphore، InitializeCriticalSection(AndSpinCount)/
+  Enter/Leave/TryEnter/Delete (بازگشتی)، TlsAlloc/Free/Get/Set (آرایهٔ TLS در
+  TEB)، InterlockedIncrement/Decrement/Exchange/CompareExchange/ExchangeAdd،
+  GetExitCodeThread. **۹ تست سطح CPU + ۱ selftest + ۱ integration با IAT واقعی**.
+  فایل: `src/sched.rs`. (موازی‌سازی میزبان واقعی هنوز نیست — semantics درست،
+  اجرا cooperative.)
 - [x] 🔴 **ماژول/پروسه — اطلاعات سیستم** — ✅ **انجام شد در v0.5**:
   `GetSystemInfo` (ساختار کامل x64 و x86)، `GetVersionExA` (Win10 19041)،
   `IsProcessorFeaturePresent` (SSE/SSE2/…)، `GetCurrentProcess/Thread`
@@ -269,10 +283,17 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 
 ### ل) پنجره و پیام — 🔴 بحرانی
 
-- [ ] 🔴 **کلاس پنجره و پیام**: `RegisterClassEx, CreateWindowEx, DefWindowProc,
-  PeekMessage/GetMessage/TranslateMessage/DispatchMessage, ShowWindow,
-  UpdateWindow, SetWindowLong/GetWindowLong, DestroyWindow`. حلقهٔ پیام ویندوز
-  قلب هر بازی Win32 است. تلاش: زیاد.
+- [x] 🔴 **کلاس پنجره و پیام** — ✅ **انجام شد در v0.6**: `RegisterClassExA/W,
+  CreateWindowExA/W (با WM_CREATE به WndProc مهمان)، DefWindowProcA/W,
+  DestroyWindow, ShowWindow, UpdateWindow, GetMessageA/W (مسدودشدن واقعی)،
+  PeekMessageA/W, TranslateMessage, DispatchMessageA/W (فراخوانی WndProc از
+  طریق call_guest)، PostQuitMessage, PostMessage/SendMessage, GetClientRect/
+  GetWindowRect, SetWindowPos/MoveWindow, GetSystemMetrics, Set/GetWindowLong,
+  Set/GetWindowText, LoadCursor/LoadIcon/SetCursor/ShowCursor, MessageBox,
+  InvalidateRect/BeginPaint/EndPaint/GetDC/ReleaseDC, AdjustWindowRect,
+  ClientToScreen/ScreenToClient, ChangeDisplaySettings/EnumDisplaySettings.
+  ورودی صفحه‌کلید نمایشگر زنده به WM_KEYDOWN/UP/CHAR نگاشت می‌شود.
+  **۲ تست + ۱ selftest (حلقهٔ کامل پیام با WndProc مهمان)**. فایل: `src/window.rs`.
 - [ ] 🟠 **نگاشت پنجره به نمایشگر میزبان**: پنجرهٔ مهمان باید به همان سرور
   نمایشگر فعلی (یا یک surface Vulkan) وصل شود؛ اندازه، fullscreen، cursor.
   تلاش: متوسط.
@@ -301,10 +322,10 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 | 1 | x87 FPU + SSE کامل (مفسر) | 🔴 | زیاد | x87 ✅ (v0.5)؛ SSE کامل‌تر مانده |
 | 2 | بارگذاری DLL + relocation + TLS | 🔴 | زیاد | relocation ✅ (v0.5)؛ DLL/TLS مانده |
 | 3 | فایل I/O + ماژول/پروسه | 🔴 | زیاد | هستهٔ فایل + sysinfo ✅ (v0.5)؛ فهرست پوشه مانده |
-| 4 | ریسمان + همگام‌سازی | 🔴 | بسیار زیاد | 1,3 |
-| 5 | SEH + سگمنت/TEB/PEB | 🔴 | زیاد | 1 |
+| 4 | ریسمان + همگام‌سازی | 🔴 | بسیار زیاد | ✅ v0.6 (cooperative) |
+| 5 | SEH + سگمنت/TEB/PEB | 🔴 | زیاد | ✅ v0.6 (x86؛ جدولی x64 مانده) |
 | 6 | JIT ۳۲-بیتی (+SSE/x87) | 🔴 | بسیار زیاد | 1 |
-| 7 | پنجره/پیام + نگاشت نمایشگر | 🔴 | زیاد | 3 |
+| 7 | پنجره/پیام + نگاشت نمایشگر | 🔴 | زیاد | ✅ v0.6 (user32 + ورودی) |
 | 8 | Direct3D9 → Vulkan + SM3.0 | 🔴 | بسیار زیاد | 2,4,7 |
 | 9 | صدا (Wwise→بک‌اند میزبان) | 🟠 | زیاد | 4 |
 | 10 | ورودی (DInput/XInput/ماوس) | 🟠 | متوسط | 7 |
@@ -357,8 +378,10 @@ Bink واقعی (یا skip)، Scaleform واقعی (یا منوی حداقلی).
 3. **سنجش‌پذیری**: هر فاز باید یک آزمون end-to-end داشته باشد (مثل تست رندر
    بازی فعلی) تا پیشرفت واقعی بماند، نه ادعا.
 
-**جمع‌بندی:** سیمرغِ v0.5 حالا x87 کامل، base relocation و هستهٔ فایل I/O +
-اطلاعات سیستم دارد (۸۷ تست پاس، JIT ~۱۲۳۰ MIPS) — سه گامِ اولِ نقشهٔ راه.
-برای Darksiders 2 هنوز شکاف‌های بزرگ (بارگذار DLL، ریسمان/SEH، JIT ۳۲-بیتی،
-پنجره/پیام و Direct3D9→Vulkan) باید پر شوند. این سند همان فهرستِ کارِ آمادهٔ
-تبدیل به issue/مرحله است و پیشرفت هر فاز در آن علامت می‌خورد.
+**جمع‌بندی:** سیمرغِ v0.6 حالا x87 کامل، base relocation، فایل I/O،
+**ریسمان/همگام‌سازی، SEH x86، TEB/PEB و پنجره/پیام** دارد (۱۰۵ تست پاس،
+JIT ~۱۲۳۹ MIPS) — ردیف‌های ۱ تا ۵ و ۷ ماتریس (هستهٔ فاز A). برای اجرای یک
+بازی واقعیِ قدیمی مثل **Project IGI (2000، D3D7)** حالا زیرساخت CPU/حافظه/
+ریسمان/پنجره مهیاست؛ گام بعدی **بارگذاری DLL و Direct3D7→گرافیک میزبان** است
+(بخش «نقشهٔ IGI» در پایین). برای Darksiders 2 هنوز بارگذار DLL، JIT ۳۲-بیتی
+و Direct3D9→Vulkan مانده. این سند فهرستِ کارِ آمادهٔ تبدیل به issue/مرحله است.

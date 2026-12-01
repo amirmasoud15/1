@@ -12,10 +12,11 @@
 
 use std::io::Write;
 
-use crate::cpu::{Cpu, RAX, RCX, RDX, RDI, RSI};
+use crate::cpu::{Cpu, RAX, RCX, RDX, RDI, RSI, RSP};
 use crate::error::{Error, Result};
 use crate::memory::PAGE;
 use crate::pe::PeFile;
+use crate::sched::{now_ns, SyncObj, ThreadState, WaitKind, INFINITE, WAIT_TIMEOUT, WAIT_FAILED};
 
 pub const THUNK_BASE: u64 = 0x0000_7F00_0000_0000;
 /// 32-bit guests cannot address THUNK_BASE, so they use a low reserved region.
@@ -68,6 +69,96 @@ pub const TH_GETCOMMANDLINEA: u32 = 38;
 pub const TH_VIRTUALPROTECT: u32 = 39;
 pub const TH_GETCURRENTPROCESS: u32 = 40;
 pub const TH_GETCURRENTTHREAD: u32 = 41;
+// Internal sentinels (never imported by name).
+pub const TH_THREAD_EXIT: u32 = 42;      // thread proc RET target: ExitThread(RAX)
+pub const TH_CALLBACK_RETURN: u32 = 43;  // call_guest return sentinel (no-op)
+// Threads + synchronization.
+pub const TH_CREATETHREAD: u32 = 44;
+pub const TH_EXITTHREAD: u32 = 45;
+pub const TH_RESUMETHREAD: u32 = 46;
+pub const TH_SUSPENDTHREAD: u32 = 47;
+pub const TH_SWITCHTOTHREAD: u32 = 48;
+pub const TH_SLEEPEX: u32 = 49;
+pub const TH_WAITFORSINGLEOBJECT: u32 = 50;
+pub const TH_WAITFORSINGLEOBJECTEX: u32 = 51;
+pub const TH_WAITFORMULTIPLEOBJECTS: u32 = 52;
+pub const TH_CREATEEVENTA: u32 = 53;
+pub const TH_CREATEEVENTW: u32 = 54;
+pub const TH_SETEVENT: u32 = 55;
+pub const TH_RESETEVENT: u32 = 56;
+pub const TH_PULSEEVENT: u32 = 57;
+pub const TH_CREATEMUTEXA: u32 = 58;
+pub const TH_CREATEMUTEXW: u32 = 59;
+pub const TH_RELEASEMUTEX: u32 = 60;
+pub const TH_CREATESEMAPHOREA: u32 = 61;
+pub const TH_CREATESEMAPHOREW: u32 = 62;
+pub const TH_RELEASESEMAPHORE: u32 = 63;
+pub const TH_INITCRITICALSECTION: u32 = 64;
+pub const TH_INITCRITICALSECTIONANDSPINCOUNT: u32 = 65;
+pub const TH_ENTERCRITICALSECTION: u32 = 66;
+pub const TH_LEAVECRITICALSECTION: u32 = 67;
+pub const TH_DELETECRITICALSECTION: u32 = 68;
+pub const TH_TRYENTERCRITICALSECTION: u32 = 69;
+pub const TH_TLSALLOC: u32 = 70;
+pub const TH_TLSFREE: u32 = 71;
+pub const TH_TLSGETVALUE: u32 = 72;
+pub const TH_TLSSETVALUE: u32 = 73;
+pub const TH_INTERLOCKEDINCREMENT: u32 = 74;
+pub const TH_INTERLOCKEDDECREMENT: u32 = 75;
+pub const TH_INTERLOCKEDEXCHANGE: u32 = 76;
+pub const TH_INTERLOCKEDCOMPAREEXCHANGE: u32 = 77;
+pub const TH_INTERLOCKEDEXCHANGEADD: u32 = 78;
+pub const TH_GETEXITCODETHREAD: u32 = 79;
+// SEH (x86 FS:[0] chain).
+pub const TH_RAISEEXCEPTION: u32 = 80;
+pub const TH_RTLUNWIND: u32 = 81;
+// Win32 windowing + message loop (user32).
+pub const TH_REGISTERCLASSEXA: u32 = 82;
+pub const TH_REGISTERCLASSEXW: u32 = 83;
+pub const TH_CREATEWINDOWEXA: u32 = 84;
+pub const TH_CREATEWINDOWEXW: u32 = 85;
+pub const TH_DEFWINDOWPROCA: u32 = 86;
+pub const TH_DEFWINDOWPROCW: u32 = 87;
+pub const TH_DESTROYWINDOW: u32 = 88;
+pub const TH_SHOWWINDOW: u32 = 89;
+pub const TH_UPDATEWINDOW: u32 = 90;
+pub const TH_GETMESSAGEA: u32 = 91;
+pub const TH_GETMESSAGEW: u32 = 92;
+pub const TH_PEEKMESSAGEA: u32 = 93;
+pub const TH_PEEKMESSAGEW: u32 = 94;
+pub const TH_TRANSLATEMESSAGE: u32 = 95;
+pub const TH_DISPATCHMESSAGEA: u32 = 96;
+pub const TH_DISPATCHMESSAGEW: u32 = 97;
+pub const TH_POSTQUITMESSAGE: u32 = 98;
+pub const TH_POSTMESSAGEA: u32 = 99;
+pub const TH_SENDMESSAGEA: u32 = 100;
+pub const TH_GETCLIENTRECT: u32 = 101;
+pub const TH_GETWINDOWRECT: u32 = 102;
+pub const TH_SETWINDOWPOS: u32 = 103;
+pub const TH_MOVEWINDOW: u32 = 104;
+pub const TH_GETSYSTEMMETRICS: u32 = 105;
+pub const TH_SETWINDOWLONGA: u32 = 106;
+pub const TH_GETWINDOWLONGA: u32 = 107;
+pub const TH_SETWINDOWTEXTA: u32 = 108;
+pub const TH_GETWINDOWTEXTA: u32 = 109;
+pub const TH_LOADCURSORA: u32 = 110;
+pub const TH_LOADICONA: u32 = 111;
+pub const TH_SETCURSOR: u32 = 112;
+pub const TH_SHOWCURSOR: u32 = 113;
+pub const TH_MESSAGEBOXA: u32 = 114;
+pub const TH_INVALIDATERECT: u32 = 115;
+pub const TH_BEGINPAINT: u32 = 116;
+pub const TH_ENDPAINT: u32 = 117;
+pub const TH_GETDC: u32 = 118;
+pub const TH_RELEASEDC: u32 = 119;
+pub const TH_ADJUSTWINDOWRECT: u32 = 120;
+pub const TH_CLIENTTOSCREEN: u32 = 121;
+pub const TH_SCREENTOCLIENT: u32 = 122;
+pub const TH_SETFOREGROUNDWINDOW: u32 = 123;
+pub const TH_SETFOCUS: u32 = 124;
+pub const TH_GETFOREGROUNDWINDOW: u32 = 125;
+pub const TH_CHANGEDISPLAYSETTINGSA: u32 = 126;
+pub const TH_ENUMDISPLAYSETTINGSA: u32 = 127;
 
 const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -115,6 +206,92 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_VIRTUALPROTECT, "kernel32!VirtualProtect"),
     (TH_GETCURRENTPROCESS, "kernel32!GetCurrentProcess"),
     (TH_GETCURRENTTHREAD, "kernel32!GetCurrentThread"),
+    (TH_THREAD_EXIT, "kernel32!_thread_exit_trampoline"),
+    (TH_CALLBACK_RETURN, "kernel32!_callback_return"),
+    (TH_CREATETHREAD, "kernel32!CreateThread"),
+    (TH_EXITTHREAD, "kernel32!ExitThread"),
+    (TH_RESUMETHREAD, "kernel32!ResumeThread"),
+    (TH_SUSPENDTHREAD, "kernel32!SuspendThread"),
+    (TH_SWITCHTOTHREAD, "kernel32!SwitchToThread"),
+    (TH_SLEEPEX, "kernel32!SleepEx"),
+    (TH_WAITFORSINGLEOBJECT, "kernel32!WaitForSingleObject"),
+    (TH_WAITFORSINGLEOBJECTEX, "kernel32!WaitForSingleObjectEx"),
+    (TH_WAITFORMULTIPLEOBJECTS, "kernel32!WaitForMultipleObjects"),
+    (TH_CREATEEVENTA, "kernel32!CreateEventA"),
+    (TH_CREATEEVENTW, "kernel32!CreateEventW"),
+    (TH_SETEVENT, "kernel32!SetEvent"),
+    (TH_RESETEVENT, "kernel32!ResetEvent"),
+    (TH_PULSEEVENT, "kernel32!PulseEvent"),
+    (TH_CREATEMUTEXA, "kernel32!CreateMutexA"),
+    (TH_CREATEMUTEXW, "kernel32!CreateMutexW"),
+    (TH_RELEASEMUTEX, "kernel32!ReleaseMutex"),
+    (TH_CREATESEMAPHOREA, "kernel32!CreateSemaphoreA"),
+    (TH_CREATESEMAPHOREW, "kernel32!CreateSemaphoreW"),
+    (TH_RELEASESEMAPHORE, "kernel32!ReleaseSemaphore"),
+    (TH_INITCRITICALSECTION, "kernel32!InitializeCriticalSection"),
+    (TH_INITCRITICALSECTIONANDSPINCOUNT, "kernel32!InitializeCriticalSectionAndSpinCount"),
+    (TH_ENTERCRITICALSECTION, "kernel32!EnterCriticalSection"),
+    (TH_LEAVECRITICALSECTION, "kernel32!LeaveCriticalSection"),
+    (TH_DELETECRITICALSECTION, "kernel32!DeleteCriticalSection"),
+    (TH_TRYENTERCRITICALSECTION, "kernel32!TryEnterCriticalSection"),
+    (TH_TLSALLOC, "kernel32!TlsAlloc"),
+    (TH_TLSFREE, "kernel32!TlsFree"),
+    (TH_TLSGETVALUE, "kernel32!TlsGetValue"),
+    (TH_TLSSETVALUE, "kernel32!TlsSetValue"),
+    (TH_INTERLOCKEDINCREMENT, "kernel32!InterlockedIncrement"),
+    (TH_INTERLOCKEDDECREMENT, "kernel32!InterlockedDecrement"),
+    (TH_INTERLOCKEDEXCHANGE, "kernel32!InterlockedExchange"),
+    (TH_INTERLOCKEDCOMPAREEXCHANGE, "kernel32!InterlockedCompareExchange"),
+    (TH_INTERLOCKEDEXCHANGEADD, "kernel32!InterlockedExchangeAdd"),
+    (TH_GETEXITCODETHREAD, "kernel32!GetExitCodeThread"),
+    (TH_RAISEEXCEPTION, "kernel32!RaiseException"),
+    (TH_RTLUNWIND, "ntdll!RtlUnwind"),
+    (TH_REGISTERCLASSEXA, "user32!RegisterClassExA"),
+    (TH_REGISTERCLASSEXW, "user32!RegisterClassExW"),
+    (TH_CREATEWINDOWEXA, "user32!CreateWindowExA"),
+    (TH_CREATEWINDOWEXW, "user32!CreateWindowExW"),
+    (TH_DEFWINDOWPROCA, "user32!DefWindowProcA"),
+    (TH_DEFWINDOWPROCW, "user32!DefWindowProcW"),
+    (TH_DESTROYWINDOW, "user32!DestroyWindow"),
+    (TH_SHOWWINDOW, "user32!ShowWindow"),
+    (TH_UPDATEWINDOW, "user32!UpdateWindow"),
+    (TH_GETMESSAGEA, "user32!GetMessageA"),
+    (TH_GETMESSAGEW, "user32!GetMessageW"),
+    (TH_PEEKMESSAGEA, "user32!PeekMessageA"),
+    (TH_PEEKMESSAGEW, "user32!PeekMessageW"),
+    (TH_TRANSLATEMESSAGE, "user32!TranslateMessage"),
+    (TH_DISPATCHMESSAGEA, "user32!DispatchMessageA"),
+    (TH_DISPATCHMESSAGEW, "user32!DispatchMessageW"),
+    (TH_POSTQUITMESSAGE, "user32!PostQuitMessage"),
+    (TH_POSTMESSAGEA, "user32!PostMessageA"),
+    (TH_SENDMESSAGEA, "user32!SendMessageA"),
+    (TH_GETCLIENTRECT, "user32!GetClientRect"),
+    (TH_GETWINDOWRECT, "user32!GetWindowRect"),
+    (TH_SETWINDOWPOS, "user32!SetWindowPos"),
+    (TH_MOVEWINDOW, "user32!MoveWindow"),
+    (TH_GETSYSTEMMETRICS, "user32!GetSystemMetrics"),
+    (TH_SETWINDOWLONGA, "user32!SetWindowLongA"),
+    (TH_GETWINDOWLONGA, "user32!GetWindowLongA"),
+    (TH_SETWINDOWTEXTA, "user32!SetWindowTextA"),
+    (TH_GETWINDOWTEXTA, "user32!GetWindowTextA"),
+    (TH_LOADCURSORA, "user32!LoadCursorA"),
+    (TH_LOADICONA, "user32!LoadIconA"),
+    (TH_SETCURSOR, "user32!SetCursor"),
+    (TH_SHOWCURSOR, "user32!ShowCursor"),
+    (TH_MESSAGEBOXA, "user32!MessageBoxA"),
+    (TH_INVALIDATERECT, "user32!InvalidateRect"),
+    (TH_BEGINPAINT, "user32!BeginPaint"),
+    (TH_ENDPAINT, "user32!EndPaint"),
+    (TH_GETDC, "user32!GetDC"),
+    (TH_RELEASEDC, "user32!ReleaseDC"),
+    (TH_ADJUSTWINDOWRECT, "user32!AdjustWindowRect"),
+    (TH_CLIENTTOSCREEN, "user32!ClientToScreen"),
+    (TH_SCREENTOCLIENT, "user32!ScreenToClient"),
+    (TH_SETFOREGROUNDWINDOW, "user32!SetForegroundWindow"),
+    (TH_SETFOCUS, "user32!SetFocus"),
+    (TH_GETFOREGROUNDWINDOW, "user32!GetForegroundWindow"),
+    (TH_CHANGEDISPLAYSETTINGSA, "user32!ChangeDisplaySettingsA"),
+    (TH_ENUMDISPLAYSETTINGSA, "user32!EnumDisplaySettingsA"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -184,6 +361,66 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_VIRTUALPROTECT => 4,
         TH_GETCURRENTPROCESS => 0,
         TH_GETCURRENTTHREAD => 0,
+        TH_THREAD_EXIT | TH_CALLBACK_RETURN => 0,
+        TH_CREATETHREAD => 6,
+        TH_EXITTHREAD => 1,
+        TH_RESUMETHREAD | TH_SUSPENDTHREAD => 1,
+        TH_SWITCHTOTHREAD => 0,
+        TH_SLEEPEX => 2,
+        TH_WAITFORSINGLEOBJECT => 2,
+        TH_WAITFORSINGLEOBJECTEX => 3,
+        TH_WAITFORMULTIPLEOBJECTS => 4,
+        TH_CREATEEVENTA | TH_CREATEEVENTW => 4,
+        TH_SETEVENT | TH_RESETEVENT | TH_PULSEEVENT => 1,
+        TH_CREATEMUTEXA | TH_CREATEMUTEXW => 3,
+        TH_RELEASEMUTEX => 1,
+        TH_CREATESEMAPHOREA | TH_CREATESEMAPHOREW => 4,
+        TH_RELEASESEMAPHORE => 3,
+        TH_INITCRITICALSECTION => 1,
+        TH_INITCRITICALSECTIONANDSPINCOUNT => 2,
+        TH_ENTERCRITICALSECTION | TH_LEAVECRITICALSECTION
+        | TH_DELETECRITICALSECTION | TH_TRYENTERCRITICALSECTION => 1,
+        TH_TLSALLOC => 0,
+        TH_TLSFREE | TH_TLSGETVALUE => 1,
+        TH_TLSSETVALUE => 2,
+        TH_INTERLOCKEDINCREMENT | TH_INTERLOCKEDDECREMENT => 1,
+        TH_INTERLOCKEDEXCHANGE | TH_INTERLOCKEDEXCHANGEADD => 2,
+        TH_INTERLOCKEDCOMPAREEXCHANGE => 3,
+        TH_GETEXITCODETHREAD => 2,
+        TH_RAISEEXCEPTION | TH_RTLUNWIND => 4,
+        TH_REGISTERCLASSEXA | TH_REGISTERCLASSEXW => 1,
+        TH_CREATEWINDOWEXA | TH_CREATEWINDOWEXW => 12,
+        TH_DEFWINDOWPROCA | TH_DEFWINDOWPROCW => 4,
+        TH_DESTROYWINDOW => 1,
+        TH_SHOWWINDOW => 2,
+        TH_UPDATEWINDOW => 1,
+        TH_GETMESSAGEA | TH_GETMESSAGEW => 4,
+        TH_PEEKMESSAGEA | TH_PEEKMESSAGEW => 5,
+        TH_TRANSLATEMESSAGE => 1,
+        TH_DISPATCHMESSAGEA | TH_DISPATCHMESSAGEW => 1,
+        TH_POSTQUITMESSAGE => 1,
+        TH_POSTMESSAGEA | TH_SENDMESSAGEA => 4,
+        TH_GETCLIENTRECT | TH_GETWINDOWRECT => 2,
+        TH_SETWINDOWPOS => 7,
+        TH_MOVEWINDOW => 6,
+        TH_GETSYSTEMMETRICS => 1,
+        TH_SETWINDOWLONGA => 3,
+        TH_GETWINDOWLONGA => 2,
+        TH_SETWINDOWTEXTA => 2,
+        TH_GETWINDOWTEXTA => 3,
+        TH_LOADCURSORA | TH_LOADICONA => 2,
+        TH_SETCURSOR | TH_SHOWCURSOR => 1,
+        TH_MESSAGEBOXA => 4,
+        TH_INVALIDATERECT => 3,
+        TH_BEGINPAINT | TH_ENDPAINT => 2,
+        TH_GETDC => 1,
+        TH_RELEASEDC => 2,
+        TH_ADJUSTWINDOWRECT => 3,
+        TH_CLIENTTOSCREEN | TH_SCREENTOCLIENT => 2,
+        TH_SETFOREGROUNDWINDOW | TH_SETFOCUS => 1,
+        TH_GETFOREGROUNDWINDOW => 0,
+        TH_CHANGEDISPLAYSETTINGSA => 2,
+        TH_ENUMDISPLAYSETTINGSA => 3,
         _ => 0,
     }
 }
@@ -232,7 +469,15 @@ fn builtin_id(func: &str) -> Option<u32> {
         "VirtualProtect" => TH_VIRTUALPROTECT,
         "GetCurrentProcess" => TH_GETCURRENTPROCESS,
         "GetCurrentThread" => TH_GETCURRENTTHREAD,
-        _ => return None,
+        // Everything else resolves straight from the BUILTINS table.
+        _ => {
+            for &(id, name) in BUILTINS {
+                if let Some(pos) = name.find('!') {
+                    if &name[pos + 1..] == func { return Some(id); }
+                }
+            }
+            return None;
+        }
     })
 }
 
@@ -288,7 +533,7 @@ fn emit(cpu: &mut Cpu, data: &[u8]) {
 }
 
 /// Read a NUL-terminated guest string (ANSI if `wide` is false, UTF-16 else).
-fn read_guest_str(cpu: &Cpu, ptr: u64, wide: bool) -> String {
+pub(crate) fn read_guest_str(cpu: &Cpu, ptr: u64, wide: bool) -> String {
     if ptr == 0 { return String::new(); }
     if wide {
         let mut out: Vec<u16> = Vec::new();
@@ -391,9 +636,21 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_GETTICKCOUNT64 => cpu.start.elapsed().as_millis() as u64,
         TH_GETTICKCOUNT => cpu.start.elapsed().as_millis() as u32 as u64,
-        TH_SLEEP => {
-            let ms = arg(cpu, 0);
-            if ms > 0 { std::thread::sleep(std::time::Duration::from_millis(ms.min(1000))); }
+        TH_SLEEP | TH_SLEEPEX => {
+            let ms = arg(cpu, 0) as u32;
+            cpu.ensure_main_thread();
+            let i = cpu.cur_thread;
+            if ms == 0 {
+                cpu.threads[i].state = ThreadState::Ready; // yield quantum
+            } else if cpu.in_callback == 0 {
+                let deadline = if ms == INFINITE { u64::MAX }
+                               else { now_ns().wrapping_add(ms as u64 * 1_000_000) };
+                cpu.threads[i].wait = WaitKind::Sleep { deadline };
+                cpu.threads[i].state = ThreadState::Blocked;
+            } else {
+                // Inside a guest callback we cannot context-switch; approximate.
+                std::thread::sleep(std::time::Duration::from_millis(ms.min(10) as u64));
+            }
             0
         }
         TH_GETASYNCKEYSTATE => {
@@ -531,7 +788,7 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             match arg(cpu, 0) { 6 | 10 | 12 | 13 | 14 | 15 | 17 | 20 | 23 | 25 => 1, _ => 0 }
         }
         TH_GETCURRENTPROCESSID => 1000,
-        TH_GETCURRENTTHREADID => 1001,
+        TH_GETCURRENTTHREADID => cpu.cur_tid() as u64,
         TH_GETCURRENTPROCESS => u64::MAX,       // pseudo-handle (current process)
         TH_GETCURRENTTHREAD => u64::MAX - 1,    // pseudo-handle (current thread)
         TH_ISDEBUGGERPRESENT => 0,
@@ -572,6 +829,247 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             let old = arg(cpu, 3);
             if old != 0 { cpu.mem.w32(old, 0x40); } // PAGE_EXECUTE_READWRITE
             1
+        }
+        // ---- threads + synchronization ----
+        TH_THREAD_EXIT => {
+            // Reached via RET from a thread proc: exit with the proc's return value.
+            cpu.ensure_main_thread();
+            let i = cpu.cur_thread;
+            cpu.threads[i].exit_code = cpu.r[RAX] as u32;
+            cpu.threads[i].state = ThreadState::Dead;
+            0
+        }
+        TH_CALLBACK_RETURN => 0, // sentinel; call_guest breaks before executing it
+        TH_CREATETHREAD => {
+            let start = arg(cpu, 2);
+            let param = arg(cpu, 3);
+            let flags = arg(cpu, 4);
+            let tid_ptr = arg(cpu, 5);
+            let (h, tid) = cpu.spawn_thread(start, param, flags & 4 != 0);
+            if tid_ptr != 0 { cpu.mem.w32(tid_ptr, tid); }
+            h
+        }
+        TH_EXITTHREAD => {
+            cpu.ensure_main_thread();
+            let i = cpu.cur_thread;
+            cpu.threads[i].exit_code = arg(cpu, 0) as u32;
+            cpu.threads[i].state = ThreadState::Dead;
+            0
+        }
+        TH_RESUMETHREAD => { if cpu.resume_thread(arg(cpu, 0)) { 0 } else { u64::MAX } }
+        TH_SUSPENDTHREAD => {
+            let h = arg(cpu, 0);
+            let tid = match cpu.sync_objs.get(&h) { Some(SyncObj::Thread { tid }) => *tid, _ => return u64::MAX };
+            if let Some(i) = cpu.threads.iter().position(|t| t.tid == tid) {
+                if cpu.threads[i].state != ThreadState::Dead {
+                    cpu.threads[i].state = ThreadState::Suspended;
+                }
+                0
+            } else { u64::MAX }
+        }
+        TH_SWITCHTOTHREAD => {
+            cpu.ensure_main_thread();
+            let i = cpu.cur_thread;
+            cpu.threads[i].state = ThreadState::Ready; // maybe_schedule picks next
+            1
+        }
+        TH_WAITFORSINGLEOBJECT | TH_WAITFORSINGLEOBJECTEX => {
+            let h = arg(cpu, 0);
+            let timeout = arg(cpu, 1) as u32;
+            let tid = cpu.cur_tid();
+            let handles = vec![h];
+            if let Some(res) = cpu.wait_try(&handles, false, tid) { return res; }
+            if timeout == 0 { return WAIT_TIMEOUT; }
+            if cpu.in_callback > 0 { return WAIT_TIMEOUT; } // cannot block in a callback
+            cpu.block_on_objects(handles, false, timeout);
+            0 // final result written into saved RAX on wake
+        }
+        TH_WAITFORMULTIPLEOBJECTS => {
+            let count = arg(cpu, 0) as usize;
+            let ptr = arg(cpu, 1);
+            let all = arg(cpu, 2) != 0;
+            let timeout = arg(cpu, 3) as u32;
+            let mut handles = Vec::new();
+            for i in 0..count.min(64) {
+                let h = if cpu.mode == 32 { cpu.mem.r32(ptr + i as u64 * 4) as u64 }
+                        else { cpu.mem.r64(ptr + i as u64 * 8) };
+                handles.push(h);
+            }
+            let tid = cpu.cur_tid();
+            if let Some(res) = cpu.wait_try(&handles, all, tid) { return res; }
+            if timeout == 0 { return WAIT_TIMEOUT; }
+            if cpu.in_callback > 0 { return WAIT_TIMEOUT; }
+            cpu.block_on_objects(handles, all, timeout);
+            0
+        }
+        TH_CREATEEVENTA | TH_CREATEEVENTW => {
+            let manual = arg(cpu, 1) != 0;
+            let initial = arg(cpu, 2) != 0;
+            let h = cpu.next_handle; cpu.next_handle += 1;
+            cpu.sync_objs.insert(h, SyncObj::Event { manual, signaled: initial });
+            h
+        }
+        TH_SETEVENT => {
+            if let Some(SyncObj::Event { signaled, .. }) = cpu.sync_objs.get_mut(&arg(cpu, 0)) {
+                *signaled = true; 1
+            } else { cpu.last_error = 6; 0 }
+        }
+        TH_RESETEVENT => {
+            if let Some(SyncObj::Event { signaled, .. }) = cpu.sync_objs.get_mut(&arg(cpu, 0)) {
+                *signaled = false; 1
+            } else { cpu.last_error = 6; 0 }
+        }
+        TH_PULSEEVENT => {
+            let h = arg(cpu, 0);
+            if let Some(SyncObj::Event { signaled, .. }) = cpu.sync_objs.get_mut(&h) { *signaled = true; }
+            // Wake anyone blocked on it right now, then reset (pulse semantics).
+            let n = cpu.threads.len();
+            for i in 0..n {
+                if cpu.threads[i].state == ThreadState::Blocked {
+                    let on_it = match cpu.threads[i].wait.clone() {
+                        WaitKind::Objects { handles, .. } => handles.contains(&h),
+                        _ => false,
+                    };
+                    if on_it { cpu.wake_thread_pub(i); }
+                }
+            }
+            if let Some(SyncObj::Event { signaled, .. }) = cpu.sync_objs.get_mut(&h) { *signaled = false; }
+            1
+        }
+        TH_CREATEMUTEXA | TH_CREATEMUTEXW => {
+            let initial = arg(cpu, 1) != 0;
+            let tid = if initial { cpu.cur_tid() } else { 0 };
+            let h = cpu.next_handle; cpu.next_handle += 1;
+            cpu.sync_objs.insert(h, SyncObj::Mutex { owner: tid, count: if initial { 1 } else { 0 } });
+            h
+        }
+        TH_RELEASEMUTEX => {
+            let h = arg(cpu, 0);
+            let tid = cpu.cur_tid();
+            let ok = match cpu.sync_objs.get_mut(&h) {
+                Some(SyncObj::Mutex { owner, count }) if *owner == tid => {
+                    *count -= 1; if *count == 0 { *owner = 0; } true
+                }
+                _ => false,
+            };
+            if ok { 1 } else { cpu.last_error = 287; 0 }
+        }
+        TH_CREATESEMAPHOREA | TH_CREATESEMAPHOREW => {
+            let initial = arg(cpu, 1) as i32;
+            let max = arg(cpu, 2) as i32;
+            let h = cpu.next_handle; cpu.next_handle += 1;
+            cpu.sync_objs.insert(h, SyncObj::Semaphore { count: initial, max });
+            h
+        }
+        TH_RELEASESEMAPHORE => {
+            let h = arg(cpu, 0);
+            let rel = arg(cpu, 1) as i32;
+            let prev_ptr = arg(cpu, 2);
+            let ok = match cpu.sync_objs.get_mut(&h) {
+                Some(SyncObj::Semaphore { count, max }) => {
+                    let prev = *count;
+                    if prev_ptr != 0 { cpu.mem.w32(prev_ptr, prev as u32); }
+                    *count = (*count + rel).min(*max);
+                    true
+                }
+                _ => false,
+            };
+            if ok { 1 } else { cpu.last_error = 6; 0 }
+        }
+        TH_INITCRITICALSECTION | TH_INITCRITICALSECTIONANDSPINCOUNT => {
+            let addr = arg(cpu, 0);
+            cpu.crit_secs.insert(addr, crate::sched::CritSec { owner: 0, recursion: 0 });
+            // Zero the guest RTL_CRITICAL_SECTION so code inspecting it sees sane fields.
+            for k in 0..6u64 { cpu.mem.w32(addr + k * 4, 0); }
+            cpu.mem.w32(addr + 4, u32::MAX); // LockCount = -1 (unlocked)
+            if id == TH_INITCRITICALSECTIONANDSPINCOUNT { 1 } else { 0 }
+        }
+        TH_ENTERCRITICALSECTION => {
+            let addr = arg(cpu, 0);
+            let tid = cpu.cur_tid();
+            if !cpu.cs_try_acquire(addr, tid) && cpu.in_callback == 0 {
+                let i = cpu.cur_thread;
+                cpu.threads[i].wait = WaitKind::CritSec { addr };
+                cpu.threads[i].state = ThreadState::Blocked;
+            }
+            0
+        }
+        TH_TRYENTERCRITICALSECTION => {
+            let tid = cpu.cur_tid();
+            if cpu.cs_try_acquire(arg(cpu, 0), tid) { 1 } else { 0 }
+        }
+        TH_LEAVECRITICALSECTION => {
+            let tid = cpu.cur_tid();
+            cpu.cs_release(arg(cpu, 0), tid);
+            0
+        }
+        TH_DELETECRITICALSECTION => { cpu.crit_secs.remove(&arg(cpu, 0)); 0 }
+        TH_TLSALLOC => {
+            cpu.ensure_main_thread();
+            let mut idx = 0u32;
+            while idx < 64 {
+                if cpu.tls_bitmap & (1u64 << idx) == 0 {
+                    cpu.tls_bitmap |= 1u64 << idx;
+                    return idx as u64;
+                }
+                idx += 1;
+            }
+            u64::MAX
+        }
+        TH_TLSFREE => { cpu.tls_bitmap &= !(1u64 << (arg(cpu, 0) & 63)); 1 }
+        TH_TLSGETVALUE => { cpu.last_error = 0; cpu.tls_get(arg(cpu, 0) as u32) }
+        TH_TLSSETVALUE => { cpu.tls_set(arg(cpu, 0) as u32, arg(cpu, 1)); 1 }
+        TH_INTERLOCKEDINCREMENT => {
+            let p = arg(cpu, 0);
+            let v = (cpu.mem.r32(p) as i32).wrapping_add(1);
+            cpu.mem.w32(p, v as u32); v as u32 as u64
+        }
+        TH_INTERLOCKEDDECREMENT => {
+            let p = arg(cpu, 0);
+            let v = (cpu.mem.r32(p) as i32).wrapping_sub(1);
+            cpu.mem.w32(p, v as u32); v as u32 as u64
+        }
+        TH_INTERLOCKEDEXCHANGE => {
+            let p = arg(cpu, 0); let v = arg(cpu, 1) as u32;
+            let old = cpu.mem.r32(p); cpu.mem.w32(p, v); old as u64
+        }
+        TH_INTERLOCKEDCOMPAREEXCHANGE => {
+            let p = arg(cpu, 0); let new = arg(cpu, 1) as u32; let expected = arg(cpu, 2) as u32;
+            let old = cpu.mem.r32(p);
+            if old == expected { cpu.mem.w32(p, new); }
+            old as u64
+        }
+        TH_INTERLOCKEDEXCHANGEADD => {
+            let p = arg(cpu, 0); let v = arg(cpu, 1) as u32;
+            let old = cpu.mem.r32(p); cpu.mem.w32(p, old.wrapping_add(v)); old as u64
+        }
+        TH_GETEXITCODETHREAD => {
+            let h = arg(cpu, 0); let ptr = arg(cpu, 1);
+            match cpu.thread_exit_code(h) {
+                Some(code) => { if ptr != 0 { cpu.mem.w32(ptr, code); } 1 }
+                None => { cpu.last_error = 6; 0 }
+            }
+        }
+        // ---- SEH (x86 FS:[0] chain) ----
+        TH_RAISEEXCEPTION => {
+            let code = arg(cpu, 0) as u32;
+            let flags = arg(cpu, 1) as u32;
+            let nargs = arg(cpu, 2) as u32;
+            let args_ptr = arg(cpu, 3);
+            crate::seh::raise(cpu, code, flags, nargs, args_ptr);
+            0
+        }
+        TH_RTLUNWIND => {
+            let target_frame = arg(cpu, 0);
+            let target_ip = arg(cpu, 1);
+            let rec = arg(cpu, 2);
+            let ret_val = arg(cpu, 3);
+            crate::seh::unwind(cpu, target_frame, target_ip, rec, ret_val);
+            ret_val
+        }
+        // ---- Win32 windowing + message loop ----
+        id if id >= TH_REGISTERCLASSEXA && id <= TH_ENUMDISPLAYSETTINGSA => {
+            crate::window::dispatch(cpu, id)
         }
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).

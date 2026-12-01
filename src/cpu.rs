@@ -89,6 +89,35 @@ pub struct Cpu {
     /// Guest command-line string pointer (GetCommandLineA).
     pub cmdline_ptr: u64,
     pub unhandled_filter: u64,
+    /// Guest threads (empty until the first thread-related call).
+    pub threads: Vec<crate::sched::GuestThread>,
+    pub cur_thread: usize,
+    pub sync_objs: std::collections::HashMap<u64, crate::sched::SyncObj>,
+    pub crit_secs: std::collections::HashMap<u64, crate::sched::CritSec>,
+    pub tls_bitmap: u64,
+    pub sched_quantum: u32,
+    /// Nesting depth of call_guest callbacks; scheduling is suppressed inside.
+    pub in_callback: u32,
+    /// Segment bases for FS (x86 TEB) / GS (x64 TEB).
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub peb_base: u64,
+    /// Per-instruction segment override base (added to memory operands).
+    pub cur_seg: u64,
+    /// Set by SEH/RtlUnwind to redirect control flow after a thunk returns.
+    pub redirect_rip: Option<u64>,
+    /// Win32 windowing state (user32).
+    pub windows: std::collections::HashMap<u64, crate::window::Window>,
+    pub classes: std::collections::HashMap<String, crate::window::WinClass>,
+    pub class_atoms: std::collections::HashMap<u64, String>,
+    pub msgq: Vec<crate::window::Msg>,
+    pub next_hwnd: u64,
+    pub next_atom: u64,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub last_keys: u32,
+    /// Scratch page for SEH EXCEPTION_RECORD/CONTEXT construction.
+    pub seh_scratch: u64,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -103,7 +132,13 @@ impl Cpu {
             thunk_labels: HashMap::new(), warnings: Vec::new(),
             last_error: 0, alloc_brk: 0x2000_0000, image_base: 0,
             max_steps: 5_000_000, steps: 0, start: std::time::Instant::now(),
-            display: None, files: HashMap::new(), next_handle: 0x100, cmdline_ptr: 0, unhandled_filter: 0, cur_rex: 0,
+            display: None, files: HashMap::new(), next_handle: 0x100, cmdline_ptr: 0, unhandled_filter: 0,
+            threads: Vec::new(), cur_thread: 0, sync_objs: HashMap::new(), crit_secs: HashMap::new(),
+            tls_bitmap: 0, sched_quantum: 4, in_callback: 0,
+            fs_base: 0, gs_base: 0, peb_base: 0, cur_seg: 0, redirect_rip: None,
+            windows: HashMap::new(), classes: HashMap::new(), class_atoms: HashMap::new(),
+            msgq: Vec::new(), next_hwnd: 0x1_0001, next_atom: 0xC001,
+            screen_w: 1024, screen_h: 768, last_keys: 0, seh_scratch: 0, cur_rex: 0,
         }
     }
 
@@ -254,11 +289,11 @@ impl Cpu {
 
     #[inline]
     fn read_rm(&self, rm: Rm, sz: u8) -> u64 {
-        match rm { Rm::Reg(i) => self.get(i, sz), Rm::Mem(a) => self.mem.read_sz(a, sz) }
+        match rm { Rm::Reg(i) => self.get(i, sz), Rm::Mem(a) => self.mem.read_sz(a.wrapping_add(self.cur_seg), sz) }
     }
     #[inline]
     fn write_rm(&mut self, rm: Rm, sz: u8, v: u64) {
-        match rm { Rm::Reg(i) => self.set(i, sz, v), Rm::Mem(a) => self.mem.write_sz(a, sz, v) }
+        match rm { Rm::Reg(i) => self.set(i, sz, v), Rm::Mem(a) => self.mem.write_sz(a.wrapping_add(self.cur_seg), sz, v) }
     }
 
     fn cond(&self, cc: u8) -> bool {
@@ -395,11 +430,16 @@ impl Cpu {
         if let Some(&id) = self.thunks.get(&self.rip) {
             let ret = win32::dispatch_thunk(self, id);
             self.r[RAX] = ret & MASK64;
-            self.rip = self.pop();
-            if self.mode == 32 {
-                let n = win32::stdcall_nargs(id);
-                self.r[RSP] = self.r[RSP].wrapping_add(n * 4) & 0xFFFF_FFFF;
+            if let Some(ip) = self.redirect_rip.take() {
+                self.rip = ip;
+            } else {
+                self.rip = self.pop();
+                if self.mode == 32 {
+                    let n = win32::stdcall_nargs(id);
+                    self.r[RSP] = self.r[RSP].wrapping_add(n * 4) & 0xFFFF_FFFF;
+                }
             }
+            self.maybe_schedule();
             true
         } else {
             false
@@ -410,15 +450,67 @@ impl Cpu {
         if let Some(&id) = self.thunks.get(&target) {
             let ret = win32::dispatch_thunk(self, id);
             self.r[RAX] = ret & MASK64;
-            self.rip = self.pop();
-            if self.mode == 32 {
-                // stdcall: the callee removes its own stack arguments.
-                let n = win32::stdcall_nargs(id);
-                self.r[RSP] = self.r[RSP].wrapping_add(n * 4) & 0xFFFF_FFFF;
+            if let Some(ip) = self.redirect_rip.take() {
+                // SEH / RtlUnwind: control transfers elsewhere; no pop.
+                self.rip = ip;
+            } else {
+                self.rip = self.pop();
+                if self.mode == 32 {
+                    // stdcall: the callee removes its own stack arguments.
+                    let n = win32::stdcall_nargs(id);
+                    self.r[RSP] = self.r[RSP].wrapping_add(n * 4) & 0xFFFF_FFFF;
+                }
             }
+            // Switch away if the thunk blocked/exited the current thread.
+            self.maybe_schedule();
         } else {
             self.rip = if self.mode == 32 { target & 0xFFFF_FFFF } else { target };
         }
+    }
+
+    /// Call a guest function from host/thunk context (WndProc, SEH handlers,
+    /// TLS callbacks). Runs a nested interpreter loop until the function
+    /// returns to a sentinel address; scheduling is suppressed while inside.
+    /// `args` are passed with the guest convention (x86 stack / x64 RCX…R9).
+    pub fn call_guest(&mut self, func: u64, args: &[u64]) -> Result<u64> {
+        let sentinel = if self.mode == 32 {
+            crate::win32::THUNK_BASE32 + crate::win32::TH_CALLBACK_RETURN as u64 * crate::win32::THUNK_STRIDE
+        } else {
+            crate::win32::THUNK_BASE + crate::win32::TH_CALLBACK_RETURN as u64 * crate::win32::THUNK_STRIDE
+        };
+        let saved_rip = self.rip;
+        let saved_rsp = self.r[RSP];
+        self.in_callback += 1;
+        if self.mode == 32 {
+            for &a in args.iter().rev() { self.push(a); }
+            self.push(sentinel);
+            self.rip = func & 0xFFFF_FFFF;
+        } else {
+            let regs = [RCX, RDX, 8usize, 9usize];
+            for i in 0..4 { self.r[regs[i]] = if i < args.len() { args[i] } else { 0 }; }
+            let extra = if args.len() > 4 { args.len() - 4 } else { 0 };
+            let frame = (40 + extra as u64 * 8 + 15) & !15u64;
+            let sp = self.r[RSP].wrapping_sub(frame);
+            self.mem.w64(sp, sentinel);
+            for i in 0..extra { self.mem.w64(sp + 40 + i as u64 * 8, args[4 + i]); }
+            self.r[RSP] = sp;
+            self.rip = func;
+        }
+        let mut n = 0u64;
+        while self.rip != sentinel && !self.halted && n < 2_000_000 {
+            if let Err(e) = self.step() {
+                self.in_callback -= 1;
+                self.rip = saved_rip;
+                self.r[RSP] = saved_rsp;
+                return Err(e);
+            }
+            n += 1;
+        }
+        let result = self.r[RAX];
+        self.in_callback -= 1;
+        self.rip = saved_rip;
+        self.r[RSP] = saved_rsp;
+        Ok(result)
     }
 
     // ---- string operations (MOVS/STOS/LODS/CMPS/SCAS) with REP ----
@@ -478,10 +570,25 @@ impl Cpu {
 
     // ---- one instruction ----
     pub fn step(&mut self) -> Result<()> {
+        // RIP landed on a thunk via RET (thread-exit trampoline or callback
+        // sentinel)? Dispatch without popping — RET already consumed the
+        // return address. Cheap range check keeps the hot path fast.
+        let t = self.rip;
+        if t.wrapping_sub(crate::win32::THUNK_BASE32) < 0x1_0000
+            || t.wrapping_sub(crate::win32::THUNK_BASE) < 0x1_0000
+        {
+            if let Some(&id) = self.thunks.get(&t) {
+                let ret = win32::dispatch_thunk(self, id);
+                self.r[RAX] = ret & MASK64;
+                self.maybe_schedule();
+                return Ok(());
+            }
+        }
         let start = self.rip;
         let mut rex = 0u8;
         let mut op16 = false;
         let mut rep = 0u8;
+        let mut seg = 0u64;
         loop {
             let b = self.mem.load8(self.rip);
             if self.mode == 64 && (0x40..=0x4f).contains(&b) {
@@ -490,12 +597,15 @@ impl Cpu {
                 match b {
                     0x66 => { op16 = true; self.rip += 1; }
                     0xf2 | 0xf3 => { rep = b; self.rip += 1; }
-                    0x67 | 0x2e | 0x3e | 0x26 | 0x36 | 0x64 | 0x65 => { self.rip += 1; }
+                    0x64 => { seg = self.fs_base; self.rip += 1; } // FS (x86 TEB)
+                    0x65 => { seg = self.gs_base; self.rip += 1; } // GS (x64 TEB)
+                    0x67 | 0x2e | 0x3e | 0x26 | 0x36 => { self.rip += 1; }
                     _ => break,
                 }
             }
         }
         self.cur_rex = rex;
+        self.cur_seg = seg;
         let w = rex & 8 != 0;
         let sz: u8 = if w { 8 } else if op16 { 2 } else { 4 };
         let op = self.u8();
@@ -508,6 +618,16 @@ impl Cpu {
                     let v = self.get(reg, s); self.write_rm(rm, s, v);
                 } else {
                     let v = self.read_rm(rm, s); self.set(reg, s, v);
+                }
+            }
+            0xa0 | 0xa1 | 0xa2 | 0xa3 => { // MOV AL/eAX <-> moffs (segment-aware)
+                let addr = if self.mode == 32 && rex == 0 { self.u32() as u64 } else { self.u64() };
+                let a = addr.wrapping_add(self.cur_seg);
+                let s = if matches!(op, 0xa0 | 0xa2) { 1 } else { sz };
+                if matches!(op, 0xa0 | 0xa1) {
+                    let v = self.mem.read_sz(a, s); self.set(RAX, s, v);
+                } else {
+                    let v = self.get(RAX, s); self.mem.write_sz(a, s, v);
                 }
             }
             0xb0..=0xbf => {
@@ -1377,6 +1497,7 @@ impl Cpu {
         while !self.halted && self.steps < self.max_steps {
             self.step()?;
             self.steps += 1;
+            if self.steps & 0x3FF == 0 { self.sched_tick(); }
         }
         if self.steps >= self.max_steps && !self.halted {
             return Err(Error::Fault("step limit exceeded".into()));

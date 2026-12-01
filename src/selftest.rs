@@ -510,6 +510,112 @@ fn pe32_stdcall() -> (bool, String) {
     }
 }
 
+// ---- x86 helpers for the thread/window self-tests (direct thunk calls) ----
+fn th32(id: u32) -> u32 { (win32::THUNK_BASE32 + id as u64 * win32::THUNK_STRIDE) as u32 }
+fn push32(c: &mut Vec<u8>, v: u32) { c.push(0x68); c.extend_from_slice(&v.to_le_bytes()); }
+fn pushmem32(c: &mut Vec<u8>, a: u32) { c.push(0xFF); c.push(0x35); c.extend_from_slice(&a.to_le_bytes()); }
+fn call32(c: &mut Vec<u8>, id: u32, base: u32) {
+    let next = base + c.len() as u32 + 5;
+    c.push(0xE8); c.extend_from_slice(&th32(id).wrapping_sub(next).to_le_bytes());
+}
+fn movmem32(c: &mut Vec<u8>, a: u32, v: u32) {
+    c.extend_from_slice(&[0xC7, 0x05]); c.extend_from_slice(&a.to_le_bytes()); c.extend_from_slice(&v.to_le_bytes());
+}
+fn base_cpu32() -> Cpu {
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 32;
+    win32::register_builtins(&mut cpu);
+    cpu.init_process(0x40_0000);
+    cpu.r[RSP] = 0x9000;
+    cpu.max_steps = 5_000_000;
+    cpu
+}
+
+// ---- test 12: guest threads + auto-reset event (scheduler wake) ----
+fn threads_events() -> (bool, String) {
+    let mut c = Vec::new();
+    push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 0);
+    call32(&mut c, win32::TH_CREATEEVENTA, 0x1000);
+    c.extend_from_slice(&[0xA3, 0x00, 0x70, 0x00, 0x00]);     // event -> [0x7000]
+    push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 0);
+    push32(&mut c, 0x2000); push32(&mut c, 0); push32(&mut c, 0);
+    call32(&mut c, win32::TH_CREATETHREAD, 0x1000);
+    c.extend_from_slice(&[0xA3, 0x04, 0x70, 0x00, 0x00]);     // handle -> [0x7004]
+    push32(&mut c, 0); call32(&mut c, win32::TH_SWITCHTOTHREAD, 0x1000);
+    pushmem32(&mut c, 0x7000); call32(&mut c, win32::TH_SETEVENT, 0x1000);
+    push32(&mut c, 0xFFFF_FFFF); pushmem32(&mut c, 0x7004);
+    call32(&mut c, win32::TH_WAITFORSINGLEOBJECT, 0x1000);
+    pushmem32(&mut c, 0x5000); call32(&mut c, win32::TH_EXITPROCESS, 0x1000);
+    let mut cpu = base_cpu32();
+    cpu.mem.write(0x1000, &c); cpu.rip = 0x1000;
+    let mut t = Vec::new();
+    push32(&mut t, 0xFFFF_FFFF); pushmem32(&mut t, 0x7000);
+    call32(&mut t, win32::TH_WAITFORSINGLEOBJECT, 0x2000);
+    movmem32(&mut t, 0x5000, 0x42);
+    t.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    cpu.mem.write(0x2000, &t);
+    match cpu.run() {
+        Ok(_) if cpu.exit_code == Some(0x42) =>
+            (true, "CreateThread + auto-event wake + WaitForSingleObject = 0x42".into()),
+        Ok(_) => (false, format!("exit={:?} marker={}", cpu.exit_code, cpu.mem.r32(0x5000))),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+// ---- test 13: Win32 window + message loop with a guest WndProc ----
+fn window_loop() -> (bool, String) {
+    let mut c = Vec::new();
+    push32(&mut c, 0x4000); call32(&mut c, win32::TH_REGISTERCLASSEXA, 0x1000);
+    push32(&mut c, 0); push32(&mut c, 0x40_0000); push32(&mut c, 0); push32(&mut c, 0);
+    push32(&mut c, 240); push32(&mut c, 320); push32(&mut c, 0); push32(&mut c, 0);
+    push32(&mut c, 0x00CF_0000); push32(&mut c, 0x4110); push32(&mut c, 0x4100); push32(&mut c, 0);
+    call32(&mut c, win32::TH_CREATEWINDOWEXA, 0x1000);
+    c.extend_from_slice(&[0xA3, 0x00, 0x70, 0x00, 0x00]);
+    push32(&mut c, 1); pushmem32(&mut c, 0x7000);
+    call32(&mut c, win32::TH_SHOWWINDOW, 0x1000);
+    push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 2); pushmem32(&mut c, 0x7000);
+    call32(&mut c, win32::TH_POSTMESSAGEA, 0x1000);           // WM_DESTROY -> quit
+    let loop_pos = 0x1000 + c.len() as u32;
+    push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 0); push32(&mut c, 0x7100);
+    call32(&mut c, win32::TH_GETMESSAGEA, 0x1000);
+    c.extend_from_slice(&[0x85, 0xC0]);
+    let jz = c.len(); c.extend_from_slice(&[0x74, 0x00]);
+    push32(&mut c, 0x7100); call32(&mut c, win32::TH_DISPATCHMESSAGEA, 0x1000);
+    let jmp = c.len(); c.push(0xEB); c.push((loop_pos as i32 - (jmp as i32 + 2)) as i8 as u8);
+    let done = c.len(); c[jz + 1] = (done as i32 - (jz as i32 + 2)) as i8 as u8;
+    pushmem32(&mut c, 0x6004); call32(&mut c, win32::TH_EXITPROCESS, 0x1000);
+    let mut cpu = base_cpu32();
+    cpu.mem.write(0x1000, &c); cpu.rip = 0x1000;
+    for k in 0..12u64 { cpu.mem.w32(0x4000 + k * 4, 0); }
+    cpu.mem.w32(0x4000, 48); cpu.mem.w32(0x4008, 0x2000);
+    cpu.mem.w32(0x4014, 0x40_0000); cpu.mem.w32(0x4028, 0x4100);
+    cpu.mem.write(0x4100, b"SIM\0"); cpu.mem.write(0x4110, b"Simorgh\0");
+    // WndProc: WM_CREATE->[0x6000]=1; WM_PAINT->inc[0x6004]; WM_DESTROY->PostQuitMessage
+    let mut p = Vec::new();
+    p.extend_from_slice(&[0x8B, 0x44, 0x24, 0x08]);           // mov eax,[esp+8] (msg)
+    p.extend_from_slice(&[0x83, 0xF8, 0x01]);
+    let j1 = p.len(); p.extend_from_slice(&[0x75, 0x00]);
+    movmem32(&mut p, 0x6000, 1); p.extend_from_slice(&[0x31, 0xC0, 0xC2, 0x10, 0x00]);
+    let a1 = p.len(); p[j1 + 1] = (a1 as i32 - (j1 as i32 + 2)) as i8 as u8;
+    p.extend_from_slice(&[0x83, 0xF8, 0x0F]);
+    let j2 = p.len(); p.extend_from_slice(&[0x75, 0x00]);
+    p.extend_from_slice(&[0xFF, 0x05, 0x04, 0x60, 0x00, 0x00]); p.extend_from_slice(&[0x31, 0xC0, 0xC2, 0x10, 0x00]);
+    let a2 = p.len(); p[j2 + 1] = (a2 as i32 - (j2 as i32 + 2)) as i8 as u8;
+    p.extend_from_slice(&[0x83, 0xF8, 0x02]);
+    let j3 = p.len(); p.extend_from_slice(&[0x75, 0x00]);
+    push32(&mut p, 0); call32(&mut p, win32::TH_POSTQUITMESSAGE, 0x2000);
+    p.extend_from_slice(&[0x31, 0xC0, 0xC2, 0x10, 0x00]);
+    let a3 = p.len(); p[j3 + 1] = (a3 as i32 - (j3 as i32 + 2)) as i8 as u8;
+    p.extend_from_slice(&[0x31, 0xC0, 0xC2, 0x10, 0x00]);
+    cpu.mem.write(0x2000, &p);
+    match cpu.run() {
+        Ok(_) if cpu.mem.r32(0x6000) == 1 && cpu.mem.r32(0x6004) >= 1 =>
+            (true, format!("RegisterClassEx->CreateWindow->pump: WM_CREATE ok, {} WM_PAINT, clean quit", cpu.mem.r32(0x6004))),
+        Ok(_) => (false, format!("create={} paint={} exit={:?}", cpu.mem.r32(0x6000), cpu.mem.r32(0x6004), cpu.exit_code)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
 /// Run every built-in self-test and return per-test results.
 pub fn run_all() -> Vec<TestResult> {
     let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
@@ -524,6 +630,8 @@ pub fn run_all() -> Vec<TestResult> {
         ("string_rep", string_rep),
         ("sse_float", sse_float),
         ("pe32_stdcall", pe32_stdcall),
+        ("threads_events", threads_events),
+        ("window_loop", window_loop),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();

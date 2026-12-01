@@ -11,7 +11,69 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 11);
+    assert_eq!(results.len(), 13);
+}
+
+/// End-to-end: a PE32 whose import table names the new thread/sync APIs
+/// resolves through the IAT and runs a guest worker thread woken by an
+/// auto-reset event. The worker proc is appended to the code section so the
+/// PE loader maps it; its start address is patched into the CreateThread push.
+#[test]
+fn pe32_threads_events_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("kernel32.dll", &["CreateEventA", "CreateThread", "SwitchToThread",
+                           "SetEvent", "WaitForSingleObject", "ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    let mut call_iat = |code: &mut Vec<u8>, sites: &mut Vec<usize>| {
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+        sites.push(code.len() - 4);
+    };
+    let push = |code: &mut Vec<u8>, v: u32| { code.push(0x68); code.extend_from_slice(&v.to_le_bytes()); };
+    let pushmem = |code: &mut Vec<u8>, a: u32| { code.push(0xFF); code.push(0x35); code.extend_from_slice(&a.to_le_bytes()); };
+    // CreateEventA(0,0,0,0) -> [0x7000]
+    push(&mut code, 0); push(&mut code, 0); push(&mut code, 0); push(&mut code, 0);
+    call_iat(&mut code, &mut sites);
+    code.extend_from_slice(&[0xA3, 0x00, 0x70, 0x00, 0x00]);
+    // CreateThread(0,0, START, 0,0,0) -> [0x7004]; START patched later.
+    push(&mut code, 0); push(&mut code, 0); push(&mut code, 0);
+    let start_push = code.len() + 1; // operand of the next push
+    push(&mut code, 0);              // placeholder START
+    push(&mut code, 0); push(&mut code, 0);
+    call_iat(&mut code, &mut sites);
+    code.extend_from_slice(&[0xA3, 0x04, 0x70, 0x00, 0x00]);
+    push(&mut code, 0); call_iat(&mut code, &mut sites);              // SwitchToThread
+    pushmem(&mut code, 0x7000); call_iat(&mut code, &mut sites);      // SetEvent
+    push(&mut code, 0xFFFF_FFFF); pushmem(&mut code, 0x7004);
+    call_iat(&mut code, &mut sites);                                  // WaitForSingleObject
+    pushmem(&mut code, 0x5000); call_iat(&mut code, &mut sites);      // ExitProcess(marker)
+    // Worker proc appended right after main code (same section).
+    let proc_rva = 0x1000 + code.len() as u32;
+    let proc_va = 0x40_0000 + proc_rva;
+    code[start_push..start_push + 4].copy_from_slice(&proc_va.to_le_bytes());
+    let mut t = Vec::new();
+    push(&mut t, 0xFFFF_FFFF); pushmem(&mut t, 0x7000);
+    // worker calls WaitForSingleObject via direct thunk (registered builtins)
+    let next = proc_va + t.len() as u32 + 5;
+    let wf = (win32::THUNK_BASE32 + win32::TH_WAITFORSINGLEOBJECT as u64 * win32::THUNK_STRIDE) as u32;
+    t.push(0xE8); t.extend_from_slice(&wf.wrapping_sub(next).to_le_bytes());
+    t.extend_from_slice(&[0xC7, 0x05, 0x00, 0x50, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00]); // mov [0x5000],0x42
+    t.extend_from_slice(&[0x31, 0xC0, 0xC3]);                          // xor eax,eax; ret
+    code.extend_from_slice(&t);
+    // Patch IAT call sites.
+    let (raw0, _, _) = build_pe32(&code, b"", imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat = pe0.image_base + pe0.imports[0].iat_rva as u64;
+    for (k, &site) in sites.iter().enumerate() {
+        let a = (iat + k as u64 * 4) as u32;
+        code[site..site + 4].copy_from_slice(&a.to_le_bytes());
+    }
+    let (raw, _, _) = build_pe32(&code, b"", imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 5_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0x42), "worker did not run / event did not wake it");
 }
 
 #[test]

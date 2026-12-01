@@ -830,6 +830,7 @@ pub fn run_jit(cpu: &mut Cpu, jit: &mut Jit) -> Result<u64> {
     while !cpu.halted && cpu.steps < cpu.max_steps {
         // Win32 thunk? (CALL was emitted as push+exit by the JIT)
         if cpu.jit_dispatch_thunk() { cpu.steps += 1; continue; }
+        cpu.sched_tick(); // guest-thread preemption at block granularity
         let key = jit.get_block(cpu);
         match key {
             Some(k) => {
