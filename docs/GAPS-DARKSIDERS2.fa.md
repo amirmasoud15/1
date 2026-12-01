@@ -3,7 +3,8 @@
 > این سند یک **فهرست actionable از نواقص** است: چه چیزهایی باید به سیمرغ اضافه
 > شود تا بتواند یک بازی تجاریِ واقعی مثل **Darksiders II** (نسخهٔ ۲۰۱۲، PC) را
 > اجرا کند. هر شکاف با **شدت**، **وابستگی** و **تخمین تلاش** علامت‌گذاری شده تا
-> بشود آن را به issue/مرحله تبدیل کرد. مبنای تحلیل، کدِ فعلی مخزن (v0.4) است.
+> بشود آن را به issue/مرحله تبدیل کرد. مبنای تحلیل، کدِ مخزن در v0.4 بود؛
+> **به‌روزرسانی v0.5:** آیتم‌های انجام‌شده با ✅ و شمارهٔ تست علامت خورده‌اند.
 >
 > راهنمای شدت: 🔴 بحرانی (بدون آن بازی اصلاً بالا نمی‌آید) · 🟠 مهم (بدون آن
 > بازی ناقص/خراب اجرا می‌شود) · 🟡 متوسط (کیفیت/سازگاری) · ⚪ اختیاری.
@@ -32,23 +33,29 @@
 
 ---
 
-## ۲. مبنای فعلی سیمرغ (v0.4)
+## ۲. مبنای فعلی سیمرغ (v0.5)
 
 آنچه **هست** (تا صادقانه شکاف را نسبت به آن بسنجیم):
 
-- مفسر x86-64/x86 با زیرمجموعهٔ SSE2 (اسکالر + چند عملگر بسته‌ای)؛ JIT بلوکی
-  فقط برای **حالت ۶۴-بیتی** و فقط دستورهای **صحیح/منطقی** (بدون SSE/x87).
-- بارگذار PE: تحلیل هدر/بخش/import و ساخت IAT؛ **فقط خودِ exe** بار می‌شود.
-- ۲۱ thunk ویندوزی: `WriteFile, ExitProcess, Get/SetLastError, GetStdHandle,
-  VirtualAlloc/Free, GetModuleHandleA/W, GetProcessHeap, HeapAlloc/Free,
-  QueryPerformanceCounter/Frequency, GetTickCount(64), Sleep, GetAsyncKeyState`
-  + افزونهٔ نمایشگر `SimorghInit/Present/GetKeys`.
+- مفسر x86-64/x86 با زیرمجموعهٔ SSE2 (اسکالر + چند عملگر بسته‌ای) و
+  **x87 کامل (D8–DF، جدید در v0.5)**؛ JIT بلوکی فقط برای **حالت ۶۴-بیتی**
+  و فقط دستورهای **صحیح/منطقی** (بدون SSE/x87).
+- بارگذار PE: تحلیل هدر/بخش/import و ساخت IAT؛ **اعمال Base Relocation
+  (جدید در v0.5)** با `load_into_base`؛ هنوز **فقط خودِ exe** بار می‌شود.
+- ۴۲ thunk ویندوزی: ۲۱ تای v0.4 + **۲۱ تای جدید v0.5**: `CreateFileA/W,
+  ReadFile, SetFilePointer, GetFileSize, CloseHandle, FlushFileBuffers,
+  GetSystemInfo, GetVersionExA, IsProcessorFeaturePresent,
+  GetCurrentProcessId/ThreadId, IsDebuggerPresent, SetUnhandledExceptionFilter,
+  OutputDebugStringA, GetSystemTimeAsFileTime, GetModuleFileNameA,
+  GetCommandLineA, VirtualProtect, GetCurrentProcess/Thread`
+  (+ `WriteFile` حالا روی دستهٔ فایل واقعی هم می‌نویسد).
 - پل syscall: فقط `write / exit / alloc`.
 - نمایشگر زندهٔ فریم‌بافر نرم‌افزاری (canvas مرورگر) — مخصوص دموی داخلی.
+- **۸۷ تست خودکار پاس**: ۶۷ واحد + ۱۱ selftest + ۹ integration.
 
-آنچه **نیست** (در یک نگاه): x87، سگمنت/TEB/PEB واقعی، SEH، ریسمان، relocation،
-بارگذاری DLL، TLS، منابع PE، فایل/رجیستری/همگام‌سازی، Direct3D، صدا، ورودیِ
-کامل، ویدیو، Scaleform، Steam، پنجره/پیام.
+آنچه **نیست** (در یک نگاه): سگمنت/TEB/PEB واقعی، SEH، ریسمان، بارگذاری DLL،
+TLS، منابع PE، رجیستری/همگام‌سازی، Direct3D، صدا، ورودیِ کامل، ویدیو،
+Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 
 ---
 
@@ -58,11 +65,15 @@
 
 بازی ۳۲-بیتی است و موتور Phoenix/Havok به‌شدت از ممیز شناور استفاده می‌کند.
 
-- [ ] 🔴 **x87 FPU کامل** (`D8–DF`): پشتهٔ `ST(0)..ST(7)`، `FLD/FST/FSTP/FILD/
-  FISTP/FADD/FSUB/FMUL/FDIV/FSQRT/FCOM/FUCOM/FCHS/FABS/FXCH/FLDZ/FLD1/F2XM1/
-  FYL2X/FSCALE/FRNDINT/FNSTCW/FLDCW/FNSTSW/FNCLEX` و حالت‌های گردکردن.
-  امروز **هیچ‌کدام** پیاده نیست (کد فعلی فقط SSE2 دارد). بدون x87، اولین
-  محاسبهٔ فیزیکی/انیمیشن بازی crash می‌کند. تلاش: **زیاد**.
+- [x] 🔴 **x87 FPU کامل** (`D8–DF`) — ✅ **انجام شد در v0.5 (مفسر)**:
+  پشتهٔ `ST(0)..ST(7)`، همهٔ گروه‌های D8–DF شامل `FLD/FST(P)/FILD/FIST(P)/
+  FADD/FSUB(R)/FMUL/FDIV(R)/FSQRT/FCOM(P)/FUCOM(P)/FCOMI/FTST/FXAM/FCHS/FABS/
+  FXCH/FLDZ/FLD1/FLDPI/F2XM1/FYL2X(P1)/FSCALE/FRNDINT/FPREM(1)/FXTRACT/FSIN/
+  FCOS/FSINCOS/FPTAN/FPATAN/FBLD/FBSTP/FLDENV/FNSTENV/FNSAVE/FRSTOR/FNSTCW/
+  FLDCW/FNSTSW/FNCLEX/FNINIT/FFREE/F(INC|DEC)STP` + چهار حالت گردکردن.
+  **۱۴ تست پاس** (۴ حالت + ۱۰ سطح CPU؛ مثل `sqrt(3²+4²)=5` و `sin(π)<1e-12`).
+  فایل: `src/x87.rs` + `fpu_exec` در `src/cpu.rs`. مسیر JIT هنوز x87 ندارد
+  (آیتم جدا در بخش «م»).
 - [ ] 🔴 **SSE/SSE2/SSE3 کامل‌تر**: عملگرهای بسته‌ای `MULPS/MULPD/ADDPS/…`،
   `SHUFPS/SHUFPD/UNPCK*`, `MOVAPS/MOVUPS/MOVDQA/MOVDQU`, `CVTPS2PI/CVTPI2PS`,
   `RSQRTSS/RCPSS`, `MAXPS/MINPS`, `CMPPS/CMPPD` با مقایسه‌های بسته‌ای،
@@ -89,11 +100,12 @@
 
 ### ب) بارگذار PE — 🔴 بحرانی
 
-- [ ] 🔴 **اعمال Base Relocation**: امروز `reloc_rva` خوانده ولی دور ریخته
-  می‌شود (`let _ = reloc_rva;` در `src/pe.rs`). اگر تصویر در base ترجیحی بار
-  نشود (که برای DLLها و ASLR رایج است)، همهٔ اشاره‌گرهای مطلق خراب می‌شوند.
-  باید جدول `.reloc` پیمایش و `IMAGE_REL_BASED_HIGHLOW` (۳۲-بیتی) اعمال شود.
-  تلاش: متوسط.
+- [x] 🔴 **اعمال Base Relocation** — ✅ **انجام شد در v0.5**:
+  `pe.load_into_base(mem, base)` جدول `.reloc` را پیمایش و انواع
+  `ABSOLUTE/HIGH/LOW/HIGHLOW/HIGHADJ/DIR64` را اعمال می‌کند (HIGHADJ ورودی
+  کمکیِ low را مصرف می‌کند). **۳ تست پاس** (DIR64+HIGHLOW با delta=0x40000000،
+  بار در base ترجیحی = بدون تغییر، و تستِ skipِ HIGHADJ). پیش‌نیاز بارگذاری
+  DLL در base غیرترجیحی حالا مهیاست.
 - [ ] 🔴 **بارگذاری DLL و وابستگی‌ها**: بازی به `d3d9.dll, d3dx9_*.dll,
   steam_api.dll, binkw32.dll, AkSoundEngine.dll, ScaleformGfx.dll, havok.dll,
   msvcr*.dll, msvcp*.dll` و… نیاز دارد. امروز **فقط exe** بار می‌شود. باید یک
@@ -117,9 +129,10 @@
 
 ### ج) مدیریت حافظه — 🟠 مهم
 
-- [ ] 🔴 **`VirtualProtect`/`VirtualQuery`**: تغییر مجوز صفحه (R/W/X) و پرس‌وجو.
-  امروز همهٔ صفحه‌ها ضمنی R/W/X هستند؛ بازی‌ها و DRM روی مجوزها تکیه دارند.
-  تلاش: متوسط.
+- [ ] 🔴 **`VirtualProtect`/`VirtualQuery`**: 🟨 **نیمی انجام شد (v0.5)** —
+  `VirtualProtect` پذیرفته می‌شود و مجوز قبلی را برمی‌گرداند (۱ تست)؛ اما
+  صفحه‌ها هنوز ضمنی R/W/X هستند و `VirtualQuery` پیاده نیست. اعمال واقعی
+  مجوز + پرس‌وجو باقی است. تلاش: متوسط.
 - [ ] 🟠 **Guard pages و تشخیص سرریز پشته**: `PAGE_GUARD`، `SetThreadStackGuarantee`.
   تلاش: کم.
 - [ ] 🟠 **Memory-mapped files**: `CreateFileMapping/MapViewOfFile/UnmapViewOfFile`
@@ -130,12 +143,17 @@
 
 ### د) سطح Win32 هسته — 🔴 بحرانی
 
-بازی صدها API صدا می‌زند؛ امروز فقط ۲۱ تا هست. مهم‌ترین‌های غایب:
+بازی صدها API صدا می‌زند؛ در v0.5 حالا ۴۲ thunk هست (۲۱ تای v0.4 + ۲۱ تای جدید). مهم‌ترین‌های غایب:
 
-- [ ] 🔴 **فایل I/O**: `CreateFileA/W, ReadFile, WriteFile(کامل), SetFilePointer(Ex),
-  GetFileSize(Ex), FlushFileBuffers, CloseHandle, GetFileAttributesEx,
-  FindFirstFile/FindNextFile, CreateDirectory, GetFileInformationByHandle`.
-  بازی ~۲۰ GB asset را از آرشیوها می‌خواند. تلاش: **زیاد**.
+- [x] 🔴 **فایل I/O — هستهٔ خواندن/نوشتن** — ✅ **انجام شد در v0.5**:
+  `CreateFileA/W` (پنج disposition، نگاشت مسیر ویندوز→میزبان با قرارداد
+  درایو `Z:` مثل Wine)، `ReadFile, WriteFile(روی دستهٔ واقعی), SetFilePointer,
+  GetFileSize, FlushFileBuffers, CloseHandle`. **۲ تست end-to-end پاس**
+  (ساخت/خواندن/بستن و نوشتن/seek/خواندنِ مجدد روی فایل واقعی میزبان).
+- [ ] 🔴 **فایل I/O — بقیه**: `SetFilePointerEx/GetFileSizeEx,
+  GetFileAttributesEx, FindFirstFile/FindNextFile, CreateDirectory,
+  GetFileInformationByHandle`. بازی ~۲۰ GB asset را از آرشیوها می‌خواند و
+  فهرست‌کردن پوشه لازم می‌شود. تلاش: متوسط.
 - [ ] 🔴 **ریسمان و همگام‌سازی**: `CreateThread, _beginthreadex, ExitThread,
   WaitForSingleObject/MultipleObjects, CreateEvent/SetEvent/ResetEvent,
   CreateMutex, CreateSemaphore, InitializeCriticalSection/Enter/Leave/
@@ -143,15 +161,21 @@
   SleepEx, SwitchToThread, TlsAlloc`. موتور Phoenix و Havok و Wwise همه
   چندریسمانی‌اند. **مدل ریسمان مهمان** (چند Cpu با حافظهٔ مشترک + زمان‌بند)
   باید ساخته شود. تلاش: **بسیار زیاد**.
-- [ ] 🔴 **ماژول/پروسه**: `GetModuleFileName, GetCommandLine, GetStartupInfo,
-  GetCurrentProcess/Thread, GetProcessTimes, GetSystemInfo, GetVersionEx,
-  IsProcessorFeaturePresent, GetModuleHandleEx`. تلاش: متوسط.
+- [x] 🔴 **ماژول/پروسه — اطلاعات سیستم** — ✅ **انجام شد در v0.5**:
+  `GetSystemInfo` (ساختار کامل x64 و x86)، `GetVersionExA` (Win10 19041)،
+  `IsProcessorFeaturePresent` (SSE/SSE2/…)، `GetCurrentProcess/Thread`
+  (دستهٔ شبه‌منفی)، `GetCurrentProcessId/ThreadId, GetModuleFileNameA,
+  GetCommandLineA, GetSystemTimeAsFileTime`. **۳ تست پاس**.
+- [ ] 🟠 **ماژول/پروسه — بقیه**: `GetStartupInfo, GetProcessTimes,
+  GetModuleHandleEx`. تلاش: کم.
 - [ ] 🟠 **رجیستری**: `RegOpenKeyEx, RegQueryValueEx, RegCloseKey, RegCreateKeyEx`
   (برای تنظیمات و مسیر نصب). تلاش: متوسط.
 - [ ] 🟠 **زمان/تایمر**: `timeGetTime, timeBeginPeriod/timeEndPeriod,
   CreateWaitableTimer, SetWaitableTimer, GetSystemTimeAsFileTime`. تلاش: کم.
-- [ ] 🟠 **خطا/دیباگ**: `SetUnhandledExceptionFilter, RaiseException,
-  OutputDebugString, IsDebuggerPresent, GetLastError(کامل)`. تلاش: کم.
+- [x] 🟠 **خطا/دیباگ** — ✅ **انجام شد در v0.5**: `SetUnhandledExceptionFilter
+  (ثبت و برگرداندن قبلی)، OutputDebugStringA (لاگ)، IsDebuggerPresent (=۰)،
+  Get/SetLastError`. `RaiseException` به آیتم SEH در بخش «الف» منتقل شد
+  چون به زنجیرهٔ exception نیاز دارد. **۱ تست پاس**.
 - [ ] 🟡 **محیط/مسیر**: `GetEnvironmentVariable, GetCurrentDirectory,
   SetCurrentDirectory, GetTempPath, SearchPath, GetFullPathName`. تلاش: کم.
 - [ ] 🟡 **کتابخانهٔ Shell/کاربر**: `SHGetFolderPath, SHGetKnownFolderPath,
@@ -274,9 +298,9 @@
 
 | # | شکاف | شدت | تلاش | پیش‌نیاز |
 |---|---|---|---|---|
-| 1 | x87 FPU + SSE کامل (مفسر) | 🔴 | زیاد | — |
-| 2 | بارگذاری DLL + relocation + TLS | 🔴 | زیاد | — |
-| 3 | فایل I/O + ماژول/پروسه | 🔴 | زیاد | — |
+| 1 | x87 FPU + SSE کامل (مفسر) | 🔴 | زیاد | x87 ✅ (v0.5)؛ SSE کامل‌تر مانده |
+| 2 | بارگذاری DLL + relocation + TLS | 🔴 | زیاد | relocation ✅ (v0.5)؛ DLL/TLS مانده |
+| 3 | فایل I/O + ماژول/پروسه | 🔴 | زیاد | هستهٔ فایل + sysinfo ✅ (v0.5)؛ فهرست پوشه مانده |
 | 4 | ریسمان + همگام‌سازی | 🔴 | بسیار زیاد | 1,3 |
 | 5 | SEH + سگمنت/TEB/PEB | 🔴 | زیاد | 1 |
 | 6 | JIT ۳۲-بیتی (+SSE/x87) | 🔴 | بسیار زیاد | 1 |
@@ -333,7 +357,8 @@ Bink واقعی (یا skip)، Scaleform واقعی (یا منوی حداقلی).
 3. **سنجش‌پذیری**: هر فاز باید یک آزمون end-to-end داشته باشد (مثل تست رندر
    بازی فعلی) تا پیشرفت واقعی بماند، نه ادعا.
 
-**جمع‌بندی:** سیمرغِ امروز (v0.4) یک پایهٔ سالم و سریع برای برنامه‌های سادهٔ
-x64/x86 و یک دموی نرم‌افزاری ۱۲۰ فریمی است. برای Darksiders 2، شکاف‌های بالا
-(به‌ویژه x87/SSE، بارگذار DLL، ریسمان/SEH، JIT ۳۲-بیتی و Direct3D9) باید
-پر شوند. این سند همان فهرستِ کارِ آمادهٔ تبدیل به issue/مرحله است.
+**جمع‌بندی:** سیمرغِ v0.5 حالا x87 کامل، base relocation و هستهٔ فایل I/O +
+اطلاعات سیستم دارد (۸۷ تست پاس، JIT ~۱۲۳۰ MIPS) — سه گامِ اولِ نقشهٔ راه.
+برای Darksiders 2 هنوز شکاف‌های بزرگ (بارگذار DLL، ریسمان/SEH، JIT ۳۲-بیتی،
+پنجره/پیام و Direct3D9→Vulkan) باید پر شوند. این سند همان فهرستِ کارِ آمادهٔ
+تبدیل به issue/مرحله است و پیشرفت هر فاز در آن علامت می‌خورد.

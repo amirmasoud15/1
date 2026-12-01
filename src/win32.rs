@@ -46,6 +46,28 @@ pub const TH_GETASYNCKEYSTATE: u32 = 17;
 pub const TH_DISP_INIT: u32 = 18;
 pub const TH_DISP_PRESENT: u32 = 19;
 pub const TH_DISP_KEYS: u32 = 20;
+// File I/O (asset loading) + system information — what a real program needs to start.
+pub const TH_CREATEFILEA: u32 = 21;
+pub const TH_CREATEFILEW: u32 = 22;
+pub const TH_READFILE: u32 = 23;
+pub const TH_SETFILEPOINTER: u32 = 24;
+pub const TH_GETFILESIZE: u32 = 25;
+pub const TH_CLOSEHANDLE: u32 = 26;
+pub const TH_FLUSHFILEBUFFERS: u32 = 27;
+pub const TH_GETSYSTEMINFO: u32 = 28;
+pub const TH_GETVERSIONEXA: u32 = 29;
+pub const TH_ISPROCESSORFEATUREPRESENT: u32 = 30;
+pub const TH_GETCURRENTPROCESSID: u32 = 31;
+pub const TH_GETCURRENTTHREADID: u32 = 32;
+pub const TH_ISDEBUGGERPRESENT: u32 = 33;
+pub const TH_SETUNHANDLEDEXCEPTIONFILTER: u32 = 34;
+pub const TH_OUTPUTDEBUGSTRINGA: u32 = 35;
+pub const TH_GETSYSTEMTIMEASFILETIME: u32 = 36;
+pub const TH_GETMODULEFILENAMEA: u32 = 37;
+pub const TH_GETCOMMANDLINEA: u32 = 38;
+pub const TH_VIRTUALPROTECT: u32 = 39;
+pub const TH_GETCURRENTPROCESS: u32 = 40;
+pub const TH_GETCURRENTTHREAD: u32 = 41;
 
 const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -72,6 +94,27 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_DISP_INIT, "simorgh!SimorghInit"),
     (TH_DISP_PRESENT, "simorgh!SimorghPresent"),
     (TH_DISP_KEYS, "simorgh!SimorghGetKeys"),
+    (TH_CREATEFILEA, "kernel32!CreateFileA"),
+    (TH_CREATEFILEW, "kernel32!CreateFileW"),
+    (TH_READFILE, "kernel32!ReadFile"),
+    (TH_SETFILEPOINTER, "kernel32!SetFilePointer"),
+    (TH_GETFILESIZE, "kernel32!GetFileSize"),
+    (TH_CLOSEHANDLE, "kernel32!CloseHandle"),
+    (TH_FLUSHFILEBUFFERS, "kernel32!FlushFileBuffers"),
+    (TH_GETSYSTEMINFO, "kernel32!GetSystemInfo"),
+    (TH_GETVERSIONEXA, "kernel32!GetVersionExA"),
+    (TH_ISPROCESSORFEATUREPRESENT, "kernel32!IsProcessorFeaturePresent"),
+    (TH_GETCURRENTPROCESSID, "kernel32!GetCurrentProcessId"),
+    (TH_GETCURRENTTHREADID, "kernel32!GetCurrentThreadId"),
+    (TH_ISDEBUGGERPRESENT, "kernel32!IsDebuggerPresent"),
+    (TH_SETUNHANDLEDEXCEPTIONFILTER, "kernel32!SetUnhandledExceptionFilter"),
+    (TH_OUTPUTDEBUGSTRINGA, "kernel32!OutputDebugStringA"),
+    (TH_GETSYSTEMTIMEASFILETIME, "kernel32!GetSystemTimeAsFileTime"),
+    (TH_GETMODULEFILENAMEA, "kernel32!GetModuleFileNameA"),
+    (TH_GETCOMMANDLINEA, "kernel32!GetCommandLineA"),
+    (TH_VIRTUALPROTECT, "kernel32!VirtualProtect"),
+    (TH_GETCURRENTPROCESS, "kernel32!GetCurrentProcess"),
+    (TH_GETCURRENTTHREAD, "kernel32!GetCurrentThread"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -89,7 +132,12 @@ fn arg(cpu: &Cpu, n: u64) -> u64 {
     if cpu.mode == 32 {
         cpu.mem.r32(cpu.r[crate::cpu::RSP].wrapping_add(4 + n * 4)) as u64
     } else {
-        match n { 0 => cpu.r[RCX], 1 => cpu.r[RDX], 2 => cpu.r[8], 3 => cpu.r[9], _ => 0 }
+        match n {
+            0 => cpu.r[RCX], 1 => cpu.r[RDX], 2 => cpu.r[8], 3 => cpu.r[9],
+            // x64: args 5+ live on the stack above the 32-byte shadow space and
+            // the pushed return address: [RSP + 8 (ret) + 32 (shadow) + (n-4)*8].
+            _ => cpu.mem.r64(cpu.r[crate::cpu::RSP].wrapping_add(40 + (n - 4) * 8)),
+        }
     }
 }
 
@@ -116,6 +164,26 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_DISP_INIT => 2,
         TH_DISP_PRESENT => 1,
         TH_DISP_KEYS => 0,
+        TH_CREATEFILEA | TH_CREATEFILEW => 7,
+        TH_READFILE => 5,
+        TH_SETFILEPOINTER => 4,
+        TH_GETFILESIZE => 2,
+        TH_CLOSEHANDLE => 1,
+        TH_FLUSHFILEBUFFERS => 1,
+        TH_GETSYSTEMINFO => 1,
+        TH_GETVERSIONEXA => 1,
+        TH_ISPROCESSORFEATUREPRESENT => 1,
+        TH_GETCURRENTPROCESSID => 0,
+        TH_GETCURRENTTHREADID => 0,
+        TH_ISDEBUGGERPRESENT => 0,
+        TH_SETUNHANDLEDEXCEPTIONFILTER => 1,
+        TH_OUTPUTDEBUGSTRINGA => 1,
+        TH_GETSYSTEMTIMEASFILETIME => 1,
+        TH_GETMODULEFILENAMEA => 3,
+        TH_GETCOMMANDLINEA => 0,
+        TH_VIRTUALPROTECT => 4,
+        TH_GETCURRENTPROCESS => 0,
+        TH_GETCURRENTTHREAD => 0,
         _ => 0,
     }
 }
@@ -143,6 +211,27 @@ fn builtin_id(func: &str) -> Option<u32> {
         "SimorghInit" => TH_DISP_INIT,
         "SimorghPresent" => TH_DISP_PRESENT,
         "SimorghGetKeys" => TH_DISP_KEYS,
+        "CreateFileA" => TH_CREATEFILEA,
+        "CreateFileW" => TH_CREATEFILEW,
+        "ReadFile" => TH_READFILE,
+        "SetFilePointer" => TH_SETFILEPOINTER,
+        "GetFileSize" => TH_GETFILESIZE,
+        "CloseHandle" => TH_CLOSEHANDLE,
+        "FlushFileBuffers" => TH_FLUSHFILEBUFFERS,
+        "GetSystemInfo" => TH_GETSYSTEMINFO,
+        "GetVersionExA" => TH_GETVERSIONEXA,
+        "IsProcessorFeaturePresent" => TH_ISPROCESSORFEATUREPRESENT,
+        "GetCurrentProcessId" => TH_GETCURRENTPROCESSID,
+        "GetCurrentThreadId" => TH_GETCURRENTTHREADID,
+        "IsDebuggerPresent" => TH_ISDEBUGGERPRESENT,
+        "SetUnhandledExceptionFilter" => TH_SETUNHANDLEDEXCEPTIONFILTER,
+        "OutputDebugStringA" => TH_OUTPUTDEBUGSTRINGA,
+        "GetSystemTimeAsFileTime" => TH_GETSYSTEMTIMEASFILETIME,
+        "GetModuleFileNameA" => TH_GETMODULEFILENAMEA,
+        "GetCommandLineA" => TH_GETCOMMANDLINEA,
+        "VirtualProtect" => TH_VIRTUALPROTECT,
+        "GetCurrentProcess" => TH_GETCURRENTPROCESS,
+        "GetCurrentThread" => TH_GETCURRENTTHREAD,
         _ => return None,
     })
 }
@@ -198,6 +287,45 @@ fn emit(cpu: &mut Cpu, data: &[u8]) {
     }
 }
 
+/// Read a NUL-terminated guest string (ANSI if `wide` is false, UTF-16 else).
+fn read_guest_str(cpu: &Cpu, ptr: u64, wide: bool) -> String {
+    if ptr == 0 { return String::new(); }
+    if wide {
+        let mut out: Vec<u16> = Vec::new();
+        let mut a = ptr;
+        for _ in 0..4096 {
+            let c = cpu.mem.r16(a);
+            if c == 0 { break; }
+            out.push(c); a = a.wrapping_add(2);
+        }
+        String::from_utf16_lossy(&out)
+    } else {
+        let mut out: Vec<u8> = Vec::new();
+        let mut a = ptr;
+        for _ in 0..4096 {
+            let c = cpu.mem.r8(a);
+            if c == 0 { break; }
+            out.push(c); a = a.wrapping_add(1);
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+}
+
+/// Map a Windows guest path to a host path. Backslashes become '/'.
+/// Drive `Z:` maps to the host root (Wine convention); any other drive is
+/// stripped and the remainder stays relative to the working directory, so
+/// game assets can be laid out under the CWD like a lightweight prefix.
+fn map_guest_path(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        let drive = s.as_bytes()[0];
+        s = s[2..].to_string();
+        if drive == b'Z' || drive == b'z' { return s; }
+    }
+    while s.starts_with('/') { s.remove(0); }
+    s
+}
+
 /// Execute a Win32 thunk. Returns the value placed in RAX.
 /// Arguments are read via `arg`, which honors x64 register vs x86 stdcall
 /// stack conventions transparently.
@@ -205,14 +333,18 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
     match id {
         TH_WRITEFILE => {
             // handle, buf, len, lpNumberOfBytesWritten, lpOverlapped
+            let handle = arg(cpu, 0);
             let buf = arg(cpu, 1);
             let len = arg(cpu, 2);
             let written = arg(cpu, 3);
             let data = cpu.mem.read(buf, len as usize);
-            emit(cpu, &data);
-            if written != 0 {
-                cpu.mem.w32(written, data.len() as u32);
-            }
+            let n = if let Some(f) = cpu.files.get_mut(&handle) {
+                use std::io::Write;
+                f.write(&data).unwrap_or(0)
+            } else {
+                emit(cpu, &data); data.len()
+            };
+            if written != 0 { cpu.mem.w32(written, n as u32); }
             1
         }
         TH_EXITPROCESS => {
@@ -293,6 +425,154 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             1
         }
         TH_DISP_KEYS => cpu.display.as_ref().map(|d| d.lock().unwrap().keys as u64).unwrap_or(0),
+        TH_CREATEFILEA | TH_CREATEFILEW => {
+            let path = read_guest_str(cpu, arg(cpu, 0), id == TH_CREATEFILEW);
+            let access = arg(cpu, 1);
+            let disposition = arg(cpu, 4);
+            let host = map_guest_path(&path);
+            let mut opts = std::fs::OpenOptions::new();
+            let rd = access & 0x8000_0000 != 0;
+            let wr = access & 0x4000_0000 != 0;
+            opts.read(rd).write(wr);
+            match disposition {
+                1 => { opts.write(true).create_new(true); }          // CREATE_NEW
+                2 => { opts.write(true).create(true).truncate(true); } // CREATE_ALWAYS
+                4 => { opts.write(true).create(true); }              // OPEN_ALWAYS
+                5 => { opts.write(true).truncate(true); }            // TRUNCATE_EXISTING
+                _ => {}                                              // OPEN_EXISTING
+            }
+            if !rd && !wr { opts.read(true); }
+            match opts.open(&host) {
+                Ok(f) => { let h = cpu.next_handle; cpu.next_handle += 1; cpu.files.insert(h, f); cpu.last_error = 0; h }
+                Err(_) => { cpu.last_error = 2; u64::MAX }           // INVALID_HANDLE_VALUE
+            }
+        }
+        TH_READFILE => {
+            let handle = arg(cpu, 0);
+            let buf = arg(cpu, 1);
+            let len = arg(cpu, 2) as usize;
+            let out = arg(cpu, 3);
+            if let Some(f) = cpu.files.get_mut(&handle) {
+                use std::io::Read;
+                let mut tmp = vec![0u8; len];
+                match f.read(&mut tmp) {
+                    Ok(n) => { cpu.mem.write(buf, &tmp[..n]); if out != 0 { cpu.mem.w32(out, n as u32); } 1 }
+                    Err(_) => { if out != 0 { cpu.mem.w32(out, 0); } cpu.last_error = 5; 0 }
+                }
+            } else { if out != 0 { cpu.mem.w32(out, 0); } cpu.last_error = 6; 0 }
+        }
+        TH_SETFILEPOINTER => {
+            let handle = arg(cpu, 0);
+            let lo = arg(cpu, 1) as u32 as i32 as i64;
+            let hi_ptr = arg(cpu, 2);
+            let method = arg(cpu, 3);
+            let hi = if hi_ptr != 0 { cpu.mem.r32(hi_ptr) as i32 as i64 } else { 0 };
+            let dist = (hi << 32) | (lo as u32 as i64);
+            if let Some(f) = cpu.files.get_mut(&handle) {
+                use std::io::Seek;
+                let whence = match method {
+                    1 => std::io::SeekFrom::Current(dist),
+                    2 => std::io::SeekFrom::End(dist),
+                    _ => std::io::SeekFrom::Start(dist.max(0) as u64),
+                };
+                match f.seek(whence) {
+                    Ok(p) => { if hi_ptr != 0 { cpu.mem.w32(hi_ptr, (p >> 32) as u32); } p as u32 as u64 }
+                    Err(_) => { cpu.last_error = 87; u64::MAX }
+                }
+            } else { cpu.last_error = 6; u64::MAX }
+        }
+        TH_GETFILESIZE => {
+            let handle = arg(cpu, 0);
+            let hi_ptr = arg(cpu, 1);
+            if let Some(f) = cpu.files.get(&handle) {
+                match f.metadata() {
+                    Ok(m) => { let sz = m.len(); if hi_ptr != 0 { cpu.mem.w32(hi_ptr, (sz >> 32) as u32); } sz as u32 as u64 }
+                    Err(_) => u64::MAX,
+                }
+            } else { u64::MAX }
+        }
+        TH_CLOSEHANDLE => { let h = arg(cpu, 0); cpu.files.remove(&h); 1 }
+        TH_FLUSHFILEBUFFERS => {
+            let h = arg(cpu, 0);
+            if let Some(f) = cpu.files.get_mut(&h) { use std::io::Write; let _ = f.flush(); }
+            1
+        }
+        TH_GETSYSTEMINFO => {
+            let p = arg(cpu, 0);
+            if p != 0 {
+                let arch: u16 = if cpu.mode == 32 { 0 } else { 9 };
+                cpu.mem.w16(p, arch); cpu.mem.w16(p + 2, 0);
+                cpu.mem.w32(p + 4, 4096);
+                if cpu.mode == 32 {
+                    cpu.mem.w32(p + 8, 0x1_0000); cpu.mem.w32(p + 12, 0x7FFE_FFFF);
+                    cpu.mem.w32(p + 16, 0xFFFF); cpu.mem.w32(p + 20, 4);
+                    cpu.mem.w32(p + 24, 586); cpu.mem.w32(p + 28, 65536);
+                    cpu.mem.w16(p + 32, 6); cpu.mem.w16(p + 34, 0x0100);
+                } else {
+                    cpu.mem.w64(p + 8, 0x1_0000); cpu.mem.w64(p + 16, 0x7FFF_FFFE_FFFF);
+                    cpu.mem.w64(p + 24, 0xFFFF); cpu.mem.w32(p + 32, 4);
+                    cpu.mem.w32(p + 36, 8664); cpu.mem.w32(p + 40, 65536);
+                    cpu.mem.w16(p + 44, 6); cpu.mem.w16(p + 46, 0x0100);
+                }
+            }
+            0
+        }
+        TH_GETVERSIONEXA => {
+            let p = arg(cpu, 0);
+            if p != 0 {
+                cpu.mem.w32(p + 4, 10); cpu.mem.w32(p + 8, 0);
+                cpu.mem.w32(p + 12, 19041); cpu.mem.w32(p + 16, 2);
+                cpu.mem.write(p + 20, &[0u8; 128]);
+            }
+            1
+        }
+        TH_ISPROCESSORFEATUREPRESENT => {
+            // Report the common ISA features a game probes for as present.
+            match arg(cpu, 0) { 6 | 10 | 12 | 13 | 14 | 15 | 17 | 20 | 23 | 25 => 1, _ => 0 }
+        }
+        TH_GETCURRENTPROCESSID => 1000,
+        TH_GETCURRENTTHREADID => 1001,
+        TH_GETCURRENTPROCESS => u64::MAX,       // pseudo-handle (current process)
+        TH_GETCURRENTTHREAD => u64::MAX - 1,    // pseudo-handle (current thread)
+        TH_ISDEBUGGERPRESENT => 0,
+        TH_SETUNHANDLEDEXCEPTIONFILTER => { let prev = cpu.unhandled_filter; cpu.unhandled_filter = arg(cpu, 0); prev }
+        TH_OUTPUTDEBUGSTRINGA => {
+            let s = read_guest_str(cpu, arg(cpu, 0), false);
+            let msg = format!("[debug] {s}");
+            if !cpu.warnings.contains(&msg) { cpu.warnings.push(msg); }
+            0
+        }
+        TH_GETSYSTEMTIMEASFILETIME => {
+            let p = arg(cpu, 0);
+            if p != 0 {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let ft = (now.as_secs() + 11_644_473_600) * 10_000_000 + (now.subsec_nanos() as u64) / 100;
+                cpu.mem.w64(p, ft);
+            }
+            0
+        }
+        TH_GETMODULEFILENAMEA => {
+            let buf = arg(cpu, 1);
+            let cap = arg(cpu, 2) as usize;
+            let name = b"C:\\game\\game.exe";
+            let n = name.len().min(cap.saturating_sub(1));
+            if buf != 0 && cap > 0 { cpu.mem.write(buf, &name[..n]); cpu.mem.w8(buf + n as u64, 0); }
+            n as u64
+        }
+        TH_GETCOMMANDLINEA => {
+            if cpu.cmdline_ptr == 0 {
+                let s = b"game.exe\0";
+                let p = alloc(cpu, s.len() as u64);
+                cpu.mem.write(p, s);
+                cpu.cmdline_ptr = p;
+            }
+            cpu.cmdline_ptr
+        }
+        TH_VIRTUALPROTECT => {
+            let old = arg(cpu, 3);
+            if old != 0 { cpu.mem.w32(old, 0x40); } // PAGE_EXECUTE_READWRITE
+            1
+        }
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).
             let label = cpu.thunk_labels.get(&id).cloned()
@@ -379,5 +659,122 @@ mod tests {
         let p2 = alloc(&mut cpu, 100);
         assert!(p2 > p1);
         assert_eq!(cpu.mem.r64(p1), 0);
+    }
+
+    /// Unique temp path for file-I/O tests (no external crates).
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        p.push(format!("simorgh_test_{tag}_{}_{n}.bin", std::process::id()));
+        p
+    }
+
+    #[test]
+    fn createfile_readfile_closehandle() {
+        let path = temp_path("read");
+        std::fs::write(&path, b"HELLO-ASSET-1234").unwrap();
+        let mut cpu = Cpu::new(GuestMemory::new());
+        register_builtins(&mut cpu);
+        // guest path string "C:\<hostpath>" -> map_guest_path strips drive + leading slash
+        let guest_path = format!("Z:\\{}", path.display());
+        cpu.mem.write(0x4000, guest_path.as_bytes());
+        cpu.mem.w8(0x4000 + guest_path.len() as u64, 0);
+        cpu.r[RCX] = 0x4000;          // lpFileName
+        cpu.r[RDX] = 0x8000_0000;     // GENERIC_READ
+        cpu.r[8] = 0;                 // share
+        cpu.r[9] = 0;                 // security
+        // disposition is arg4 (stack on x64 beyond R9) — set via stack
+        cpu.r[crate::cpu::RSP] = 0x9000;
+        cpu.mem.w64(0x9000 + 40, 3);  // arg4 = OPEN_EXISTING at [rsp+ret8+shadow32]
+        let h = dispatch_thunk(&mut cpu, TH_CREATEFILEA);
+        assert_ne!(h, u64::MAX, "CreateFileA failed: {:?}", cpu.last_error);
+        // ReadFile(h, buf, 16, &read, 0)
+        cpu.r[RCX] = h; cpu.r[RDX] = 0x5000; cpu.r[8] = 16; cpu.r[9] = 0x6000;
+        cpu.mem.w64(0x9000 + 40, 0);  // arg4 = lpOverlapped = 0
+        let ok = dispatch_thunk(&mut cpu, TH_READFILE);
+        assert_eq!(ok, 1);
+        assert_eq!(cpu.mem.r32(0x6000), 16);
+        assert_eq!(&cpu.mem.read(0x5000, 16), b"HELLO-ASSET-1234");
+        // CloseHandle
+        cpu.r[RCX] = h;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_CLOSEHANDLE), 1);
+        assert!(!cpu.files.contains_key(&h));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn writefile_to_handle_then_getsize_setpointer() {
+        let path = temp_path("write");
+        let mut cpu = Cpu::new(GuestMemory::new());
+        register_builtins(&mut cpu);
+        let guest_path = format!("Z:\\{}", path.display());
+        cpu.mem.write(0x4000, guest_path.as_bytes());
+        cpu.mem.w8(0x4000 + guest_path.len() as u64, 0);
+        cpu.r[crate::cpu::RSP] = 0x9000;
+        cpu.r[RCX] = 0x4000; cpu.r[RDX] = 0xC000_0000; // GENERIC_READ|GENERIC_WRITE
+        cpu.mem.w64(0x9000 + 40, 2);  // CREATE_ALWAYS
+        let h = dispatch_thunk(&mut cpu, TH_CREATEFILEA);
+        assert_ne!(h, u64::MAX);
+        // WriteFile(h, "DATA", 4, &written, 0)
+        cpu.mem.write(0x5000, b"DATA");
+        cpu.r[RCX] = h; cpu.r[RDX] = 0x5000; cpu.r[8] = 4; cpu.r[9] = 0x6000;
+        cpu.mem.w64(0x9000 + 40, 0);
+        assert_eq!(dispatch_thunk(&mut cpu, TH_WRITEFILE), 1);
+        assert_eq!(cpu.mem.r32(0x6000), 4);
+        // GetFileSize(h, &high)
+        cpu.r[RCX] = h; cpu.r[RDX] = 0x7000;
+        let sz = dispatch_thunk(&mut cpu, TH_GETFILESIZE);
+        assert_eq!(sz, 4);
+        // SetFilePointer(h, 0, 0, FILE_BEGIN) then ReadFile back
+        cpu.r[RCX] = h; cpu.r[RDX] = 0; cpu.r[8] = 0; cpu.r[9] = 0;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_SETFILEPOINTER), 0);
+        cpu.r[RCX] = h; cpu.r[RDX] = 0x5000; cpu.r[8] = 4; cpu.r[9] = 0x6000;
+        cpu.mem.w64(0x9000 + 40, 0);
+        assert_eq!(dispatch_thunk(&mut cpu, TH_READFILE), 1);
+        assert_eq!(&cpu.mem.read(0x5000, 4), b"DATA");
+        cpu.r[RCX] = h; dispatch_thunk(&mut cpu, TH_CLOSEHANDLE);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn getsysteminfo_x64() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mode = 64;
+        cpu.r[RCX] = 0x8000;
+        dispatch_thunk(&mut cpu, TH_GETSYSTEMINFO);
+        assert_eq!(cpu.mem.r16(0x8000), 9);          // PROCESSOR_ARCHITECTURE_AMD64
+        assert_eq!(cpu.mem.r32(0x8004), 4096);       // page size
+        assert_eq!(cpu.mem.r32(0x8000 + 32), 4);     // num processors
+        assert_eq!(cpu.mem.r32(0x8000 + 40), 65536); // allocation granularity
+    }
+
+    #[test]
+    fn getversionex_and_processor_feature() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.r[RCX] = 0x8000;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_GETVERSIONEXA), 1);
+        assert_eq!(cpu.mem.r32(0x8004), 10);  // major
+        assert_eq!(cpu.mem.r32(0x8010), 2);   // VER_PLATFORM_WIN32_NT
+        cpu.r[RCX] = 10;                      // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+        assert_eq!(dispatch_thunk(&mut cpu, TH_ISPROCESSORFEATUREPRESENT), 1);
+        cpu.r[RCX] = 9999;                    // unknown feature
+        assert_eq!(dispatch_thunk(&mut cpu, TH_ISPROCESSORFEATUREPRESENT), 0);
+    }
+
+    #[test]
+    fn virtualprotect_and_pseudo_handles() {
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.r[RCX] = 0x1000; cpu.r[RDX] = 4096; cpu.r[8] = 0x20; cpu.r[9] = 0x9000;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_VIRTUALPROTECT), 1);
+        assert_eq!(cpu.mem.r32(0x9000), 0x40); // old protect = EXECUTE_READWRITE
+        assert_eq!(dispatch_thunk(&mut cpu, TH_GETCURRENTPROCESS), u64::MAX);
+        assert_eq!(dispatch_thunk(&mut cpu, TH_ISDEBUGGERPRESENT), 0);
+        assert_eq!(dispatch_thunk(&mut cpu, TH_GETCURRENTPROCESSID), 1000);
+        // SetUnhandledExceptionFilter returns the previously registered filter.
+        cpu.r[RCX] = 0x1234;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_SETUNHANDLEDEXCEPTIONFILTER), 0);
+        cpu.r[RCX] = 0x5678;
+        assert_eq!(dispatch_thunk(&mut cpu, TH_SETUNHANDLEDEXCEPTIONFILTER), 0x1234);
+        assert_eq!(cpu.unhandled_filter, 0x5678);
     }
 }

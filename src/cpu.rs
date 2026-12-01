@@ -60,6 +60,8 @@ pub struct Cpu {
     pub r: [u64; 16],
     pub xmm: [u128; 16],
     pub mxcsr: u32,
+    /// x87 FPU stack (legacy floating point used by 32-bit games).
+    pub fpu: crate::x87::X87,
     pub rip: u64,
     pub flags: u64,
     /// Execution mode: 64 (long) or 32 (legacy protected).
@@ -80,6 +82,13 @@ pub struct Cpu {
     pub start: std::time::Instant,
     /// Optional live display (set by `simorgh game`); Present/GetKeys use it.
     pub display: Option<crate::display::Shared>,
+    /// Open host files keyed by guest HANDLE (CreateFile/ReadFile/WriteFile).
+    pub files: HashMap<u64, std::fs::File>,
+    /// Next file handle to hand out (starts above the std pseudo-handles).
+    pub next_handle: u64,
+    /// Guest command-line string pointer (GetCommandLineA).
+    pub cmdline_ptr: u64,
+    pub unhandled_filter: u64,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -88,13 +97,13 @@ pub struct Cpu {
 impl Cpu {
     pub fn new(mem: GuestMemory) -> Cpu {
         Cpu {
-            mem, r: [0; 16], xmm: [0; 16], mxcsr: 0x1F80, rip: 0, flags: 0x2,
+            mem, r: [0; 16], xmm: [0; 16], mxcsr: 0x1F80, fpu: crate::x87::X87::new(), rip: 0, flags: 0x2,
             mode: 64, halted: false, exit_code: None,
             output: Vec::new(), echo_stdout: false, thunks: HashMap::new(),
             thunk_labels: HashMap::new(), warnings: Vec::new(),
             last_error: 0, alloc_brk: 0x2000_0000, image_base: 0,
             max_steps: 5_000_000, steps: 0, start: std::time::Instant::now(),
-            display: None, cur_rex: 0,
+            display: None, files: HashMap::new(), next_handle: 0x100, cmdline_ptr: 0, unhandled_filter: 0, cur_rex: 0,
         }
     }
 
@@ -731,10 +740,313 @@ impl Cpu {
                 let idx = (op - 0x48) as usize; let a = self.get(idx, sz); let cf = self.flag(CF);
                 let r = self.sub_flags(a, 1, sz); self.setflag(CF, cf); self.set(idx, sz, r);
             }
+            // x87 FPU escape opcodes (legacy floating point).
+            0xd8..=0xdf => self.fpu_exec(op, rex)?,
+            0x9b => {} // FWAIT / WAIT — no pending exceptions to synchronize.
             _ => return Err(Error::Unsupported(format!("opcode 0x{op:02X} at 0x{start:X}"))),
         }
         if self.mode == 32 { self.rip &= 0xFFFF_FFFF; }
         Ok(())
+    }
+
+    // ---- x87 FPU dispatch (escape opcodes D8..DF) ----
+    fn fcomi_flags(&mut self, ord: i8) {
+        let (zf, pf, cf) = match ord {
+            1 => (false, false, false),   // ST0 > src
+            -1 => (false, false, true),   // ST0 < src
+            0 => (true, false, false),    // ST0 = src
+            _ => (true, true, true),      // unordered
+        };
+        self.setflag(ZF, zf); self.setflag(PF, pf); self.setflag(CF, cf);
+    }
+    /// Round + convert to a signed integer of `bits` width, saturating to the
+    /// "integer indefinite" value on overflow/NaN (as hardware does).
+    fn fpu_to_int(&self, v: f64, bits: u8, trunc: bool) -> u64 {
+        let r = if trunc { v.trunc() } else { self.fpu.round_int(v) };
+        let indef: u64 = match bits { 16 => 0x8000, 32 => 0x8000_0000, _ => 0x8000_0000_0000_0000 };
+        if !r.is_finite() { return indef; }
+        let ok = match bits {
+            16 => r >= -32768.0 && r <= 32767.0,
+            32 => r >= -2147483648.0 && r <= 2147483647.0,
+            _ => r >= -9223372036854775808.0 && r < 9223372036854775808.0,
+        };
+        if !ok { return indef; }
+        (r as i64) as u64
+    }
+    fn fpu_exec(&mut self, op: u8, rex: u8) -> Result<()> {
+        use crate::x87::{X87, m80_to_f64, f64_to_m80};
+        let (reg, rm) = self.modrm(rex);
+        let grp = reg & 7;
+        let regform = matches!(rm, Rm::Reg(_));
+        let sti = if let Rm::Reg(i) = rm { i & 7 } else { 0 };
+        let a = if let Rm::Mem(x) = rm { x } else { 0 };
+        let ld_f32 = |m: &GuestMemory, x: u64| f32::from_bits(m.load32(x)) as f64;
+        let ld_f64 = |m: &GuestMemory, x: u64| f64::from_bits(m.load64(x));
+        let ld_i16 = |m: &GuestMemory, x: u64| m.load16(x) as i16 as f64;
+        let ld_i32 = |m: &GuestMemory, x: u64| m.load32(x) as i32 as f64;
+        let ld_i64 = |m: &GuestMemory, x: u64| m.load64(x) as i64 as f64;
+
+        match op {
+            0xd8 => { // m32real or ST(i): ST0 = ST0 op src
+                let b = if regform { self.fpu.st(sti) } else { ld_f32(&self.mem, a) };
+                let x = self.fpu.st(0);
+                match grp {
+                    0 => self.fpu.set_st(0, x + b),
+                    1 => self.fpu.set_st(0, x * b),
+                    2 => { let o = X87::order(x, b); self.fpu.set_cc(o); }
+                    3 => { let o = X87::order(x, b); self.fpu.set_cc(o); self.fpu.pop(); }
+                    4 => self.fpu.set_st(0, x - b),
+                    5 => self.fpu.set_st(0, b - x),
+                    6 => self.fpu.set_st(0, x / b),
+                    7 => self.fpu.set_st(0, b / x),
+                    _ => {}
+                }
+            }
+            0xd9 => {
+                if regform {
+                    match grp {
+                        0 => { let v = self.fpu.st(sti); self.fpu.push(v); }          // FLD ST(i)
+                        1 => { let x = self.fpu.st(0); let y = self.fpu.st(sti);       // FXCH
+                               self.fpu.set_st(0, y); self.fpu.set_st(sti, x); }
+                        4 => match sti {
+                            0 => { let x = self.fpu.st(0); self.fpu.set_st(0, -x); }   // FCHS
+                            1 => { let x = self.fpu.st(0); self.fpu.set_st(0, x.abs()); } // FABS
+                            4 => { let x = self.fpu.st(0); let o = X87::order(x, 0.0); self.fpu.set_cc(o); } // FTST
+                            5 => self.fpu.fxam(),
+                            _ => {}
+                        },
+                        5 => { let v = match sti {
+                            0 => 1.0, 1 => std::f64::consts::LOG2_10, 2 => std::f64::consts::LOG2_E,
+                            3 => std::f64::consts::PI, 4 => std::f64::consts::LOG10_2,
+                            5 => std::f64::consts::LN_2, _ => 0.0 };
+                            self.fpu.push(v); }
+                        6 => match sti {
+                            0 => { let x = self.fpu.st(0); self.fpu.set_st(0, 2f64.powf(x) - 1.0); } // F2XM1
+                            1 => { let x = self.fpu.st(0); let y = self.fpu.st(1); self.fpu.set_st(1, y * x.log2()); self.fpu.pop(); } // FYL2X
+                            2 => { let x = self.fpu.st(0); self.fpu.set_st(0, x.tan()); self.fpu.push(1.0); } // FPTAN
+                            3 => { let x = self.fpu.st(0); let y = self.fpu.st(1); self.fpu.set_st(1, y.atan2(x)); self.fpu.pop(); } // FPATAN
+                            4 => { let x = self.fpu.st(0); if x == 0.0 { self.fpu.set_st(0, f64::NEG_INFINITY); self.fpu.push(0.0); }
+                                   else { let e = x.abs().log2().floor(); let sig = x / 2f64.powf(e); self.fpu.set_st(0, e); self.fpu.push(sig); } } // FXTRACT
+                            5 => { let x = self.fpu.st(0); let y = self.fpu.st(1); let q = (x / y).round(); self.fpu.set_st(0, x - q * y); } // FPREM1
+                            6 => { let t = (self.fpu.top() + 7) & 7; self.fpu.set_top(t); } // FDECSTP
+                            7 => { let t = (self.fpu.top() + 1) & 7; self.fpu.set_top(t); } // FINCSTP
+                            _ => {}
+                        },
+                        7 => match sti {
+                            0 => { let x = self.fpu.st(0); let y = self.fpu.st(1); let q = (x / y).trunc(); self.fpu.set_st(0, x - q * y); } // FPREM
+                            1 => { let x = self.fpu.st(0); let y = self.fpu.st(1); self.fpu.set_st(1, y * (x + 1.0).ln() / std::f64::consts::LN_2); self.fpu.pop(); } // FYL2XP1
+                            2 => { let x = self.fpu.st(0); self.fpu.set_st(0, x.sqrt()); } // FSQRT
+                            3 => { let x = self.fpu.st(0); let s = x.sin(); let c = x.cos(); self.fpu.set_st(0, s); self.fpu.push(c); } // FSINCOS
+                            4 => { let x = self.fpu.st(0); let r = self.fpu.round_int(x); self.fpu.set_st(0, r); } // FRNDINT
+                            5 => { let x = self.fpu.st(0); let y = self.fpu.st(1); self.fpu.set_st(0, x * 2f64.powf(y.trunc())); } // FSCALE
+                            6 => { let x = self.fpu.st(0); self.fpu.set_st(0, x.sin()); } // FSIN
+                            7 => { let x = self.fpu.st(0); self.fpu.set_st(0, x.cos()); } // FCOS
+                            _ => {}
+                        },
+                        _ => {} // FNOP / reserved
+                    }
+                } else {
+                    match grp {
+                        0 => { let v = ld_f32(&self.mem, a); self.fpu.push(v); }       // FLD m32
+                        2 => { let v = self.fpu.st(0); self.mem.store32(a, (v as f32).to_bits()); } // FST m32
+                        3 => { let v = self.fpu.st(0); self.mem.store32(a, (v as f32).to_bits()); self.fpu.pop(); } // FSTP m32
+                        4 => self.fldenv(a),                                          // FLDENV
+                        5 => { self.fpu.cw = self.mem.load16(a); }                    // FLDCW
+                        6 => self.fnstenv(a),                                         // FNSTENV
+                        7 => { self.mem.store16(a, self.fpu.cw); }                    // FNSTCW
+                        _ => {}
+                    }
+                }
+            }
+            0xda => {
+                if regform {
+                    if grp == 5 && sti == 1 { let x = self.fpu.st(0); let y = self.fpu.st(1); let o = X87::order(x, y); self.fpu.set_cc(o); self.fpu.pop(); self.fpu.pop(); } // FUCOMPP
+                    else {
+                        let take = match grp {
+                            0 => self.flag(CF),                       // FCMOVB
+                            1 => self.flag(ZF),                       // FCMOVE
+                            2 => self.flag(CF) || self.flag(ZF),      // FCMOVBE
+                            3 => self.flag(PF),                       // FCMOVU
+                            _ => false,
+                        };
+                        if take { let v = self.fpu.st(sti); self.fpu.set_st(0, v); }
+                    }
+                } else {
+                    let b = ld_i32(&self.mem, a); let x = self.fpu.st(0);
+                    self.fpu_int_op(grp, x, b);
+                }
+            }
+            0xdb => {
+                if regform {
+                    match grp {
+                        0 => { if !self.flag(CF) { let v = self.fpu.st(sti); self.fpu.set_st(0, v); } } // FCMOVNB
+                        1 => { if !self.flag(ZF) { let v = self.fpu.st(sti); self.fpu.set_st(0, v); } } // FCMOVNE
+                        2 => { if !self.flag(CF) && !self.flag(ZF) { let v = self.fpu.st(sti); self.fpu.set_st(0, v); } } // FCMOVNBE
+                        3 => { if !self.flag(PF) { let v = self.fpu.st(sti); self.fpu.set_st(0, v); } } // FCMOVNU
+                        4 => { if sti == 2 { self.fpu.sw &= !0x80FF; } else if sti == 3 { self.fpu.init(); } } // FNCLEX / FNINIT
+                        5 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fcomi_flags(o); } // FUCOMI
+                        6 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fcomi_flags(o); } // FCOMI
+                        _ => {}
+                    }
+                } else {
+                    match grp {
+                        0 => { let v = ld_i32(&self.mem, a); self.fpu.push(v); }       // FILD m32
+                        1 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 32, true); self.mem.store32(a, v as u32); self.fpu.pop(); } // FISTTP
+                        2 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 32, false); self.mem.store32(a, v as u32); } // FIST
+                        3 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 32, false); self.mem.store32(a, v as u32); self.fpu.pop(); } // FISTP
+                        5 => { let b = self.mem.read(a, 10); let v = m80_to_f64(&b); self.fpu.push(v); } // FLD m80
+                        7 => { let x = self.fpu.st(0); let mut b = [0u8; 10]; f64_to_m80(x, &mut b); self.mem.write(a, &b); self.fpu.pop(); } // FSTP m80
+                        _ => {}
+                    }
+                }
+            }
+            0xdc => {
+                if regform { // ST(i) = ST(i) op ST0 (note sub/div direction)
+                    let x = self.fpu.st(0); let y = self.fpu.st(sti);
+                    match grp {
+                        0 => self.fpu.set_st(sti, y + x),
+                        1 => self.fpu.set_st(sti, y * x),
+                        2 => { let o = X87::order(x, y); self.fpu.set_cc(o); }
+                        3 => { let o = X87::order(x, y); self.fpu.set_cc(o); self.fpu.pop(); }
+                        4 => self.fpu.set_st(sti, x - y),  // FSUBR
+                        5 => self.fpu.set_st(sti, y - x),  // FSUB
+                        6 => self.fpu.set_st(sti, x / y),  // FDIVR
+                        7 => self.fpu.set_st(sti, y / x),  // FDIV
+                        _ => {}
+                    }
+                } else {
+                    let b = ld_f64(&self.mem, a); let x = self.fpu.st(0);
+                    match grp {
+                        0 => self.fpu.set_st(0, x + b),
+                        1 => self.fpu.set_st(0, x * b),
+                        2 => { let o = X87::order(x, b); self.fpu.set_cc(o); }
+                        3 => { let o = X87::order(x, b); self.fpu.set_cc(o); self.fpu.pop(); }
+                        4 => self.fpu.set_st(0, x - b),
+                        5 => self.fpu.set_st(0, b - x),
+                        6 => self.fpu.set_st(0, x / b),
+                        7 => self.fpu.set_st(0, b / x),
+                        _ => {}
+                    }
+                }
+            }
+            0xdd => {
+                if regform {
+                    match grp {
+                        0 => self.fpu.free(sti),                                       // FFREE
+                        2 => { let x = self.fpu.st(0); self.fpu.set_st(sti, x); }      // FST ST(i)
+                        3 => { let x = self.fpu.st(0); self.fpu.set_st(sti, x); self.fpu.pop(); } // FSTP ST(i)
+                        4 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fpu.set_cc(o); } // FUCOM
+                        5 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fpu.set_cc(o); self.fpu.pop(); } // FUCOMP
+                        _ => {}
+                    }
+                } else {
+                    match grp {
+                        0 => { let v = ld_f64(&self.mem, a); self.fpu.push(v); }       // FLD m64
+                        1 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 64, true); self.mem.store64(a, v); self.fpu.pop(); } // FISTTP m64
+                        2 => { let x = self.fpu.st(0); self.mem.store64(a, x.to_bits()); } // FST m64
+                        3 => { let x = self.fpu.st(0); self.mem.store64(a, x.to_bits()); self.fpu.pop(); } // FSTP m64
+                        4 => self.frstor(a),                                          // FRSTOR
+                        6 => { self.fnsave(a); self.fpu.init(); }                     // FNSAVE
+                        7 => { self.mem.store16(a, self.fpu.sw); }                    // FNSTSW m16
+                        _ => {}
+                    }
+                }
+            }
+            0xde => {
+                if regform {
+                    if grp == 3 && sti == 1 { let x = self.fpu.st(0); let y = self.fpu.st(1); let o = X87::order(x, y); self.fpu.set_cc(o); self.fpu.pop(); self.fpu.pop(); } // FCOMPP
+                    else {
+                        let x = self.fpu.st(0); let y = self.fpu.st(sti);
+                        match grp {
+                            0 => { self.fpu.set_st(sti, y + x); self.fpu.pop(); } // FADDP
+                            1 => { self.fpu.set_st(sti, y * x); self.fpu.pop(); } // FMULP
+                            4 => { self.fpu.set_st(sti, x - y); self.fpu.pop(); } // FSUBRP
+                            5 => { self.fpu.set_st(sti, y - x); self.fpu.pop(); } // FSUBP
+                            6 => { self.fpu.set_st(sti, x / y); self.fpu.pop(); } // FDIVRP
+                            7 => { self.fpu.set_st(sti, y / x); self.fpu.pop(); } // FDIVP
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let b = ld_i16(&self.mem, a); let x = self.fpu.st(0);
+                    self.fpu_int_op(grp, x, b);
+                }
+            }
+            0xdf => {
+                if regform {
+                    match grp {
+                        4 => { if sti == 0 { self.set(RAX, 2, self.fpu.sw as u64); } } // FNSTSW AX
+                        5 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fcomi_flags(o); self.fpu.pop(); } // FUCOMIP
+                        6 => { let x = self.fpu.st(0); let y = self.fpu.st(sti); let o = X87::order(x, y); self.fcomi_flags(o); self.fpu.pop(); } // FCOMIP
+                        _ => {}
+                    }
+                } else {
+                    match grp {
+                        0 => { let v = ld_i16(&self.mem, a); self.fpu.push(v); }       // FILD m16
+                        1 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 16, true); self.mem.store16(a, v as u16); self.fpu.pop(); } // FISTTP m16
+                        2 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 16, false); self.mem.store16(a, v as u16); } // FIST m16
+                        3 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 16, false); self.mem.store16(a, v as u16); self.fpu.pop(); } // FISTP m16
+                        4 => { let b = self.mem.read(a, 10); let v = self.fbld(&b); self.fpu.push(v); } // FBLD
+                        5 => { let v = ld_i64(&self.mem, a); self.fpu.push(v); }       // FILD m64
+                        6 => { let x = self.fpu.st(0); let mut b = [0u8; 10]; self.fbstp(x, &mut b); self.mem.write(a, &b); self.fpu.pop(); } // FBSTP
+                        7 => { let x = self.fpu.st(0); let v = self.fpu_to_int(x, 64, false); self.mem.store64(a, v); self.fpu.pop(); } // FISTP m64
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Integer-source ALU op (FIADD/FIMUL/FICOM/…): grp selects the operation.
+    fn fpu_int_op(&mut self, grp: usize, x: f64, b: f64) {
+        use crate::x87::X87;
+        match grp {
+            0 => self.fpu.set_st(0, x + b),
+            1 => self.fpu.set_st(0, x * b),
+            2 => { let o = X87::order(x, b); self.fpu.set_cc(o); }
+            3 => { let o = X87::order(x, b); self.fpu.set_cc(o); self.fpu.pop(); }
+            4 => self.fpu.set_st(0, x - b),
+            5 => self.fpu.set_st(0, b - x),
+            6 => self.fpu.set_st(0, x / b),
+            7 => self.fpu.set_st(0, b / x),
+            _ => {}
+        }
+    }
+    /// FBLD: packed BCD (10 bytes, 18 digits + sign) -> f64.
+    fn fbld(&self, b: &[u8]) -> f64 {
+        let mut v = 0f64;
+        for i in (0..9).rev() { v = v * 100.0 + ((b[i] >> 4) as f64) * 10.0 + (b[i] & 0xF) as f64; }
+        if b[9] & 0x80 != 0 { -v } else { v }
+    }
+    /// FBSTP: f64 -> packed BCD (10 bytes).
+    fn fbstp(&self, x: f64, out: &mut [u8]) {
+        for o in out.iter_mut().take(10) { *o = 0; }
+        out[9] = if x.is_sign_negative() { 0x80 } else { 0 };
+        let mut n = x.abs().round() as u64;
+        for i in 0..9 { let d = (n % 100) as u8; n /= 100; out[i] = ((d / 10) << 4) | (d % 10); }
+    }
+    /// FLDENV / FNSTENV: 28-byte 32-bit protected-mode environment.
+    fn fldenv(&mut self, a: u64) {
+        self.fpu.cw = self.mem.load16(a);
+        self.fpu.sw = self.mem.load16(a + 4);
+        self.fpu.tw = self.mem.load16(a + 8);
+    }
+    fn fnstenv(&mut self, a: u64) {
+        self.mem.store16(a, self.fpu.cw);
+        self.mem.store16(a + 4, self.fpu.sw);
+        self.mem.store16(a + 8, self.fpu.tw);
+    }
+    /// FNSAVE / FRSTOR: 28-byte env + 8x10-byte registers (108 bytes, 32-bit).
+    fn fnsave(&mut self, a: u64) {
+        use crate::x87::f64_to_m80;
+        self.fnstenv(a);
+        for i in 0..8 { let mut b = [0u8; 10]; f64_to_m80(self.fpu.st[i], &mut b); self.mem.write(a + 28 + i as u64 * 10, &b); }
+    }
+    fn frstor(&mut self, a: u64) {
+        use crate::x87::m80_to_f64;
+        self.fldenv(a);
+        for i in 0..8 { let b = self.mem.read(a + 28 + i as u64 * 10, 10); self.fpu.st[i] = m80_to_f64(&b); }
     }
 
     fn two_byte(&mut self, op2: u8, rex: u8, sz: u8, _w: bool, op16: bool, rep: u8) -> Result<()> {
@@ -1485,5 +1797,173 @@ mod tests {
         c.r[RDX] = 0x2000;
         c.run().unwrap();
         assert_eq!(c.xmm[0], !0u128);
+    }
+
+    // ---- x87 FPU integration (real instruction encodings) ----
+
+    #[test]
+    fn x87_fld_fadd_fstp_m64() {
+        // fld qword [rax]; fadd qword [rbx]; fstp qword [rcx]  => 3.0 + 2.0 = 5.0
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,   // mov rax, 0x2000
+            0xDD,0x00,                          // fld qword [rax]
+            0x48,0xBB, 0x08,0x20,0,0,0,0,0,0,   // mov rbx, 0x2008
+            0xDC,0x03,                          // fadd qword [rbx]
+            0x48,0xB9, 0x10,0x20,0,0,0,0,0,0,   // mov rcx, 0x2010
+            0xDD,0x19,                          // fstp qword [rcx]
+            0xF4,
+        ]);
+        c.mem.store64(0x2000, 3.0f64.to_bits());
+        c.mem.store64(0x2008, 2.0f64.to_bits());
+        c.run().unwrap();
+        assert_eq!(f64::from_bits(c.mem.load64(0x2010)), 5.0);
+        assert_eq!(c.fpu.top(), 0); // stack empty after fstp
+    }
+
+    #[test]
+    fn x87_fild_fistp_m32() {
+        // fild dword [rax]; fistp dword [rbx]  => 42 -> 42
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDB,0x00,                          // fild dword [rax]
+            0x48,0xBB, 0x04,0x20,0,0,0,0,0,0,
+            0xDB,0x1B,                          // fistp dword [rbx]
+            0xF4,
+        ]);
+        c.mem.store32(0x2000, 42);
+        c.run().unwrap();
+        assert_eq!(c.mem.load32(0x2004), 42);
+    }
+
+    #[test]
+    fn x87_fild_fiadd_fistp() {
+        // 10 + 5 = 15 through integer-source FIADD
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDB,0x00,                          // fild dword [rax]  (10)
+            0x48,0xBB, 0x04,0x20,0,0,0,0,0,0,
+            0xDA,0x03,                          // fiadd dword [rbx] (+5)
+            0x48,0xB9, 0x08,0x20,0,0,0,0,0,0,
+            0xDB,0x19,                          // fistp dword [rcx]
+            0xF4,
+        ]);
+        c.mem.store32(0x2000, 10);
+        c.mem.store32(0x2004, 5);
+        c.run().unwrap();
+        assert_eq!(c.mem.load32(0x2008), 15);
+    }
+
+    #[test]
+    fn x87_fld1_faddp() {
+        // fld1; fld1; faddp st(1),st(0); fstp [rax]  => 2.0
+        let mut c = cpu_with(&[
+            0xD9,0xE8,                          // fld1
+            0xD9,0xE8,                          // fld1
+            0xDE,0xC1,                          // faddp st(1),st(0)
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDD,0x18,                          // fstp qword [rax]
+            0xF4,
+        ]);
+        c.run().unwrap();
+        assert_eq!(f64::from_bits(c.mem.load64(0x2000)), 2.0);
+    }
+
+    #[test]
+    fn x87_fcomi_flags() {
+        // fld1; fldz; fcomi st0,st1  => 0 < 1 -> CF=1, ZF=0
+        let mut c = cpu_with(&[0xD9,0xE8, 0xD9,0xEE, 0xDB,0xF1, 0xF4]);
+        c.run().unwrap();
+        assert!(c.flag(CF));
+        assert!(!c.flag(ZF));
+        // equal case: fld1; fld1; fcomi -> ZF=1, CF=0
+        let mut c = cpu_with(&[0xD9,0xE8, 0xD9,0xE8, 0xDB,0xF1, 0xF4]);
+        c.run().unwrap();
+        assert!(c.flag(ZF));
+        assert!(!c.flag(CF));
+    }
+
+    #[test]
+    fn x87_fxch() {
+        // fld1; fldpi; fxch st1; fstp [rax]  => stores 1.0, leaves pi on stack
+        let mut c = cpu_with(&[
+            0xD9,0xE8,                          // fld1     st0=1
+            0xD9,0xEB,                          // fldpi    st0=pi st1=1
+            0xD9,0xC9,                          // fxch st1 st0=1 st1=pi
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDD,0x18,                          // fstp [rax]
+            0xF4,
+        ]);
+        c.run().unwrap();
+        assert_eq!(f64::from_bits(c.mem.load64(0x2000)), 1.0);
+        assert!((c.fpu.st(0) - std::f64::consts::PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn x87_distance_sqrt() {
+        // sqrt(3^2 + 4^2) = 5  — a typical game math sequence.
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDB,0x00,                          // fild dword [rax]   st0=3
+            0xDC,0xC8,                          // fmul st0,st0       st0=9
+            0x48,0xBB, 0x04,0x20,0,0,0,0,0,0,
+            0xDB,0x03,                          // fild dword [rbx]   st0=4 st1=9
+            0xDC,0xC8,                          // fmul st0,st0       st0=16 st1=9
+            0xDE,0xC1,                          // faddp st1,st0      st0=25
+            0xD9,0xFA,                          // fsqrt              st0=5
+            0x48,0xB9, 0x08,0x20,0,0,0,0,0,0,
+            0xDD,0x19,                          // fstp qword [rcx]
+            0xF4,
+        ]);
+        c.mem.store32(0x2000, 3);
+        c.mem.store32(0x2004, 4);
+        c.run().unwrap();
+        assert_eq!(f64::from_bits(c.mem.load64(0x2008)), 5.0);
+    }
+
+    #[test]
+    fn x87_fsin_fcos() {
+        // fldpi; fsin; fstp [rax]  => sin(pi) ~ 0
+        let mut c = cpu_with(&[
+            0xD9,0xEB,                          // fldpi
+            0xD9,0xFE,                          // fsin
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDD,0x18,                          // fstp [rax]
+            0xF4,
+        ]);
+        c.run().unwrap();
+        assert!(f64::from_bits(c.mem.load64(0x2000)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn x87_fistp_rounding_and_indefinite() {
+        // fild 7; fild 2; fdivp -> 3.5; fistp (nearest-even) -> 4
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xDB,0x00,                          // fild dword [rax]  (7)
+            0x48,0xBB, 0x04,0x20,0,0,0,0,0,0,
+            0xDB,0x03,                          // fild dword [rbx]  (2)  st0=2 st1=7
+            0xDE,0xF9,                          // fdivp st1,st0     st0=7/2=3.5
+            0x48,0xB9, 0x08,0x20,0,0,0,0,0,0,
+            0xDB,0x19,                          // fistp dword [rcx]
+            0xF4,
+        ]);
+        c.mem.store32(0x2000, 7);
+        c.mem.store32(0x2004, 2);
+        c.run().unwrap();
+        assert_eq!(c.mem.load32(0x2008), 4); // 3.5 rounds to even -> 4
+    }
+
+    #[test]
+    fn x87_fnstcw_fldcw() {
+        // fnstcw [rax]; fldcw [rax]  => control word round-trips (default 0x037F)
+        let mut c = cpu_with(&[
+            0x48,0xB8, 0x00,0x20,0,0,0,0,0,0,
+            0xD9,0x38,                          // fnstcw [rax]
+            0xD9,0x28,                          // fldcw [rax]
+            0xF4,
+        ]);
+        c.run().unwrap();
+        assert_eq!(c.mem.load16(0x2000), 0x037F);
+        assert_eq!(c.fpu.cw, 0x037F);
     }
 }

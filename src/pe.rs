@@ -66,6 +66,12 @@ pub struct PeFile {
     pub size_of_image: u32,
     pub sections: Vec<Section>,
     pub imports: Vec<Import>,
+    /// Base-relocation directory (RVA + size); applied when the image is not
+    /// loaded at its preferred `image_base` (DLLs, ASLR).
+    pub reloc_rva: u32,
+    pub reloc_size: u32,
+    /// True when the DLL can be relocated (IMAGE_FILE_DLL / DYNAMIC_BASE).
+    pub has_relocs: bool,
     pub raw: Vec<u8>,
 }
 
@@ -105,7 +111,8 @@ impl PeFile {
         let import_rva = rd32(&raw, dd + 8);      // directory[1] = import
         let import_size = rd32(&raw, dd + 12);
         let reloc_rva = rd32(&raw, dd + 5 * 8);   // directory[5] = base reloc
-        let _ = reloc_rva;
+        let reloc_size = rd32(&raw, dd + 5 * 8 + 4);
+        let has_relocs = reloc_rva != 0 && reloc_size != 0;
 
         // section table
         let sec_start = opt + opt_size;
@@ -177,7 +184,7 @@ impl PeFile {
 
         Ok(PeFile {
             arch, machine, arm64ec, subsystem, image_base, entry_rva,
-            size_of_image, sections, imports, raw,
+            size_of_image, sections, imports, reloc_rva, reloc_size, has_relocs, raw,
         })
     }
 
@@ -185,7 +192,13 @@ impl PeFile {
 
     /// Map the image into guest memory at its preferred base. Returns entry VA.
     pub fn load_into(&self, mem: &mut GuestMemory) -> u64 {
-        let base = self.image_base;
+        self.load_into_base(mem, self.image_base)
+    }
+
+    /// Map the image at an arbitrary `base` and apply base relocations when it
+    /// differs from the preferred `image_base` (needed for DLLs and ASLR).
+    /// Returns the entry-point VA at the chosen base.
+    pub fn load_into_base(&self, mem: &mut GuestMemory, base: u64) -> u64 {
         // headers
         let hdr_len = self.sections.first().map(|s| s.virtual_address as usize).unwrap_or(0x1000);
         let hdr = &self.raw[..hdr_len.min(self.raw.len())];
@@ -203,7 +216,71 @@ impl PeFile {
                 mem.map(dst + sec.raw_size as u64, tail);
             }
         }
-        self.entry_address()
+        let delta = base.wrapping_sub(self.image_base);
+        if delta != 0 && self.has_relocs {
+            self.apply_relocations(mem, base, delta);
+        }
+        base + self.entry_rva as u64
+    }
+
+    /// Walk the `.reloc` directory and fix up absolute addresses by `delta`.
+    /// Handles HIGHLOW (32-bit), DIR64 (64-bit) and the 16-bit HIGH/LOW/HIGHADJ
+    /// forms; ABSOLUTE entries are padding and skipped.
+    fn apply_relocations(&self, mem: &mut GuestMemory, base: u64, delta: u64) {
+        let dir = base + self.reloc_rva as u64;
+        let mut pos: u64 = 0;
+        let end = self.reloc_size as u64;
+        let mut guard = 0;
+        while pos + 8 <= end && guard < 1_000_000 {
+            guard += 1;
+            let page_rva = mem.load32(dir + pos) as u64;
+            let block_size = mem.load32(dir + pos + 4) as u64;
+            if block_size < 8 || pos + block_size > end { break; }
+            let n = (block_size - 8) / 2;
+            let mut i: u64 = 0;
+            while i < n {
+                let entry = mem.load16(dir + pos + 8 + i * 2);
+                let ty = entry >> 12;
+                let off = (entry & 0x0FFF) as u64;
+                let target = base + page_rva + off;
+                i += 1;
+                match ty {
+                    0 => {} // IMAGE_REL_BASED_ABSOLUTE — padding
+                    3 => {  // IMAGE_REL_BASED_HIGHLOW (32-bit)
+                        let v = mem.load32(target) as u32;
+                        mem.store32(target, v.wrapping_add(delta as u32));
+                    }
+                    10 => { // IMAGE_REL_BASED_DIR64 (64-bit)
+                        let v = mem.load64(target);
+                        mem.store64(target, v.wrapping_add(delta));
+                    }
+                    1 => {  // IMAGE_REL_BASED_HIGH (high 16 of a 32-bit value)
+                        let v = mem.load32(target);
+                        let hi = ((v >> 16) as u16).wrapping_add((delta >> 16) as u16);
+                        mem.store32(target, (v & 0xFFFF) | ((hi as u32) << 16));
+                    }
+                    2 => {  // IMAGE_REL_BASED_LOW (low 16 of a 32-bit value)
+                        let v = mem.load32(target);
+                        let lo = (v as u16).wrapping_add(delta as u16);
+                        mem.store32(target, (v & 0xFFFF_0000) | lo as u32);
+                    }
+                    4 => {  // IMAGE_REL_BASED_HIGHADJ (high 16, next entry is low)
+                        // The following entry holds the low 16 bits; consume it
+                        // so it is not re-parsed as a standalone relocation.
+                        if i < n {
+                            let next = mem.load16(dir + pos + 8 + i * 2) as u32;
+                            i += 1;
+                            let v = mem.load32(target);
+                            let full = (((v >> 16) as u32) << 16) | next;
+                            let adjusted = full.wrapping_add(delta as u32);
+                            mem.store32(target, (v & 0xFFFF) | (adjusted & 0xFFFF_0000));
+                        }
+                    }
+                    _ => {} // unknown type — ignore (forward-compatible)
+                }
+            }
+            pos += block_size;
+        }
     }
 }
 
@@ -298,5 +375,108 @@ mod tests {
         let mut mem = GuestMemory::new();
         let entry = pe.load_into(&mut mem);
         assert_eq!(entry, 0x1_4000_1000);
+    }
+
+    /// Build a PE32+ with one section holding a DIR64 pointer, a HIGHLOW dword,
+    /// and a `.reloc` directory that fixes both up.
+    fn make_pe_with_reloc() -> Vec<u8> {
+        // section data (RVA 0x1000, file offset 0x400)
+        let mut sec = vec![0u8; 28];
+        sec[0..8].copy_from_slice(&0x1_4000_2000u64.to_le_bytes()); // DIR64 target @rva 0x1000
+        sec[8..12].copy_from_slice(&0x0000_3000u32.to_le_bytes());  // HIGHLOW target @rva 0x1008
+        sec[16..20].copy_from_slice(&0x1000u32.to_le_bytes());      // reloc block PageRVA
+        sec[20..24].copy_from_slice(&12u32.to_le_bytes());          // BlockSize (8 + 2*2)
+        sec[24..26].copy_from_slice(&0xA000u16.to_le_bytes());      // DIR64, offset 0
+        sec[26..28].copy_from_slice(&0x3008u16.to_le_bytes());      // HIGHLOW, offset 8
+        make_pe_reloc_sec(sec)
+    }
+
+    /// Wrap a section blob (data @0x1000, reloc block @0x1010) into a PE64.
+    fn make_pe_reloc_sec(sec: Vec<u8>) -> Vec<u8> {
+        let image_base = 0x1_4000_0000u64;
+        let sec_len = sec.len() as u32;
+        let mut dos = vec![0u8; 0x80];
+        dos[0..2].copy_from_slice(b"MZ");
+        dos[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let mut coff = Vec::new();
+        coff.extend_from_slice(b"PE\0\0");
+        coff.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        coff.extend_from_slice(&1u16.to_le_bytes());   // nsections
+        coff.extend_from_slice(&[0u8; 12]);
+        coff.extend_from_slice(&240u16.to_le_bytes()); // opt size
+        coff.extend_from_slice(&0x22u16.to_le_bytes());
+        let mut opt = vec![0u8; 240];
+        opt[0..2].copy_from_slice(&0x20bu16.to_le_bytes());
+        opt[16..20].copy_from_slice(&0x1000u32.to_le_bytes());      // entry rva
+        opt[24..32].copy_from_slice(&image_base.to_le_bytes());
+        opt[56..60].copy_from_slice(&0x2000u32.to_le_bytes());      // size of image
+        opt[68..70].copy_from_slice(&3u16.to_le_bytes());           // console
+        let dd = 112;
+        opt[dd + 5 * 8..dd + 5 * 8 + 4].copy_from_slice(&0x1010u32.to_le_bytes()); // reloc rva
+        let reloc_size = sec_len - 16;
+        opt[dd + 5 * 8 + 4..dd + 5 * 8 + 8].copy_from_slice(&reloc_size.to_le_bytes()); // reloc size
+        let mut sh = vec![0u8; 40];
+        sh[0..5].copy_from_slice(b".text");
+        sh[8..12].copy_from_slice(&sec_len.to_le_bytes()); // virtual size
+        sh[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+        sh[16..20].copy_from_slice(&sec_len.to_le_bytes()); // raw size
+        sh[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+        sh[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let mut raw = dos;
+        raw.extend(coff); raw.extend(opt); raw.extend(sh);
+        while raw.len() < 0x400 { raw.push(0); }
+        raw.extend(sec);
+        raw
+    }
+
+    #[test]
+    fn reloc_dir64_and_highlow() {
+        let pe = PeFile::parse(make_pe_with_reloc()).unwrap();
+        assert!(pe.has_relocs);
+        assert_eq!(pe.reloc_rva, 0x1010);
+        // Load at a non-preferred base: delta = 0x40000000.
+        let mut mem = GuestMemory::new();
+        let new_base = 0x1_8000_0000u64;
+        let entry = pe.load_into_base(&mut mem, new_base);
+        assert_eq!(entry, new_base + 0x1000);
+        // DIR64 pointer 0x140002000 + 0x40000000 = 0x180002000
+        assert_eq!(mem.load64(new_base + 0x1000), 0x1_8000_2000);
+        // HIGHLOW dword 0x3000 + 0x40000000 = 0x40003000
+        assert_eq!(mem.load32(new_base + 0x1008), 0x4000_3000);
+    }
+
+    #[test]
+    fn reloc_preferred_base_is_noop() {
+        let pe = PeFile::parse(make_pe_with_reloc()).unwrap();
+        let mut mem = GuestMemory::new();
+        let entry = pe.load_into(&mut mem); // preferred base, delta = 0
+        assert_eq!(entry, 0x1_4000_1000);
+        assert_eq!(mem.load64(0x1_4000_1000), 0x1_4000_2000); // unchanged
+        assert_eq!(mem.load32(0x1_4000_1008), 0x3000);
+    }
+
+    #[test]
+    fn reloc_highadj_consumes_low_entry() {
+        // HIGHADJ at offset 0, its low-word companion, then a HIGHLOW at
+        // offset 8. The companion 0x3000 is HIGHLOW-shaped: if the loader
+        // fails to consume it, it re-applies delta to offset 0 and corrupts
+        // the high word — so this test proves the skip, not just the math.
+        let mut sec = vec![0u8; 32];
+        // target dword @rva 0x1000: high=0x1234, low stored in image=0x0000
+        sec[0..4].copy_from_slice(&0x1234_0000u32.to_le_bytes());
+        sec[8..12].copy_from_slice(&0x0000_5000u32.to_le_bytes()); // HIGHLOW target
+        sec[16..20].copy_from_slice(&0x1000u32.to_le_bytes());     // PageRVA
+        sec[20..24].copy_from_slice(&14u32.to_le_bytes());         // 8 + 3*2
+        sec[24..26].copy_from_slice(&0x4000u16.to_le_bytes());     // HIGHADJ off 0
+        sec[26..28].copy_from_slice(&0x3000u16.to_le_bytes());     // companion low
+        sec[28..30].copy_from_slice(&0x3008u16.to_le_bytes());     // HIGHLOW off 8
+        let pe = PeFile::parse(make_pe_reloc_sec(sec)).unwrap();
+        let mut mem = GuestMemory::new();
+        let new_base = 0x1_4001_0000u64; // delta = 0x10000
+        pe.load_into_base(&mut mem, new_base);
+        // full = 0x12343000 + 0x10000 = 0x12353000 → high 0x1235 written back
+        assert_eq!(mem.load32(new_base + 0x1000) >> 16, 0x1235);
+        // trailing HIGHLOW still applied: 0x5000 + 0x10000
+        assert_eq!(mem.load32(new_base + 0x1008), 0x0001_5000);
     }
 }

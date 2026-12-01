@@ -13,11 +13,11 @@
 |---|---|
 | سرعت مفسر (پایهٔ v0.1) | ۱٫۹۳ MIPS |
 | سرعت مفسر (بهینهٔ v0.3) | ۱۶٫۸۳ MIPS |
-| سرعت JIT با زنجیرهٔ بلوک (v0.4) | **۱۲۲۰ MIPS** (~۶۸× مفسر) |
+| سرعت JIT با زنجیرهٔ بلوک (v0.4/0.5) | **۱۲۳۰ MIPS** (~۶۵× مفسر) |
 | بازی واقعی | Pong با رندر نرم‌افزاری ۳۲۰×۲۴۰ |
 | نرخ فریم اندازه‌گیری‌شده | **۱۲۰٫۰ FPS** (۳۶۰۰ فریم در ۳۰٫۰۰ ثانیه) |
 | fallback مفسر در بازی | **۰** (همهٔ دستورهای بازی JIT-پشتیبانی) |
-| تست‌ها | ۶۵ سبز (۴۵ واحد + ۱۱ selftest + ۹ integration) |
+| تست‌ها | ۸۷ سبز (۶۷ واحد + ۱۱ selftest + ۹ integration) |
 
 ---
 
@@ -156,6 +156,24 @@ v0.4؛ پایدارسازی ابزارهای فرّار در مخزن:
 
 **نتیجه:** ۶۵/۶۵ تست سبز؛ ابزارها پایدار؛ PR به‌روز شد.
 
+## مرحلهٔ ۱۱ — x87، relocation و فایل I/O (v0.5) ✅
+
+**کار:** پاسخ به «نواقص را برطرف کن» روی سند `docs/GAPS-DARKSIDERS2.fa.md`:
+- `src/x87.rs` — حالت کامل FPU (پشته، sw/cw/tw، گردکردن، CC، FXAM، کدک m80)
+  و `fpu_exec` در cpu.rs برای همهٔ opcodeهای D8–DF + WAIT (9B).
+- `src/pe.rs` — `load_into_base` + اعمال `.reloc` (شش نوع، مصرف ورودی کمکی
+  HIGHADJ) برای بارگذاری در base غیرترجیحی.
+- `src/win32.rs` — ۲۱ thunk جدید (شناسهٔ ۲۱ تا ۴۱): فایل I/O واقعی روی میزبان
+  (CreateFileA/W پنج disposition، ReadFile/WriteFile/SetFilePointer/GetFileSize/
+  CloseHandle/FlushFileBuffers)، اطلاعات سیستم (GetSystemInfo/GetVersionExA/
+  IsProcessorFeaturePresent)، پروسه/دیباگ/زمان/مسیر و VirtualProtect؛
+  اصلاح `arg` برای آرگومان‌های پشته‌ای x64 (آرگومان ۵ به بعد).
+
+**پذیرش:** هر قابلیت با تست پاس؛ بدون پس‌رفتِ کارایی JIT.
+
+**نتیجه:** ۸۷/۸۷ تست سبز (۱۴ x87 + ۳ reloc + ۵ فایل/sysinfo جدید)؛
+بنچمارک: مفسر ۱۹٫۴ / JIT ۱۲۲۸ MIPS بدون پس‌رفت؛ سند نواقص علامت خورد.
+
 ---
 
 ## چگونه بسازیم و اجرا کنیم
@@ -177,7 +195,7 @@ MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/minicargo \
 # ۵) بنچمارک JIT
 MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/mrustc tools/bench_jit.rs -o /tmp/bench \
     -O -C panic=unwind -L /tmp/mrustc/output-1.74.0 -L /tmp/simorgh-build \
-    --edition 2021 --crate-name bench --extern simorgh=/tmp/simorgh-build/libsimorgh-0_4_0.rlib
+    --edition 2021 --crate-name bench --extern simorgh=/tmp/simorgh-build/libsimorgh-0_5_0.rlib
 /tmp/bench
 ```
 
