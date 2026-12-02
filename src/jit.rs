@@ -19,7 +19,9 @@
 //!     re-enters the JIT or steps the interpreter. Self-modifying code is caught
 //!     by a byte-signature check on every dispatch.
 //!
-//! Only 64-bit guests on an x86-64 host are JITed; everything else interprets.
+//! x86-64 and x86 (32-bit) guests are JITed on an x86-64 host. In 32-bit mode
+//! operands default to 32 bits (writes zero-extend), addresses/stack wrap at
+//! 4 GiB, pushes/calls move 4 bytes, and 0x40..0x4F decode as INC/DEC (no REX).
 
 use std::collections::HashMap;
 
@@ -119,10 +121,10 @@ impl Drop for ExecPool {
 // ---- host register numbers ----
 const HAX: u8 = 0; const HCX: u8 = 1; const HDX: u8 = 2; const HSI: u8 = 6; const HDI: u8 = 7;
 
-struct Emitter { code: Vec<u8> }
+struct Emitter { code: Vec<u8>, m32: bool }
 
 impl Emitter {
-    fn new() -> Emitter { Emitter { code: Vec::new() } }
+    fn new(m32: bool) -> Emitter { Emitter { code: Vec::new(), m32 } }
     fn b(&mut self, x: u8) { self.code.push(x); }
     fn bs(&mut self, x: &[u8]) { self.code.extend_from_slice(x); }
     fn d32(&mut self, v: i32) { self.bs(&v.to_le_bytes()); }
@@ -245,6 +247,8 @@ impl Emitter {
             }
             Addr::Reg(_) => {}
         }
+        // 32-bit guests: effective addresses wrap at 4 GiB (mov eax,eax zexts)
+        if self.m32 { self.b(0x89); self.b(0xC0); }
     }
     fn load_helper_off(sz: u8) -> i32 { match sz { 1 => CTX_LOAD8, 2 => CTX_LOAD16, 4 => CTX_LOAD32, _ => CTX_LOAD64 } }
     fn store_helper_off(sz: u8) -> i32 { match sz { 1 => CTX_STORE8, 2 => CTX_STORE16, 4 => CTX_STORE32, _ => CTX_STORE64 } }
@@ -273,7 +277,7 @@ enum Addr {
     Mem { base: Option<usize>, index: Option<usize>, scale: u8, disp: i64, rip: Option<u64> },
 }
 
-struct Dec<'a> { cpu: &'a Cpu, rip: u64 }
+struct Dec<'a> { cpu: &'a Cpu, rip: u64, m32: bool }
 impl<'a> Dec<'a> {
     fn u8(&mut self) -> u8 { let v = self.cpu.mem.load8(self.rip); self.rip += 1; v }
     fn i8(&mut self) -> i8 { self.u8() as i8 }
@@ -301,7 +305,8 @@ impl<'a> Dec<'a> {
             let ba = ba as usize + if rex & 1 != 0 { 8 } else { 0 };
             if mod_ == 0 && (ba & 7) == 5 { disp = self.i32() as i64; } else { base = Some(ba); }
         } else if mod_ == 0 && rm == 5 {
-            disp = self.i32() as i64; rip = Some(self.rip);
+            disp = self.i32() as i64;
+            if !self.m32 { rip = Some(self.rip); } // m32: absolute disp32
         } else {
             base = Some(rm as usize + if rex & 1 != 0 { 8 } else { 0 });
         }
@@ -315,8 +320,9 @@ const MAX_BLOCK: u64 = 64;
 /// Translate one basic block starting at `start`. Returns (code, n_insns, byte_len).
 /// None if the first instruction is unsupported (dispatcher will interpret it).
 fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
-    let mut d = Dec { cpu, rip: start };
-    let mut e = Emitter::new();
+    let m32 = cpu.mode == 32;
+    let mut d = Dec { cpu, rip: start, m32 };
+    let mut e = Emitter::new(m32);
     e.prologue();
     let body_start = e.code.len();
     let mut n: u64 = 0;
@@ -335,13 +341,17 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
         let insn_start = d.rip;
         let mut rex = 0u8;
         let mut op16 = false;
+        let mut seg_fs_gs = false;
         loop {
             let b = cpu.mem.load8(d.rip);
-            if (0x40..=0x4f).contains(&b) { rex = b; d.rip += 1; }
+            if !m32 && (0x40..=0x4f).contains(&b) { rex = b; d.rip += 1; }
             else if b == 0x66 { op16 = true; d.rip += 1; }
-            else if matches!(b, 0x67 | 0x2e | 0x3e | 0x26 | 0x36 | 0x64 | 0x65) { d.rip += 1; }
+            else if matches!(b, 0x64 | 0x65) { seg_fs_gs = true; d.rip += 1; }
+            else if matches!(b, 0x67 | 0x2e | 0x3e | 0x26 | 0x36) { d.rip += 1; }
             else { break; }
         }
+        // FS/GS-relative accesses (TEB/SEH) are interpreter-only: end the block.
+        if seg_fs_gs { if n == 0 { return None; } e.exit_to(insn_start, n, live); break; }
         let w = rex & 8 != 0;
         let sz: u8 = if w { 8 } else { 4 };
         if op16 { if n == 0 { return None; } e.exit_to(insn_start, n, live); break; }
@@ -490,7 +500,7 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                         if live { e.spill_flags(); live = false; }
                         match rm {
                             Addr::Reg(i) => e.mov_r_ctx(HAX, (i * 8) as i32),
-                            Addr::Mem { .. } => { e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(CTX_LOAD64); }
+                            Addr::Mem { .. } => { e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(if m32 { CTX_LOAD32 } else { CTX_LOAD64 }); }
                         }
                         e.mov_ctx_r(CTX_RIP, HAX);
                         push_rip(&mut e, d.rip);
@@ -500,18 +510,24 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                         if live { e.spill_flags(); live = false; }
                         match rm {
                             Addr::Reg(i) => e.mov_r_ctx(HAX, (i * 8) as i32),
-                            Addr::Mem { .. } => { e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(CTX_LOAD64); }
+                            Addr::Mem { .. } => { e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(if m32 { CTX_LOAD32 } else { CTX_LOAD64 }); }
                         }
                         e.mov_ctx_r(CTX_RIP, HAX);
                         e.add_steps(n); e.epilogue(); break;
                     }
                     6 => { // PUSH rm
-                        let v = match rm { Addr::Reg(i) => { e.mov_r_ctx(HDX, (i * 8) as i32); }, Addr::Mem { .. } => { e.load_mem(&rm, 8, live); live = false; e.mov_r_r(HDX, HAX, true); } };
+                        let v = match rm { Addr::Reg(i) => { e.mov_r_ctx(HDX, (i * 8) as i32); }, Addr::Mem { .. } => { e.load_mem(&rm, if m32 { 4 } else { 8 }, live); live = false; e.mov_r_r(HDX, HAX, true); } };
                         let _ = v;
                         push_rdx(&mut e, live); live = false;
                     }
                     _ => { if n == 1 { return None; } e.exit_to(insn_start, n - 1, live); break; }
                 }
+            }
+            0x40..=0x4f => { // m32 only: INC/DEC r32 (x64 consumes these as REX)
+                let i = (op & 7) as usize;
+                e.mov_r_ctx(HAX, (i * 8) as i32);
+                e.b(0xFF); e.b(0xC0 | (if op < 0x48 { 0u8 } else { 8u8 }) | (HAX & 7));
+                live = true; store_reg(&mut e, i, 4);
             }
             0x50..=0x57 => { let i = (op - 0x50) as usize + if rex & 1 != 0 { 8 } else { 0 }; e.mov_r_ctx(HDX, (i * 8) as i32); push_rdx(&mut e, live); live = false; }
             0x58..=0x5f => { let i = (op - 0x58) as usize + if rex & 1 != 0 { 8 } else { 0 }; pop_to(&mut e, i, live); live = false; }
@@ -553,7 +569,7 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                 let op2 = d.u8();
                 match op2 {
                     0x80..=0x8f => { // Jcc rel32
-                        let rel = d.i32(); let target = d.rip.wrapping_add(rel as i64 as u64);
+                        let rel = d.i32(); let target = tgt(m32, d.rip.wrapping_add(rel as i64 as u64));
                         need_flags!();
                         let cc = op2 - 0x80;
                         e.bs(&[0x0F, 0x80 + cc]); let at = e.code.len(); e.d32(0);
@@ -592,7 +608,7 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                 }
             }
             0x70..=0x7f => { // Jcc rel8
-                let rel = d.i8(); let target = d.rip.wrapping_add(rel as i64 as u64);
+                let rel = d.i8(); let target = tgt(m32, d.rip.wrapping_add(rel as i64 as u64));
                 need_flags!();
                 let cc = op - 0x70;
                 e.bs(&[0x0F, 0x80 + cc]); let at = e.code.len(); e.d32(0);
@@ -602,27 +618,33 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                 branch_to!(target, n, true);
                 break;
             }
-            0xeb => { let rel = d.i8(); let t = d.rip.wrapping_add(rel as i64 as u64); branch_to!(t, n, live); break; }
-            0xe9 => { let rel = d.i32(); let t = d.rip.wrapping_add(rel as i64 as u64); branch_to!(t, n, live); break; }
+            0xeb => { let rel = d.i8(); let t = tgt(m32, d.rip.wrapping_add(rel as i64 as u64)); branch_to!(t, n, live); break; }
+            0xe9 => { let rel = d.i32(); let t = tgt(m32, d.rip.wrapping_add(rel as i64 as u64)); branch_to!(t, n, live); break; }
             0xe8 => { // CALL rel
-                let rel = d.i32(); let t = d.rip.wrapping_add(rel as i64 as u64);
+                let rel = d.i32(); let t = tgt(m32, d.rip.wrapping_add(rel as i64 as u64));
                 if live { e.spill_flags(); live = false; }
                 push_rip(&mut e, d.rip);
                 e.exit_to(t, n, false); break;
             }
             0xc3 => { // RET
                 if live { e.spill_flags(); live = false; }
-                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(CTX_LOAD64);
+                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                e.call_ctx(if m32 { CTX_LOAD32 } else { CTX_LOAD64 });
                 e.mov_ctx_r(CTX_RIP, HAX);
-                e.rex(true, 0, 3); e.bs(&[0x83, 0x83]); e.d32((RSP * 8) as i32); e.b(8); // add [rsp],8
+                if m32 { e.bs(&[0x83, 0x83]); e.d32((RSP * 8) as i32); e.b(4); } // add dword [rsp],4
+                else { e.rex(true, 0, 3); e.bs(&[0x83, 0x83]); e.d32((RSP * 8) as i32); e.b(8); }
                 e.add_steps(n); e.epilogue(); break;
             }
             0xc2 => { // RET imm16
                 let extra = d.u16();
                 if live { e.spill_flags(); live = false; }
-                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(CTX_LOAD64);
+                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                e.call_ctx(if m32 { CTX_LOAD32 } else { CTX_LOAD64 });
                 e.mov_ctx_r(CTX_RIP, HAX);
-                e.mov_r_ctx(HAX, (RSP * 8) as i32); e.alu_r_imm(0, HAX, 8 + extra as u64, 8, false); e.mov_ctx_r((RSP * 8) as i32, HAX);
+                e.mov_r_ctx(HAX, (RSP * 8) as i32);
+                if m32 { e.alu_r_imm(0, HAX, 4 + extra as u64, 4, false); }
+                else { e.alu_r_imm(0, HAX, 8 + extra as u64, 8, false); }
+                e.mov_ctx_r((RSP * 8) as i32, HAX);
                 e.add_steps(n); e.epilogue(); break;
             }
             0x90 => {} // NOP
@@ -654,7 +676,9 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                     _ => { if n == 1 { return None; } e.exit_to(insn_start, n - 1, live); break; }
                 }
             }
-            0x63 => { let (reg, rm) = d.modrm(rex); match rm { Addr::Reg(i) => e.mov_r_ctx(HAX, (i * 8) as i32), Addr::Mem { .. } => { e.load_mem(&rm, 4, live); live = false; } } e.rex(true, HAX, HAX); e.b(0x63); e.b(0xC0); store_reg(&mut e, reg, sz); }
+            0x63 => {
+                if m32 { if n == 1 { return None; } e.exit_to(insn_start, n - 1, live); break; } // ARPL: interpreter
+                let (reg, rm) = d.modrm(rex); match rm { Addr::Reg(i) => e.mov_r_ctx(HAX, (i * 8) as i32), Addr::Mem { .. } => { e.load_mem(&rm, 4, live); live = false; } } e.rex(true, HAX, HAX); e.b(0x63); e.b(0xC0); store_reg(&mut e, reg, sz); }
             0x86 | 0x87 => { // XCHG
                 let s = if op == 0x86 { 1 } else { sz };
                 let (reg, rm) = d.modrm(rex);
@@ -673,8 +697,11 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
             }
             0x9d => { // POPF (pop into flags, no guest GPR touched)
                 if live { e.spill_flags(); live = false; }
-                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE); e.call_ctx(CTX_LOAD64);
-                e.mov_r_ctx(HCX, (RSP * 8) as i32); e.alu_r_imm(0, HCX, 8, 8, true); e.mov_ctx_r((RSP * 8) as i32, HCX);
+                e.mov_r_ctx(HSI, (RSP * 8) as i32); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                e.call_ctx(if m32 { CTX_LOAD32 } else { CTX_LOAD64 });
+                e.mov_r_ctx(HCX, (RSP * 8) as i32);
+                if m32 { e.alu_r_imm(0, HCX, 4, 4, true); } else { e.alu_r_imm(0, HCX, 8, 8, true); }
+                e.mov_ctx_r((RSP * 8) as i32, HCX);
                 e.bs(&[0x25, 0xD5, 0x0C, 0x00, 0x00]); // and eax, 0xCD5 (CF/PF/AF/ZF/SF/DF/OF)
                 e.mov_ctx_r(CTX_FLAGS, HAX);
             }
@@ -715,10 +742,17 @@ fn load_to_reg(e: &mut Emitter, i: usize, s: u8) {
 fn push_rdx(e: &mut Emitter, live: bool) {
     if live { e.spill_flags(); }
     e.mov_r_ctx(HSI, (RSP * 8) as i32);
-    e.alu_r_imm(5, HSI, 8, 8, true); // sub rsi, 8
-    e.mov_ctx_r((RSP * 8) as i32, HSI);
-    e.mov_r_ctx(HDI, CTX_OPAQUE);
-    e.call_ctx(CTX_STORE64);
+    if e.m32 {
+        e.alu_r_imm(5, HSI, 4, 4, true); // sub esi,4 — wraps at 4 GiB + zero-extends
+        e.mov_ctx_r((RSP * 8) as i32, HSI);
+        e.mov_r_ctx(HDI, CTX_OPAQUE);
+        e.call_ctx(CTX_STORE32);
+    } else {
+        e.alu_r_imm(5, HSI, 8, 8, true); // sub rsi, 8
+        e.mov_ctx_r((RSP * 8) as i32, HSI);
+        e.mov_r_ctx(HDI, CTX_OPAQUE);
+        e.call_ctx(CTX_STORE64);
+    }
 }
 fn push_rip(e: &mut Emitter, ret: u64) {
     e.mov_r_imm64(HDX, ret);
@@ -728,12 +762,15 @@ fn pop_to(e: &mut Emitter, i: usize, live: bool) {
     if live { e.spill_flags(); }
     e.mov_r_ctx(HSI, (RSP * 8) as i32);
     e.mov_r_ctx(HDI, CTX_OPAQUE);
-    e.call_ctx(CTX_LOAD64);
+    e.call_ctx(if e.m32 { CTX_LOAD32 } else { CTX_LOAD64 });
     if i < 16 { e.mov_ctx_r((i * 8) as i32, HAX); }
     e.mov_r_ctx(HCX, (RSP * 8) as i32);
-    e.alu_r_imm(0, HCX, 8, 8, true);
+    if e.m32 { e.alu_r_imm(0, HCX, 4, 4, true); } else { e.alu_r_imm(0, HCX, 8, 8, true); }
     e.mov_ctx_r((RSP * 8) as i32, HCX);
 }
+
+/// Guest branch target: 32-bit guests wrap at 4 GiB.
+fn tgt(m32: bool, t: u64) -> u64 { if m32 { t & 0xFFFF_FFFF } else { t } }
 
 // ALU between reg and rm. to_reg: dst=reg, src=rm; else dst=rm, src=reg.
 fn alu_rm_reg(e: &mut Emitter, which: u8, reg: usize, rm: &Addr, s: u8, to_reg: bool, live: &mut bool) {
@@ -824,7 +861,7 @@ impl Jit {
 
 /// Run a CPU with the JIT, falling back to the interpreter as needed.
 pub fn run_jit(cpu: &mut Cpu, jit: &mut Jit) -> Result<u64> {
-    if !jit.enabled || cpu.mode != 64 {
+    if !jit.enabled || (cpu.mode != 64 && cpu.mode != 32) {
         return cpu.run();
     }
     while !cpu.halted && cpu.steps < cpu.max_steps {
@@ -874,6 +911,168 @@ mod tests {
         assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "flags differ");
         assert_eq!(a.exit_code, b.exit_code, "exit differs");
         assert_eq!(a.output, b.output, "output differs");
+    }
+
+    // ---- 32-bit guest differential tests (stage 2) ----
+    fn prep32(code: &[u8]) -> Cpu {
+        let mut c = Cpu::new(GuestMemory::new());
+        c.mode = 32;
+        c.mem.write(0x1000, code);
+        c.rip = 0x1000;
+        c.r[RSP] = 0x80000;
+        c
+    }
+    fn equiv32(code: &[u8]) {
+        let mut a = prep32(code);
+        let mut b = prep32(code);
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.r, b.r, "r32 differ\n interp={:?}\n jit   ={:?}", a.r, b.r);
+        assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "flags32 differ");
+        assert_eq!(a.exit_code, b.exit_code, "exit32 differs");
+        assert_eq!(a.output, b.output, "output32 differs");
+        assert!(jit.compiles > 0, "nothing was JITed");
+    }
+
+    #[test]
+    fn jit32_sum_loop() {
+        equiv32(&[
+            0x31,0xDB, 0xB9, 1,0,0,0,
+            0x01,0xCB, 0xFF,0xC1, 0x83,0xF9,0x0B, 0x75,0xF7, 0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_inc_dec_single_byte() {
+        // 0x40..0x4F are INC/DEC r32 in 32-bit mode (REX in x64)
+        equiv32(&[
+            0xB8, 5,0,0,0,        // mov eax,5
+            0x40,                 // inc eax -> 6
+            0x48, 0x48,           // dec eax twice -> 4
+            0xBB, 7,0,0,0,        // mov ebx,7
+            0x43,                 // inc ebx -> 8
+            0x4F,                 // dec edi -> -1 (zero-ext 0xFFFFFFFF)
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_memory_absolute() {
+        // mod=0 rm=5 is absolute disp32 in m32 (RIP-relative in x64)
+        equiv32(&[
+            0xC7,0x05, 0x00,0x20,0,0, 0x78,0x56,0x34,0x12, // mov [0x2000],0x12345678
+            0x8B,0x1D, 0x00,0x20,0,0,                      // mov ebx,[0x2000]
+            0xB8, 0x00,0x20,0,0,                           // mov eax,0x2000
+            0x8B,0x08,                                     // mov ecx,[eax]
+            0x89,0x58,0x04,                                // mov [eax+4],ebx
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_array_sum_loop() {
+        let code: &[u8] = &[
+            0x31,0xC0, 0x31,0xC9,
+            0xBB, 0x00,0x30,0,0,        // mov ebx,0x3000 (loop)
+            0x03,0x04,0x8B,             // add eax,[ebx+ecx*4]
+            0xFF,0xC1, 0x83,0xF9,0x08, 0x75,0xF1, 0xF4,
+        ];
+        let mut a = prep32(code);
+        let mut b = prep32(code);
+        for i in 0..8u32 { a.mem.w32(0x3000 + i as u64 * 4, (i + 1) * 3); b.mem.w32(0x3000 + i as u64 * 4, (i + 1) * 3); }
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.r, b.r);
+        assert_eq!(b.r[RAX], 108);
+    }
+
+    #[test]
+    fn jit32_call_ret() {
+        // 4-byte return addresses on the guest stack
+        equiv32(&[
+            0xB8, 3,0,0,0,        // mov eax,3
+            0xE8, 0x02,0,0,0,     // call +2
+            0xF4, 0x90,0x90,
+            0x83,0xC0,0x07,       // sub: add eax,7
+            0xC3,                 // ret (pops 4)
+        ]);
+    }
+
+    #[test]
+    fn jit32_push_pop_imm() {
+        equiv32(&[
+            0xB8, 6,0,0,0,        // mov eax,6
+            0x68, 0x11,0x22,0x33,0x44, // push 0x44332211
+            0x50,                 // push eax
+            0x6A, 0xFF,           // push -1 (sign-ext to 32)
+            0x5B,                 // pop ebx -> 0xFFFFFFFF
+            0x59,                 // pop ecx -> 6
+            0x5A,                 // pop edx -> 0x44332211
+            0x6B,0xC0,0x07,       // imul eax,eax,7
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_shifts_neg_not() {
+        equiv32(&[
+            0xB8, 1,0,0,0,        // mov eax,1
+            0xC1,0xE0,0x1F,       // shl eax,31 -> 0x80000000
+            0xD1,0xF8,            // sar eax,1  -> 0xC0000000
+            0xF7,0xD8,            // neg eax
+            0xF7,0xD0,            // not eax
+            0xB9, 0xF0,0xFF,0xFF,0xFF,
+            0xD3,0xE1,            // shl ecx,cl (cl=0xF0 -> masked 16)
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_adc_sbb_chain() {
+        equiv32(&[
+            0x31,0xC0,            // xor eax,eax
+            0x83,0xE8,0x01,       // sub eax,1 (CF=1)
+            0xBA, 5,0,0,0,        // mov edx,5
+            0x83,0xDA,0x00,       // sbb edx,0 -> 4
+            0x83,0xFA,0x05,       // cmp edx,5 (CF=1)
+            0x83,0xD2,0x00,       // adc edx,0 -> 5
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_cmov_setcc() {
+        equiv32(&[
+            0xB8, 3,0,0,0, 0xBB, 9,0,0,0,
+            0x83,0xF8,0x03, 0x0F,0x44,0xD8,  // cmove ebx,eax
+            0x83,0xF8,0x04, 0x0F,0x94,0xC2,  // sete dl
+            0x0F,0xB6,0xD2,                  // movzx edx,dl
+            0x0F,0x45,0xC3,                  // cmovne eax,ebx
+            0xF4,
+        ]);
+    }
+
+    #[test]
+    fn jit32_stdcall_thunk_exit() {
+        // ExitProcess(42) through a real thunk: stdcall callee-pop must match.
+        let mut code: Vec<u8> = vec![0x6A, 42]; // push 42
+        let target = (win32::THUNK_BASE32 + win32::TH_EXITPROCESS as u64 * win32::THUNK_STRIDE) as u32;
+        let next = 0x1000 + code.len() as u32 + 5;
+        code.push(0xE8); code.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+        code.push(0xF4);
+        let mut a = prep32(&code);
+        let mut b = prep32(&code);
+        win32::register_builtins(&mut a);
+        win32::register_builtins(&mut b);
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.exit_code, Some(42));
+        assert_eq!(b.exit_code, Some(42));
+        assert_eq!(a.r[RSP], b.r[RSP], "stdcall stack cleanup differs");
+        assert_eq!(a.r[RSP], 0x80000, "stack not restored");
     }
 
     #[test]

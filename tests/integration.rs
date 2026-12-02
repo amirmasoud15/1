@@ -257,3 +257,15 @@ fn exe_imports_real_dll_via_iat() {
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(47));
 }
+
+// ---- Stage 2: a real PE32 executable runs through the 32-bit JIT ----
+#[test]
+fn pe32_hello_runs_on_jit() {
+    let raw = std::fs::read("examples/hello32.exe").unwrap();
+    let rep = simorgh::run_pe_bytes(raw, false, 1_000_000).unwrap();
+    assert_eq!(rep.exit_code, Some(0));
+    assert!(rep.output.starts_with(b"Hello from Simorgh x86!"), "output: {:?}", String::from_utf8_lossy(&rep.output));
+    let (compiles, _hits, fallbacks) = rep.jit_stats.expect("JIT stats present");
+    assert!(compiles > 0, "PE32 must actually be JITed, not interpreted");
+    assert_eq!(fallbacks, 0);
+}
