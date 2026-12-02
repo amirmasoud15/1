@@ -335,3 +335,24 @@ DirectInput/XInput/GetAsyncKeyState/GetCursorPos → خودآزمایی) و دم
 پس‌رفت (JIT دست‌نخورده: jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۹۰ MIPS، صفر fallback).
 محدودیت: force-feedback رندر نمی‌شود؛ action-map/buffered تهی؛ یک پد.
 گام بعد: **گستردگی Win32** (مرحلهٔ ۸).
+
+## مرحلهٔ ۲۰ — گستردگی Win32 (v0.14) ✅
+سه ماژولِ تازه `src/registry.rs`/`src/com.rs`/`src/shell.rs` + `dispatch_sys` در
+win32: **رجیستری** (درختِ حافظه‌ای با کلیدهای واقعیِ ویندوز، open/create/query/set/
+delete/enum کامل A/W)، **COM پایه** (CoInitialize/CoCreateInstance که CLSIDهای
+DirectDraw/DirectSound8/DirectInput8/Direct3D9 را به کارخانه‌های موجود route می‌کند،
+CoTaskMem*، شیءِ IMalloc با vtable در `COMC_BASE=6300`، CLSIDFromString/StringFromGUID2)،
+**shell** (SHGetFolderPath/SHGetKnownFolderPath → پروفایلِ sandbox)، **file-mapping**
+(CreateFileMapping/MapViewOfFile/FlushViewOfFile با write-back به فایل)، **heapهای
+متعدد** (HeapCreate/HeapReAlloc/HeapSize)، env/dir/attrs/time/names، و **GDI فونت/
+DrawText/Rectangle/Ellipse/LineTo**. DC پنجره واقعی: GetDC/BeginPaint یک DIB می‌سازند
+و EndPaint به نمایشگر present می‌کند؛ زمان‌بند GetMessage را با نمایشگر زنده poll
+می‌کند (نه deadlock).
+**اثبات:** تستِ `pe32_win32_breadth_via_iat` (رجیستری+COM+shell+heap+env از IAT →
+خودآزمایی) و دموی **GUI واقعیِ** `examples/sysinfodemo.exe` (RegisterClassEx →
+CreateWindowEx → حلقهٔ پیام → WndProc با GDI؛ ESC → exit 0؛ تصویر
+`examples/sysinfodemo_frame.png`).
+**۲۰۵ تست سبز** (۱۷۴ واحد + ۱۷ integration + ۱۴ selftest)؛ بنچمارک بدون
+پس‌رفت (jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۷، jit_sse ≈۱۰۹۵ MIPS، صفر fallback).
+محدودیت: رجیستری در حافظه (نه دیسک)؛ common controls/dialog هنوز نیست.
+گام بعد: **SEH x64 + بارگذار کامل** (مرحلهٔ ۹).

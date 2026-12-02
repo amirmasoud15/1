@@ -283,3 +283,24 @@ Wine استخراج شده‌اند. جدولِ VK→DIK حالتِ کیبورد
 کیبورد را به WM_KEYDOWN/UP/CHAR/SYSKEY، ماوس را به WM_MOUSEMOVE/دکمه/wheel و
 WM_INPUT (وقتی RawInput ثبت شده) نگاشت می‌کند. force-feedback پذیرفته ولی رندر
 نمی‌شود؛ action-map/buffered تهی برمی‌گردند.
+
+### گستردگی Win32 (`src/registry.rs`/`src/com.rs`/`src/shell.rs`) — مرحلهٔ ۸
+سه ماژولِ تازه سطحِ Win32 را برای برنامه‌های غیربازی کامل می‌کنند. **رجیستری**
+(`registry.rs`) یک درختِ حافظه‌ای روی `Cpu` است (`nodes: HashMap<path, RegNode>`،
+`handles: HashMap<HKEY, path>`) که با کلیدهای واقعیِ ویندوز seed می‌شود (DirectX
+Version، Windows NT CurrentVersion، MachineGuid، Shell Folders، CentralProcessor).
+advapi32 کامل A/W: open/create/query/set/delete/enum/info/close. **COM** (`com.rs`)
+CoInitialize/CoInitializeEx را با شمارشِ ارجاع و مدلِ apartment پیاده می‌کند؛
+`CoCreateInstance` با Data1ِ CLSID، شیءِ DirectDraw/DirectSound8/DirectInput8/
+Direct3D9 را از کارخانه‌های نرم‌افزاریِ موجود می‌سازد؛ CoTaskMemAlloc/Free/Realloc
+روی `Cpu.taskmem`؛ یک شیءِ **IMalloc** واقعی با vtable در مسیرِ COMِ جداگانه
+`COMC_BASE=6300` (`ComObj.kind=40`). **shell** (`shell.rs`) CSIDL/KNOWNFOLDERID را
+به پروفایلِ sandbox زیر CWD نگاشت می‌کند، پوشه‌ها را می‌سازد و مسیرِ ویندوزی
+برمی‌گرداند که `map_guest_path` دوباره به همان پوشهٔ میزبان resolve می‌کند.
+`dispatch_sys` در win32 هم file-mapping (بافرِ مهمان + write-back)، heapهای متعدد،
+env/dir/attrs/time/names و تبدیل UTF-8↔UTF-16 را پوشش می‌دهد.
+**DC پنجره**: `window_dc` برای هر پنجره یک DIB+DC می‌سازد؛ `present_window` در
+EndPaint/ReleaseDC پیکسل‌ها را به نمایشگر زنده blit می‌کند (اگر نمایشگر init نشده
+باشد به اندازهٔ پنجره init می‌شود) — پس برنامهٔ کاملاً GDI هم دیده می‌شود.
+**زمان‌بند**: threadِ مسدود در `GetMessage` با نمایشگرِ زنده deadlock نیست؛
+`schedule` یک deadlineِ تناوبی ۱۶ms می‌دهد و ورودیِ میزبان را poll می‌کند.

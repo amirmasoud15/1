@@ -690,3 +690,128 @@ fn pe32_input_dinput_xinput_via_iat() {
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(0), "input guest self-check failed (exit {:?})", rep.exit_code);
 }
+
+// ---- Stage 8: a real PE32 guest exercises registry + COM + shell + heap + env
+// through the actual IAT, self-checking each result. Proves the Win32 breadth
+// APIs work end-to-end in a loaded executable (not just unit dispatch). ----
+#[test]
+fn pe32_win32_breadth_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("advapi32.dll", &["RegOpenKeyExA", "RegQueryValueExA", "RegCloseKey"]),
+        ("ole32.dll", &["CoInitialize", "CoCreateInstance"]),
+        ("shell32.dll", &["SHGetFolderPathA"]),
+        ("kernel32.dll", &["HeapCreate", "HeapAlloc", "HeapSize", "GetEnvironmentVariableA", "ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    let mut kind = Vec::new();
+    let mut fails: Vec<usize> = Vec::new();
+    // helper closures via fn pointers
+    fn cmp_jne_fail(code: &mut Vec<u8>, fails: &mut Vec<usize>, imm: u32) {
+        code.extend_from_slice(&[0x3D]); code.extend_from_slice(&imm.to_le_bytes()); // cmp eax,imm
+        fails.push(code.len() + 2); code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne fail
+    }
+    fn test_jz_fail(code: &mut Vec<u8>, fails: &mut Vec<usize>) {
+        code.extend_from_slice(&[0x85, 0xC0]); // test eax,eax
+        fails.push(code.len() + 2); code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz fail
+    }
+    fn mov_mem_eax(code: &mut Vec<u8>, a: u32) { code.push(0xA3); code.extend_from_slice(&a.to_le_bytes()); }
+    fn store_imm(code: &mut Vec<u8>, a: u32, v: u32) { code.extend_from_slice(&[0xC7, 0x05]); code.extend_from_slice(&a.to_le_bytes()); code.extend_from_slice(&v.to_le_bytes()); }
+
+    // string addresses filled after build (msg section)
+    let s_key_ph = code.len(); // placeholder markers replaced via push sites
+    // We push string addresses as immediates; record their push sites to patch.
+    let mut str_push: Vec<(usize, u32)> = Vec::new(); // (code offset of imm, msg offset)
+    fn push_str(code: &mut Vec<u8>, str_push: &mut Vec<(usize, u32)>, msg_off: u32) {
+        code.push(0x68); str_push.push((code.len(), msg_off)); code.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    // 1. RegOpenKeyExA(HKLM, key, 0, KEY_READ, &hk=0x6000)
+    d3d_push(&mut code, 0x6000); d3d_push(&mut code, 0x20019); d3d_push(&mut code, 0);
+    push_str(&mut code, &mut str_push, 0); d3d_push(&mut code, 0x8000_0002);
+    d3d_call_iat(&mut code, &mut sites); kind.push(0);
+    cmp_jne_fail(&mut code, &mut fails, 0);
+    // 2. RegQueryValueExA(hk, "Version", 0, &type=0x6004, buf=0x6100, &size=0x6008)
+    store_imm(&mut code, 0x6008, 256);
+    d3d_push(&mut code, 0x6008); d3d_push(&mut code, 0x6100); d3d_push(&mut code, 0x6004); d3d_push(&mut code, 0);
+    push_str(&mut code, &mut str_push, 27); d3d_pushmem(&mut code, 0x6000);
+    d3d_call_iat(&mut code, &mut sites); kind.push(1);
+    cmp_jne_fail(&mut code, &mut fails, 0);
+    // type == REG_SZ(1)
+    code.push(0xA1); code.extend_from_slice(&0x6004u32.to_le_bytes());
+    cmp_jne_fail(&mut code, &mut fails, 1);
+    // 3. RegCloseKey(hk)
+    d3d_pushmem(&mut code, 0x6000); d3d_call_iat(&mut code, &mut sites); kind.push(2);
+    // 4. CoInitialize(0)
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites); kind.push(3);
+    cmp_jne_fail(&mut code, &mut fails, 0);
+    // 5. CoCreateInstance(CLSID_DirectSound8, 0, 1, 0, &obj=0x6200)
+    d3d_push(&mut code, 0x6200); d3d_push(&mut code, 0); d3d_push(&mut code, 1); d3d_push(&mut code, 0);
+    push_str(&mut code, &mut str_push, 35);
+    d3d_call_iat(&mut code, &mut sites); kind.push(4);
+    cmp_jne_fail(&mut code, &mut fails, 0);
+    code.push(0xA1); code.extend_from_slice(&0x6200u32.to_le_bytes()); test_jz_fail(&mut code, &mut fails);
+    // 6. SHGetFolderPathA(0, CSIDL_PERSONAL=5, 0, 0, buf=0x6300)
+    d3d_push(&mut code, 0x6300); d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 5); d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites); kind.push(5);
+    cmp_jne_fail(&mut code, &mut fails, 0);
+    // 7. HeapCreate(0,0,0) -> [0x6400]
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites); kind.push(6);
+    mov_mem_eax(&mut code, 0x6400); test_jz_fail(&mut code, &mut fails);
+    // 8. HeapAlloc([0x6400], 0, 64) -> [0x6404]
+    d3d_push(&mut code, 64); d3d_push(&mut code, 0); d3d_pushmem(&mut code, 0x6400);
+    d3d_call_iat(&mut code, &mut sites); kind.push(7);
+    mov_mem_eax(&mut code, 0x6404); test_jz_fail(&mut code, &mut fails);
+    // 9. HeapSize([0x6400], 0, [0x6404]) == 64
+    d3d_pushmem(&mut code, 0x6404); d3d_push(&mut code, 0); d3d_pushmem(&mut code, 0x6400);
+    d3d_call_iat(&mut code, &mut sites); kind.push(8);
+    cmp_jne_fail(&mut code, &mut fails, 64);
+    // 10. GetEnvironmentVariableA("OS", buf=0x6500, 64) == 10
+    d3d_push(&mut code, 64); d3d_push(&mut code, 0x6500); push_str(&mut code, &mut str_push, 51);
+    d3d_call_iat(&mut code, &mut sites); kind.push(9);
+    cmp_jne_fail(&mut code, &mut fails, 10);
+    // success: ExitProcess(0)
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites); kind.push(10);
+    let fail_off = code.len();
+    d3d_push(&mut code, 99); d3d_call_iat(&mut code, &mut sites); kind.push(11);
+    let _ = s_key_ph;
+
+    // msg layout: key(0..27), "Version"(27..35), GUID(35..51), "OS"(51..54)
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"Software\\Microsoft\\DirectX\0"); // 27 bytes
+    msg.extend_from_slice(b"Version\0");                      // 8 bytes -> 35
+    let guid: [u8; 16] = [0x3f,0xcc,0x01,0x39, 0xb5,0x84, 0xa4,0x4f, 0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b];
+    msg.extend_from_slice(&guid);                            // 16 -> 51
+    msg.extend_from_slice(b"OS\0");                          // 3 -> 54
+
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat: Vec<u64> = pe0.imports.iter().map(|i| pe0.image_base + i.iat_rva as u64).collect();
+    // iat[0]=advapi32(+0,+4,+8), iat[1]=ole32(+0,+4), iat[2]=shell32(+0), iat[3]=kernel32(+0..+16)
+    for i in 0..sites.len() {
+        let s = sites[i];
+        let v = match kind[i] {
+            0=>iat[0], 1=>iat[0]+4, 2=>iat[0]+8,
+            3=>iat[1], 4=>iat[1]+4,
+            5=>iat[2],
+            6=>iat[3], 7=>iat[3]+4, 8=>iat[3]+8, 9=>iat[3]+12, 10=>iat[3]+16, _=>iat[3]+16,
+        };
+        code[s..s+4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    for &(off, moff) in str_push.iter() {
+        code[off..off+4].copy_from_slice(&(base + moff).to_le_bytes());
+    }
+    let fail_abs = 0x40_1000 + fail_off as u32;
+    for &f in fails.iter() {
+        let n = 0x40_1000 + f as u32 + 4;
+        code[f..f+4].copy_from_slice(&fail_abs.wrapping_sub(n).to_le_bytes());
+    }
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    let disp = simorgh::display::new_shared();
+    let rep = simorgh::run_pe_game(raw, disp, 5_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0), "win32 breadth self-check failed (exit {:?})", rep.exit_code);
+}

@@ -159,11 +159,41 @@ jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۹۰ MIPS با صفر f
 **محدودیتِ صادقانه:** افکت‌های force-feedback پذیرفته ولی رندر نمی‌شوند؛
 action-map و دادهٔ bufferedِ DirectInput تهی برمی‌گردند؛ یک پدِ XInput.
 
-### ۸) گستردگی Win32 ⬜
-رجیستری (`RegOpenKeyEx/RegQueryValueEx`)، COM پایه (`CoInitialize/
-CoCreateInstance`)، shell (`SHGetFolderPath`)، common controls،
-user32/gdi32 کامل‌تر، memory-mapped files، heapهای متعدد.
+### ۸) گستردگی Win32 ✅ (v0.14.0)
+رجیستری (`RegOpenKeyEx/RegQueryValueEx/RegCreateKeyEx/RegSetValueEx/RegEnum*/
+RegDelete*/RegQueryInfoKey/RegCloseKey`)، COM پایه (`CoInitialize/CoInitializeEx/
+CoCreateInstance/CoTaskMem*/IMalloc/CLSIDFromString/StringFromGUID2`)،
+shell (`SHGetFolderPath/SHGetSpecialFolderPath/SHGetKnownFolderPath/PathFileExists`)،
+user32/gdi32 کامل‌تر (SystemParametersInfo، فونت/DrawText/Rectangle/Ellipse/LineTo)،
+memory-mapped files (`CreateFileMapping/MapViewOfFile/FlushViewOfFile`)، heapهای
+متعدد (`HeapCreate/HeapReAlloc/HeapSize`)، env/dir/attrs/time/names.
 *معیار:* یک برنامهٔ GUI واقعی (نه بازی) بدون stub حیاتی بالا بیاید.
+**انجام شد:** سه ماژولِ تازه `src/registry.rs` (~۴۳۰ خط)، `src/com.rs` (~۳۳۰ خط)،
+`src/shell.rs` (~۱۸۰ خط) + بخشِ `dispatch_sys` در win32. رجیستری یک درختِ حافظه‌ای
+با کلیدهای واقعیِ ویندوز (DirectX version، Windows NT CurrentVersion، MachineGuid،
+Shell Folders) است که بازی‌ها در راه‌اندازی می‌کاوند؛ create/query/set/delete/enum
+کامل. `CoCreateInstance` همان CLSIDهای DirectX (DirectDraw/DirectSound8/DirectInput8/
+Direct3D9) را به کارخانه‌های نرم‌افزاریِ موجود route می‌کند؛ یک شیءِ IMalloc واقعی
+با vtable (مسیرِ COMِ `COMC_BASE=6300`). shell پوشه‌های CSIDL/KNOWNFOLDERID را به
+یک پروفایلِ sandbox زیر CWD نگاشت می‌کند (ساخته می‌شوند، مسیرِ ویندوزی برمی‌گردند).
+DC پنجره: `GetDC/BeginPaint` یک DIB+DC واقعی می‌سازند و `EndPaint` آن را به نمایشگر
+زنده present می‌کند — پس یک برنامهٔ کاملاً GDI (بدون DirectDraw) هم پنجره‌اش دیده
+می‌شود. زمان‌بند: یک threadِ مسدود در `GetMessage` با نمایشگرِ زنده دیگر deadlock
+نیست؛ ورودیِ میزبان را دوره‌ای poll می‌کند.
+**اثباتِ پذیرش:** تستِ سراسریِ `pe32_win32_breadth_via_iat` یک PE32 واقعی که
+رجیستری+COM+shell+heap+env را از IAT واقعی می‌خواند و خودآزمایی می‌کند. دموی زندهٔ
+**`examples/sysinfodemo.exe`** (سازنده `tools/gen_sysinfodemo.rs`) یک **برنامهٔ GUI
+واقعی** است: RegisterClassEx → CreateWindowEx → حلقهٔ GetMessage/DispatchMessage،
+WndProc با GDI (DrawText/Rectangle/Ellipse) اطلاعاتِ رجیستری/COM/پوشه/محیط را نقاشی
+می‌کند؛ ESC به‌درستی خارج می‌شود (exit 0). تصویر `examples/sysinfodemo_frame.png`:
+«DirectX 4.09.00.0904 / Windows 10 Pro / C:\users\simorgh\Documents / SIMORGH-PC /
+COM: DirectSound8 created OK».
+**۲۱ تست واحدِ تازه** (رجیستری ۴ + COM ۵ + shell ۳ + kernel32 ۶ + gdi32 ۳) + ۱ تستِ
+پذیرشِ سراسری. مجموع **۲۰۵ تست سبز** (۱۷۴ واحد + ۱۷ integration + ۱۴ selftest).
+بنچمارک بدون پس‌رفت (JIT دست‌نخورده): jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۷، jit_sse ≈۱۰۹۵ MIPS
+با صفر fallback.
+**محدودیتِ صادقانه:** رجیستری در حافظه است (پایدار روی دیسک نیست)؛ common controls
+و dialogهای پیچیده هنوز نیستند؛ force-feedback و چند پد از مرحلهٔ ۷ باقی است.
 
 ### ۹) SEH x64 + بارگذار کامل ⬜
 SEH جدولی x64 (`.pdata`/unwind)، LDR واقعی (لیست ماژول‌ها در PEB)،
@@ -178,7 +208,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0)، ۶ ✅ (v0.12.0) و ۷ ✅ (v0.13.0) انجام شدند؛ مرحلهٔ ۸ (گستردگی Win32) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0)، ۶ ✅ (v0.12.0)، ۷ ✅ (v0.13.0) و ۸ ✅ (v0.14.0) انجام شدند؛ مرحلهٔ ۹ (SEH x64 + بارگذار کامل) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

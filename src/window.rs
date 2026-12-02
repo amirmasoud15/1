@@ -45,6 +45,10 @@ pub struct Window {
     pub visible: bool,
     pub userdata: u64,
     pub hinstance: u64,
+    pub paint_bmp: u64,
+    pub paint_dc: u64,
+    pub enabled: bool,
+    pub parent: u64,
 }
 
 #[derive(Clone)]
@@ -223,6 +227,7 @@ fn create_window(cpu: &mut Cpu, wide: bool) -> u64 {
     let win = Window {
         hwnd, class: class.clone(), proc: cls.proc, style, exstyle,
         x, y, w, h, text: name, visible: false, userdata: 0, hinstance: inst,
+        paint_bmp: 0, paint_dc: 0, enabled: true, parent,
     };
     cpu.windows.insert(hwnd, win);
     // CREATESTRUCTA on a scratch page, then WM_CREATE to the guest WndProc.
@@ -263,6 +268,68 @@ fn register_class(cpu: &mut Cpu, wide: bool) -> u64 {
     cpu.classes.insert(name.clone(), WinClass { name: name.clone(), proc, style, hinstance: inst });
     cpu.class_atoms.insert(atom, name);
     atom
+}
+
+/// Lazily create a 32bpp DIB + DC backing a window's client area (stage 8).
+/// Returns the hdc; GDI calls on it draw into the window bitmap.
+fn window_dc(cpu: &mut Cpu, hwnd: u64) -> u64 {
+    let (w, h, existing) = match cpu.windows.get(&hwnd) {
+        Some(win) => (win.w.max(1) as u32, win.h.max(1) as u32, win.paint_dc),
+        None => return 0,
+    };
+    if existing != 0 { return existing; }
+    let pitch = w * 4;
+    let addr = crate::gdi::galloc(cpu, (w as u64) * (h as u64) * 4);
+    // fill white background
+    let white = vec![0xFFu8; (w as usize) * (h as usize) * 4];
+    cpu.mem.write(addr, &white);
+    let hb = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
+    cpu.gfx.bmps.insert(hb, crate::gdi::Bitmap { w, h, bpp: 32, pitch, addr,
+        masks: (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000), palette: 0 });
+    let hdc = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
+    cpu.gfx.dcs.insert(hdc, crate::gdi::Dc { bmp: hb, text_color: 0xFF00_0000,
+        bk_color: 0x00FF_FFFF, brush: 0, bk_mode: 2, font: 0, align: 0, cur_x: 0, cur_y: 0, pen: 0 });
+    if let Some(win) = cpu.windows.get_mut(&hwnd) { win.paint_bmp = hb; win.paint_dc = hdc; }
+    hdc
+}
+
+/// Blit a window's bitmap to the live display at its position (stage 8).
+/// Initializes the display to the window size on first present so a pure GDI
+/// app (no DirectDraw) still shows its window.
+fn present_window(cpu: &mut Cpu, hwnd: u64) {
+    if cpu.display.is_none() { return; }
+    let (x, y, w, h, addr, pitch) = match cpu.windows.get(&hwnd) {
+        Some(win) if win.paint_bmp != 0 => {
+            match cpu.gfx.bmps.get(&win.paint_bmp) {
+                Some(b) => (win.x, win.y, b.w, b.h, b.addr, b.pitch),
+                None => return,
+            }
+        }
+        _ => return,
+    };
+    let pixels = cpu.mem.read(addr, (pitch as usize) * (h as usize));
+    let mut d = cpu.display.as_ref().unwrap().lock().unwrap();
+    if d.width == 0 { d.init(w, h); }
+    let (dw, dh) = (d.width, d.height);
+    if dw == w && dh == h && x == 0 && y == 0 {
+        d.present(&pixels);
+    } else {
+        let mut fb = d.fb.clone();
+        for row in 0..h {
+            let dy = y + row as i32;
+            if dy < 0 || dy as u32 >= dh { continue; }
+            for col in 0..w {
+                let dx = x + col as i32;
+                if dx < 0 || dx as u32 >= dw { continue; }
+                let si = (row as usize) * (pitch as usize) + (col as usize) * 4;
+                let di = (dy as usize) * (dw as usize) * 4 + (dx as usize) * 4;
+                if si + 4 <= pixels.len() && di + 4 <= fb.len() {
+                    fb[di..di + 4].copy_from_slice(&pixels[si..si + 4]);
+                }
+            }
+        }
+        d.present(&fb);
+    }
 }
 
 /// Dispatch a user32 thunk. Called from win32::dispatch_thunk for id >= 82.
@@ -440,20 +507,21 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_BEGINPAINT => {
             let hwnd = arg(cpu, 0); let ps = arg(cpu, 1);
+            let hdc = window_dc(cpu, hwnd);
             let (w, h) = cpu.windows.get(&hwnd).map(|win| (win.w, win.h)).unwrap_or((0, 0));
             if ps != 0 {
                 for k in 0..16u64 { cpu.mem.w32(ps + k * 4, 0); }
-                cpu.mem.w32(ps + 0, 1);            // hdc
+                cpu.mem.w32(ps + 0, hdc as u32);   // hdc
                 cpu.mem.w32(ps + 8, 0);            // rcPaint.left/top
                 cpu.mem.w32(ps + 12, 0);
                 cpu.mem.w32(ps + 16, w as u32);    // right
                 cpu.mem.w32(ps + 20, h as u32);    // bottom
             }
-            1
+            hdc
         }
-        TH_ENDPAINT => 1,
-        TH_GETDC => 1,
-        TH_RELEASEDC => 1,
+        TH_ENDPAINT => { let hwnd = arg(cpu, 0); present_window(cpu, hwnd); 1 }
+        TH_GETDC => { let hwnd = arg(cpu, 0); if hwnd == 0 { 1 } else { window_dc(cpu, hwnd) } }
+        TH_RELEASEDC => { let hwnd = arg(cpu, 0); present_window(cpu, hwnd); 1 },
         TH_ADJUSTWINDOWRECT => {
             let r = arg(cpu, 0); let style = arg(cpu, 1) as u32;
             if r != 0 {
@@ -493,6 +561,110 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                 cpu.mem.w32(dm + 112, cpu.screen_h as u32);
                 cpu.mem.w32(dm + 120, 60);                 // dmDisplayFrequency
             }
+            1
+        }
+        // ---- stage 8: user32 breadth ----
+        TH_SYSTEMPARAMETERSINFOA | TH_SYSTEMPARAMETERSINFOW => {
+            let action = arg(cpu, 0) as u32;
+            let pv = arg(cpu, 2);
+            match action {
+                0x0030 => { // SPI_GETWORKAREA -> RECT
+                    if pv != 0 { cpu.mem.w32(pv, 0); cpu.mem.w32(pv + 4, 0); cpu.mem.w32(pv + 8, cpu.screen_w as u32); cpu.mem.w32(pv + 12, cpu.screen_h as u32); }
+                    1
+                }
+                0x000A => { // SPI_GETKEYBOARDDELAY
+                    if pv != 0 { cpu.mem.w32(pv, 1); } 1
+                }
+                0x0016 => { // SPI_GETKEYBOARDSPEED
+                    if pv != 0 { cpu.mem.w32(pv, 31); } 1
+                }
+                0x1000 => { // SPI_GETSCREENSAVEACTIVE
+                    if pv != 0 { cpu.mem.w32(pv, 0); } 1
+                }
+                _ => 1,
+            }
+        }
+        TH_GETWINDOWLONGW => {
+            let hwnd = arg(cpu, 0); let idx = arg(cpu, 1) as i32;
+            match cpu.windows.get(&hwnd) {
+                Some(w) => match idx { -4 => w.proc as u32 as u64, -16 => w.style as u64, -20 => w.exstyle as u64, -21 => w.userdata, -8 => w.hinstance, _ => 0 },
+                None => 0,
+            }
+        }
+        TH_SETWINDOWLONGW => {
+            let hwnd = arg(cpu, 0); let idx = arg(cpu, 1) as i32; let val = arg(cpu, 2);
+            let prev = match cpu.windows.get(&hwnd) { Some(w) => match idx { -4 => w.proc, -16 => w.style as u64, -20 => w.exstyle as u64, -21 => w.userdata, _ => 0 }, None => 0 };
+            if let Some(w) = cpu.windows.get_mut(&hwnd) {
+                match idx { -4 => w.proc = val, -16 => w.style = val as u32, -20 => w.exstyle = val as u32, -21 => w.userdata = val, _ => {} }
+            }
+            prev
+        }
+        TH_GETPARENT => { cpu.windows.get(&arg(cpu, 0)).map(|w| w.parent).unwrap_or(0) }
+        TH_SETPARENT => {
+            let hwnd = arg(cpu, 0); let newp = arg(cpu, 1);
+            let prev = cpu.windows.get(&hwnd).map(|w| w.parent).unwrap_or(0);
+            if let Some(w) = cpu.windows.get_mut(&hwnd) { w.parent = newp; }
+            prev
+        }
+        TH_ISWINDOW => { if cpu.windows.contains_key(&arg(cpu, 0)) { 1 } else { 0 } }
+        TH_ISWINDOWVISIBLE => { cpu.windows.get(&arg(cpu, 0)).map(|w| if w.visible { 1 } else { 0 }).unwrap_or(0) }
+        TH_ISWINDOWENABLED => { cpu.windows.get(&arg(cpu, 0)).map(|w| if w.enabled { 1 } else { 0 }).unwrap_or(0) }
+        TH_ENABLEWINDOW => {
+            let hwnd = arg(cpu, 0); let en = arg(cpu, 1) != 0;
+            let prev = cpu.windows.get(&hwnd).map(|w| w.enabled).unwrap_or(false);
+            if let Some(w) = cpu.windows.get_mut(&hwnd) { w.enabled = en; }
+            if prev { 1 } else { 0 }
+        }
+        TH_GETACTIVEWINDOW | TH_GETFOCUS | TH_GETTOPWINDOW => {
+            cpu.windows.values().find(|w| w.visible).map(|w| w.hwnd).unwrap_or(0)
+        }
+        TH_SETACTIVEWINDOW => { let hwnd = arg(cpu, 0); cpu.windows.get(&hwnd).map(|w| w.hwnd).unwrap_or(0) }
+        TH_GETWINDOWTHREADPROCESSID => {
+            let pid_out = arg(cpu, 1);
+            if pid_out != 0 { cpu.mem.w32(pid_out, 1000); }
+            cpu.cur_tid() as u64
+        }
+        TH_GETQUEUESTATUS => { if cpu.msgq.is_empty() { 0 } else { 0x0400_0400 } } // QS_POSTMESSAGE|QS_SENDMESSAGE
+        TH_MSGWAITFORMULTIPLEOBJECTS => {
+            // Pump input; if a message is queued return WAIT_OBJECT_0 + count, else block.
+            pump_input(cpu);
+            if !cpu.msgq.is_empty() { return arg(cpu, 0); }
+            if cpu.in_callback > 0 { return 0; }
+            cpu.ensure_main_thread();
+            let i = cpu.cur_thread;
+            cpu.threads[i].wait = crate::sched::WaitKind::Msg { ptr: 0, hwnd: 0, min: 0, max: 0 };
+            cpu.threads[i].state = crate::sched::ThreadState::Blocked;
+            0
+        }
+        TH_GETLASTACTIVEPOPUP => arg(cpu, 0),
+        TH_GETKEYNAMETEXTA | TH_GETKEYNAMETEXTW => {
+            let wide = id == TH_GETKEYNAMETEXTW;
+            let lparam = arg(cpu, 0); let buf = arg(cpu, 1); let cap = arg(cpu, 2) as usize;
+            let vk = ((lparam >> 16) & 0xFF) as u32;
+            let name = format!("Key {vk}");
+            if buf != 0 && cap > name.len() {
+                if wide { let mut o = 0u64; for u in name.encode_utf16() { cpu.mem.w16(buf + o, u); o += 2; } cpu.mem.w16(buf + o, 0); }
+                else { cpu.mem.write(buf, name.as_bytes()); cpu.mem.w8(buf + name.len() as u64, 0); }
+            }
+            name.len() as u64
+        }
+        TH_MESSAGEBOXW => {
+            let text = read_guest_str(cpu, arg(cpu, 1), true);
+            let caption = read_guest_str(cpu, arg(cpu, 2), true);
+            cpu.warnings.push(format!("[messagebox] {caption}: {text}"));
+            1
+        }
+        TH_SETTIMER => { let idt = arg(cpu, 1); if idt != 0 { idt } else { 1 } }
+        TH_KILLTIMER => 1,
+        TH_GETDLGITEM => arg(cpu, 1),
+        TH_SENDMESSAGEW => {
+            let hwnd = arg(cpu, 0); let msg = arg(cpu, 1);
+            let proc = cpu.windows.get(&hwnd).map(|w| w.proc).unwrap_or(0);
+            if proc == 0 { return 0; }
+            cpu.call_guest(proc, &[hwnd, msg, arg(cpu, 2), arg(cpu, 3)]).unwrap_or(0)
+        }
+        TH_POSTMESSAGEW => {
+            cpu.msgq.push(Msg { hwnd: arg(cpu, 0), msg: arg(cpu, 1) as u32, wparam: arg(cpu, 2), lparam: arg(cpu, 3) });
             1
         }
         _ => 0,

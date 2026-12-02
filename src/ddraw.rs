@@ -393,7 +393,7 @@ fn surf_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
             let hb = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
             cpu.gfx.bmps.insert(hb, Bitmap { w: s.w, h: s.h, bpp: s.bpp, pitch: s.pitch, addr: s.addr, masks: s.masks, palette: s.palette });
             let hdc = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
-            cpu.gfx.dcs.insert(hdc, crate::gdi::Dc { bmp: hb, text_color: 0xFF000000, bk_color: 0xFFFFFFFF, brush: 0 });
+            cpu.gfx.dcs.insert(hdc, crate::gdi::Dc { bmp: hb, text_color: 0xFF000000, bk_color: 0xFFFFFFFF, brush: 0, bk_mode: 2, font: 0, align: 0, cur_x: 0, cur_y: 0, pen: 0 });
             if out != 0 { wptr(cpu, out, hdc); }
             DD_OK
         }

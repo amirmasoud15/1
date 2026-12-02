@@ -232,6 +232,153 @@ pub const TH_XINPUTGETSTATE: u32 = 196;
 pub const TH_XINPUTSETSTATE: u32 = 197;
 pub const TH_XINPUTGETCAPABILITIES: u32 = 198;
 pub const TH_XINPUTENABLE: u32 = 199;
+// ---- stage 8: registry (advapi32) ----
+pub const TH_REGOPENKEYEXA: u32 = 200;
+pub const TH_REGOPENKEYEXW: u32 = 201;
+pub const TH_REGQUERYVALUEEXA: u32 = 202;
+pub const TH_REGQUERYVALUEEXW: u32 = 203;
+pub const TH_REGCLOSEKEY: u32 = 204;
+pub const TH_REGCREATEKEYEXA: u32 = 205;
+pub const TH_REGCREATEKEYEXW: u32 = 206;
+pub const TH_REGSETVALUEEXA: u32 = 207;
+pub const TH_REGSETVALUEEXW: u32 = 208;
+pub const TH_REGENUMKEYEXA: u32 = 209;
+pub const TH_REGENUMKEYEXW: u32 = 210;
+pub const TH_REGENUMVALUEA: u32 = 211;
+pub const TH_REGENUMVALUEW: u32 = 212;
+pub const TH_REGDELETEKEYA: u32 = 213;
+pub const TH_REGDELETEKEYW: u32 = 214;
+pub const TH_REGDELETEVALUEA: u32 = 215;
+pub const TH_REGDELETEVALUEW: u32 = 216;
+pub const TH_REGQUERYINFOKEYA: u32 = 217;
+pub const TH_REGQUERYINFOKEYW: u32 = 218;
+pub const TH_REGFLUSHKEY: u32 = 219;
+// ---- COM (ole32) ----
+pub const TH_COINITIALIZE: u32 = 220;
+pub const TH_COINITIALIZEEX: u32 = 221;
+pub const TH_COUNINITIALIZE: u32 = 222;
+pub const TH_COCREATEINSTANCE: u32 = 223;
+pub const TH_COTASKMEMALLOC: u32 = 224;
+pub const TH_COTASKMEMFREE: u32 = 225;
+pub const TH_COTASKMEMREALLOC: u32 = 226;
+pub const TH_SHGETMALLOC: u32 = 227;
+pub const TH_COGETMALLOC: u32 = 228;
+pub const TH_CLSIDFROMSTRING: u32 = 229;
+pub const TH_STRINGFROMGUID2: u32 = 230;
+pub const TH_CLSIDFROMPROGID: u32 = 231;
+pub const TH_PROGIDFROMCLSID: u32 = 232;
+pub const TH_COINITIALIZESECURITY: u32 = 233;
+pub const TH_COSETPROXYBLANKET: u32 = 234;
+pub const TH_OLEINITIALIZE: u32 = 235;
+pub const TH_OLEUNINITIALIZE: u32 = 236;
+// ---- shell32 / shlwapi ----
+pub const TH_SHGETFOLDERPATHA: u32 = 237;
+pub const TH_SHGETFOLDERPATHW: u32 = 238;
+pub const TH_SHGETSPECIALFOLDERPATHA: u32 = 239;
+pub const TH_SHGETSPECIALFOLDERPATHW: u32 = 240;
+pub const TH_SHGETKNOWNFOLDERPATH: u32 = 241;
+pub const TH_PATHFILEEXISTSA: u32 = 242;
+pub const TH_PATHFILEEXISTSW: u32 = 243;
+// ---- kernel32 file mapping ----
+pub const TH_CREATEFILEMAPPINGA: u32 = 244;
+pub const TH_CREATEFILEMAPPINGW: u32 = 245;
+pub const TH_MAPVIEWOFFILE: u32 = 246;
+pub const TH_UNMAPVIEWOFFILE: u32 = 247;
+pub const TH_FLUSHVIEWOFFILE: u32 = 248;
+pub const TH_OPENFILEMAPPINGA: u32 = 249;
+pub const TH_OPENFILEMAPPINGW: u32 = 250;
+// ---- kernel32 heaps ----
+pub const TH_HEAPCREATE: u32 = 251;
+pub const TH_HEAPDESTROY: u32 = 252;
+pub const TH_HEAPREALLOC: u32 = 253;
+pub const TH_HEAPSIZE: u32 = 254;
+pub const TH_HEAPVALIDATE: u32 = 255;
+pub const TH_GETPROCESSHEAPS: u32 = 256;
+// ---- kernel32 env / dir / attrs / time / names ----
+pub const TH_GETENVIRONMENTVARIABLEA: u32 = 257;
+pub const TH_GETENVIRONMENTVARIABLEW: u32 = 258;
+pub const TH_SETENVIRONMENTVARIABLEA: u32 = 259;
+pub const TH_SETENVIRONMENTVARIABLEW: u32 = 260;
+pub const TH_GETENVIRONMENTSTRINGSA: u32 = 261;
+pub const TH_GETENVIRONMENTSTRINGSW: u32 = 262;
+pub const TH_FREEENVIRONMENTSTRINGSA: u32 = 263;
+pub const TH_FREEENVIRONMENTSTRINGSW: u32 = 264;
+pub const TH_GETCURRENTDIRECTORYA: u32 = 265;
+pub const TH_GETCURRENTDIRECTORYW: u32 = 266;
+pub const TH_SETCURRENTDIRECTORYA: u32 = 267;
+pub const TH_SETCURRENTDIRECTORYW: u32 = 268;
+pub const TH_GETTEMPPATHA: u32 = 269;
+pub const TH_GETTEMPPATHW: u32 = 270;
+pub const TH_GETTEMPFILENAMEA: u32 = 271;
+pub const TH_GETTEMPFILENAMEW: u32 = 272;
+pub const TH_GETFILEATTRIBUTESA: u32 = 273;
+pub const TH_GETFILEATTRIBUTESW: u32 = 274;
+pub const TH_GETFILEATTRIBUTESEXA: u32 = 275;
+pub const TH_GETFILEATTRIBUTESEXW: u32 = 276;
+pub const TH_GETFULLPATHNAMEA: u32 = 277;
+pub const TH_GETFULLPATHNAMEW: u32 = 278;
+pub const TH_GETCOMPUTERNAMEA: u32 = 279;
+pub const TH_GETCOMPUTERNAMEW: u32 = 280;
+pub const TH_GETUSERNAMEA: u32 = 281;
+pub const TH_GETUSERNAMEW: u32 = 282;
+pub const TH_GETVERSION: u32 = 283;
+pub const TH_FILETIMETOSYSTEMTIME: u32 = 284;
+pub const TH_SYSTEMTIMETOFILETIME: u32 = 285;
+pub const TH_FILETIMETOLOCALFILETIME: u32 = 286;
+pub const TH_GETLOCALTIME: u32 = 287;
+pub const TH_GETSYSTEMTIME: u32 = 288;
+pub const TH_MULTIBYTETOWIDECHAR: u32 = 289;
+pub const TH_WIDECHARTOMULTIBYTE: u32 = 290;
+// ---- user32 breadth ----
+pub const TH_SYSTEMPARAMETERSINFOA: u32 = 291;
+pub const TH_SYSTEMPARAMETERSINFOW: u32 = 292;
+pub const TH_GETWINDOWLONGW: u32 = 293;
+pub const TH_SETWINDOWLONGW: u32 = 294;
+pub const TH_GETPARENT: u32 = 295;
+pub const TH_SETPARENT: u32 = 296;
+pub const TH_ISWINDOW: u32 = 297;
+pub const TH_ISWINDOWVISIBLE: u32 = 298;
+pub const TH_ISWINDOWENABLED: u32 = 299;
+pub const TH_ENABLEWINDOW: u32 = 300;
+pub const TH_GETACTIVEWINDOW: u32 = 301;
+pub const TH_SETACTIVEWINDOW: u32 = 302;
+pub const TH_GETFOCUS: u32 = 303;
+pub const TH_GETWINDOWTHREADPROCESSID: u32 = 304;
+pub const TH_GETQUEUESTATUS: u32 = 305;
+pub const TH_MSGWAITFORMULTIPLEOBJECTS: u32 = 306;
+pub const TH_GETLASTACTIVEPOPUP: u32 = 307;
+pub const TH_GETKEYNAMETEXTA: u32 = 308;
+pub const TH_GETKEYNAMETEXTW: u32 = 309;
+pub const TH_MESSAGEBOXW: u32 = 310;
+pub const TH_GETTOPWINDOW: u32 = 311;
+pub const TH_SETTIMER: u32 = 312;
+pub const TH_KILLTIMER: u32 = 313;
+pub const TH_GETDLGITEM: u32 = 314;
+pub const TH_SENDMESSAGEW: u32 = 315;
+pub const TH_POSTMESSAGEW: u32 = 316;
+// ---- gdi32 fonts / text / shapes ----
+pub const TH_CREATEFONTA: u32 = 317;
+pub const TH_CREATEFONTW: u32 = 318;
+pub const TH_GETTEXTMETRICSA: u32 = 319;
+pub const TH_GETTEXTMETRICSW: u32 = 320;
+pub const TH_GETTEXTEXTENTPOINT32A: u32 = 321;
+pub const TH_GETTEXTEXTENTPOINT32W: u32 = 322;
+pub const TH_SETBKMODE: u32 = 323;
+pub const TH_GETBKMODE: u32 = 324;
+pub const TH_SETTEXTALIGN: u32 = 325;
+pub const TH_GETTEXTALIGN: u32 = 326;
+pub const TH_DRAWTEXTA: u32 = 327;
+pub const TH_DRAWTEXTW: u32 = 328;
+pub const TH_EXTTEXTOUTA: u32 = 329;
+pub const TH_EXTTEXTOUTW: u32 = 330;
+pub const TH_CREATEPEN: u32 = 331;
+pub const TH_CREATEBRUSHINDIRECT: u32 = 332;
+pub const TH_RECTANGLE: u32 = 333;
+pub const TH_ELLIPSE: u32 = 334;
+pub const TH_MOVETOEX: u32 = 335;
+pub const TH_LINETO: u32 = 336;
+pub const TH_GETOBJECTW: u32 = 337;
+pub const TH_TEXTOUTW: u32 = 338;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -448,6 +595,153 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_XINPUTGETCAPABILITIES, "xinput9_1_0!XInputGetCapabilities"),
     (TH_XINPUTENABLE, "xinput1_3!XInputEnable"),
     (TH_XINPUTENABLE, "xinput1_4!XInputEnable"),
+    // stage 8: advapi32 registry
+    (TH_REGOPENKEYEXA, "advapi32!RegOpenKeyExA"),
+    (TH_REGOPENKEYEXW, "advapi32!RegOpenKeyExW"),
+    (TH_REGQUERYVALUEEXA, "advapi32!RegQueryValueExA"),
+    (TH_REGQUERYVALUEEXW, "advapi32!RegQueryValueExW"),
+    (TH_REGCLOSEKEY, "advapi32!RegCloseKey"),
+    (TH_REGCREATEKEYEXA, "advapi32!RegCreateKeyExA"),
+    (TH_REGCREATEKEYEXW, "advapi32!RegCreateKeyExW"),
+    (TH_REGSETVALUEEXA, "advapi32!RegSetValueExA"),
+    (TH_REGSETVALUEEXW, "advapi32!RegSetValueExW"),
+    (TH_REGENUMKEYEXA, "advapi32!RegEnumKeyExA"),
+    (TH_REGENUMKEYEXW, "advapi32!RegEnumKeyExW"),
+    (TH_REGENUMVALUEA, "advapi32!RegEnumValueA"),
+    (TH_REGENUMVALUEW, "advapi32!RegEnumValueW"),
+    (TH_REGDELETEKEYA, "advapi32!RegDeleteKeyA"),
+    (TH_REGDELETEKEYW, "advapi32!RegDeleteKeyW"),
+    (TH_REGDELETEVALUEA, "advapi32!RegDeleteValueA"),
+    (TH_REGDELETEVALUEW, "advapi32!RegDeleteValueW"),
+    (TH_REGQUERYINFOKEYA, "advapi32!RegQueryInfoKeyA"),
+    (TH_REGQUERYINFOKEYW, "advapi32!RegQueryInfoKeyW"),
+    (TH_REGFLUSHKEY, "advapi32!RegFlushKey"),
+    // ole32 COM
+    (TH_COINITIALIZE, "ole32!CoInitialize"),
+    (TH_COINITIALIZEEX, "ole32!CoInitializeEx"),
+    (TH_COUNINITIALIZE, "ole32!CoUninitialize"),
+    (TH_COCREATEINSTANCE, "ole32!CoCreateInstance"),
+    (TH_COTASKMEMALLOC, "ole32!CoTaskMemAlloc"),
+    (TH_COTASKMEMFREE, "ole32!CoTaskMemFree"),
+    (TH_COTASKMEMREALLOC, "ole32!CoTaskMemRealloc"),
+    (TH_SHGETMALLOC, "shell32!SHGetMalloc"),
+    (TH_COGETMALLOC, "ole32!CoGetMalloc"),
+    (TH_CLSIDFROMSTRING, "ole32!CLSIDFromString"),
+    (TH_STRINGFROMGUID2, "ole32!StringFromGUID2"),
+    (TH_CLSIDFROMPROGID, "ole32!CLSIDFromProgID"),
+    (TH_PROGIDFROMCLSID, "ole32!ProgIDFromCLSID"),
+    (TH_COINITIALIZESECURITY, "ole32!CoInitializeSecurity"),
+    (TH_COSETPROXYBLANKET, "ole32!CoSetProxyBlanket"),
+    (TH_OLEINITIALIZE, "ole32!OleInitialize"),
+    (TH_OLEUNINITIALIZE, "ole32!OleUninitialize"),
+    // shell32 / shlwapi
+    (TH_SHGETFOLDERPATHA, "shell32!SHGetFolderPathA"),
+    (TH_SHGETFOLDERPATHW, "shell32!SHGetFolderPathW"),
+    (TH_SHGETSPECIALFOLDERPATHA, "shell32!SHGetSpecialFolderPathA"),
+    (TH_SHGETSPECIALFOLDERPATHW, "shell32!SHGetSpecialFolderPathW"),
+    (TH_SHGETKNOWNFOLDERPATH, "shell32!SHGetKnownFolderPath"),
+    (TH_PATHFILEEXISTSA, "shlwapi!PathFileExistsA"),
+    (TH_PATHFILEEXISTSW, "shlwapi!PathFileExistsW"),
+    // kernel32 file mapping
+    (TH_CREATEFILEMAPPINGA, "kernel32!CreateFileMappingA"),
+    (TH_CREATEFILEMAPPINGW, "kernel32!CreateFileMappingW"),
+    (TH_MAPVIEWOFFILE, "kernel32!MapViewOfFile"),
+    (TH_UNMAPVIEWOFFILE, "kernel32!UnmapViewOfFile"),
+    (TH_FLUSHVIEWOFFILE, "kernel32!FlushViewOfFile"),
+    (TH_OPENFILEMAPPINGA, "kernel32!OpenFileMappingA"),
+    (TH_OPENFILEMAPPINGW, "kernel32!OpenFileMappingW"),
+    // kernel32 heaps
+    (TH_HEAPCREATE, "kernel32!HeapCreate"),
+    (TH_HEAPDESTROY, "kernel32!HeapDestroy"),
+    (TH_HEAPREALLOC, "kernel32!HeapReAlloc"),
+    (TH_HEAPSIZE, "kernel32!HeapSize"),
+    (TH_HEAPVALIDATE, "kernel32!HeapValidate"),
+    (TH_GETPROCESSHEAPS, "kernel32!GetProcessHeaps"),
+    // kernel32 env / dir / attrs / time / names
+    (TH_GETENVIRONMENTVARIABLEA, "kernel32!GetEnvironmentVariableA"),
+    (TH_GETENVIRONMENTVARIABLEW, "kernel32!GetEnvironmentVariableW"),
+    (TH_SETENVIRONMENTVARIABLEA, "kernel32!SetEnvironmentVariableA"),
+    (TH_SETENVIRONMENTVARIABLEW, "kernel32!SetEnvironmentVariableW"),
+    (TH_GETENVIRONMENTSTRINGSA, "kernel32!GetEnvironmentStringsA"),
+    (TH_GETENVIRONMENTSTRINGSW, "kernel32!GetEnvironmentStringsW"),
+    (TH_FREEENVIRONMENTSTRINGSA, "kernel32!FreeEnvironmentStringsA"),
+    (TH_FREEENVIRONMENTSTRINGSW, "kernel32!FreeEnvironmentStringsW"),
+    (TH_GETCURRENTDIRECTORYA, "kernel32!GetCurrentDirectoryA"),
+    (TH_GETCURRENTDIRECTORYW, "kernel32!GetCurrentDirectoryW"),
+    (TH_SETCURRENTDIRECTORYA, "kernel32!SetCurrentDirectoryA"),
+    (TH_SETCURRENTDIRECTORYW, "kernel32!SetCurrentDirectoryW"),
+    (TH_GETTEMPPATHA, "kernel32!GetTempPathA"),
+    (TH_GETTEMPPATHW, "kernel32!GetTempPathW"),
+    (TH_GETTEMPFILENAMEA, "kernel32!GetTempFileNameA"),
+    (TH_GETTEMPFILENAMEW, "kernel32!GetTempFileNameW"),
+    (TH_GETFILEATTRIBUTESA, "kernel32!GetFileAttributesA"),
+    (TH_GETFILEATTRIBUTESW, "kernel32!GetFileAttributesW"),
+    (TH_GETFILEATTRIBUTESEXA, "kernel32!GetFileAttributesExA"),
+    (TH_GETFILEATTRIBUTESEXW, "kernel32!GetFileAttributesExW"),
+    (TH_GETFULLPATHNAMEA, "kernel32!GetFullPathNameA"),
+    (TH_GETFULLPATHNAMEW, "kernel32!GetFullPathNameW"),
+    (TH_GETCOMPUTERNAMEA, "kernel32!GetComputerNameA"),
+    (TH_GETCOMPUTERNAMEW, "kernel32!GetComputerNameW"),
+    (TH_GETUSERNAMEA, "advapi32!GetUserNameA"),
+    (TH_GETUSERNAMEW, "advapi32!GetUserNameW"),
+    (TH_GETVERSION, "kernel32!GetVersion"),
+    (TH_FILETIMETOSYSTEMTIME, "kernel32!FileTimeToSystemTime"),
+    (TH_SYSTEMTIMETOFILETIME, "kernel32!SystemTimeToFileTime"),
+    (TH_FILETIMETOLOCALFILETIME, "kernel32!FileTimeToLocalFileTime"),
+    (TH_GETLOCALTIME, "kernel32!GetLocalTime"),
+    (TH_GETSYSTEMTIME, "kernel32!GetSystemTime"),
+    (TH_MULTIBYTETOWIDECHAR, "kernel32!MultiByteToWideChar"),
+    (TH_WIDECHARTOMULTIBYTE, "kernel32!WideCharToMultiByte"),
+    // user32 breadth
+    (TH_SYSTEMPARAMETERSINFOA, "user32!SystemParametersInfoA"),
+    (TH_SYSTEMPARAMETERSINFOW, "user32!SystemParametersInfoW"),
+    (TH_GETWINDOWLONGW, "user32!GetWindowLongW"),
+    (TH_SETWINDOWLONGW, "user32!SetWindowLongW"),
+    (TH_GETPARENT, "user32!GetParent"),
+    (TH_SETPARENT, "user32!SetParent"),
+    (TH_ISWINDOW, "user32!IsWindow"),
+    (TH_ISWINDOWVISIBLE, "user32!IsWindowVisible"),
+    (TH_ISWINDOWENABLED, "user32!IsWindowEnabled"),
+    (TH_ENABLEWINDOW, "user32!EnableWindow"),
+    (TH_GETACTIVEWINDOW, "user32!GetActiveWindow"),
+    (TH_SETACTIVEWINDOW, "user32!SetActiveWindow"),
+    (TH_GETFOCUS, "user32!GetFocus"),
+    (TH_GETWINDOWTHREADPROCESSID, "user32!GetWindowThreadProcessId"),
+    (TH_GETQUEUESTATUS, "user32!GetQueueStatus"),
+    (TH_MSGWAITFORMULTIPLEOBJECTS, "user32!MsgWaitForMultipleObjects"),
+    (TH_GETLASTACTIVEPOPUP, "user32!GetLastActivePopup"),
+    (TH_GETKEYNAMETEXTA, "user32!GetKeyNameTextA"),
+    (TH_GETKEYNAMETEXTW, "user32!GetKeyNameTextW"),
+    (TH_MESSAGEBOXW, "user32!MessageBoxW"),
+    (TH_GETTOPWINDOW, "user32!GetTopWindow"),
+    (TH_SETTIMER, "user32!SetTimer"),
+    (TH_KILLTIMER, "user32!KillTimer"),
+    (TH_GETDLGITEM, "user32!GetDlgItem"),
+    (TH_SENDMESSAGEW, "user32!SendMessageW"),
+    (TH_POSTMESSAGEW, "user32!PostMessageW"),
+    // gdi32 fonts / text / shapes
+    (TH_CREATEFONTA, "gdi32!CreateFontA"),
+    (TH_CREATEFONTW, "gdi32!CreateFontW"),
+    (TH_GETTEXTMETRICSA, "gdi32!GetTextMetricsA"),
+    (TH_GETTEXTMETRICSW, "gdi32!GetTextMetricsW"),
+    (TH_GETTEXTEXTENTPOINT32A, "gdi32!GetTextExtentPoint32A"),
+    (TH_GETTEXTEXTENTPOINT32W, "gdi32!GetTextExtentPoint32W"),
+    (TH_SETBKMODE, "gdi32!SetBkMode"),
+    (TH_GETBKMODE, "gdi32!GetBkMode"),
+    (TH_SETTEXTALIGN, "gdi32!SetTextAlign"),
+    (TH_GETTEXTALIGN, "gdi32!GetTextAlign"),
+    (TH_DRAWTEXTA, "user32!DrawTextA"),
+    (TH_DRAWTEXTW, "user32!DrawTextW"),
+    (TH_EXTTEXTOUTA, "gdi32!ExtTextOutA"),
+    (TH_EXTTEXTOUTW, "gdi32!ExtTextOutW"),
+    (TH_CREATEPEN, "gdi32!CreatePen"),
+    (TH_CREATEBRUSHINDIRECT, "gdi32!CreateBrushIndirect"),
+    (TH_RECTANGLE, "gdi32!Rectangle"),
+    (TH_ELLIPSE, "gdi32!Ellipse"),
+    (TH_MOVETOEX, "gdi32!MoveToEx"),
+    (TH_LINETO, "gdi32!LineTo"),
+    (TH_GETOBJECTW, "gdi32!GetObjectW"),
+    (TH_TEXTOUTW, "gdi32!TextOutW"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -633,6 +927,112 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_XINPUTSETSTATE => 2,
         TH_XINPUTGETCAPABILITIES => 3,
         TH_XINPUTENABLE => 1,
+        // stage 8 nargs
+        TH_REGOPENKEYEXA | TH_REGOPENKEYEXW => 5,
+        TH_REGQUERYVALUEEXA | TH_REGQUERYVALUEEXW => 6,
+        TH_REGCLOSEKEY => 1,
+        TH_REGCREATEKEYEXA | TH_REGCREATEKEYEXW => 9,
+        TH_REGSETVALUEEXA | TH_REGSETVALUEEXW => 6,
+        TH_REGENUMKEYEXA | TH_REGENUMKEYEXW => 8,
+        TH_REGENUMVALUEA | TH_REGENUMVALUEW => 8,
+        TH_REGDELETEKEYA | TH_REGDELETEKEYW => 2,
+        TH_REGDELETEVALUEA | TH_REGDELETEVALUEW => 2,
+        TH_REGQUERYINFOKEYA | TH_REGQUERYINFOKEYW => 12,
+        TH_REGFLUSHKEY => 1,
+        TH_COINITIALIZE => 1,
+        TH_COINITIALIZEEX => 2,
+        TH_COUNINITIALIZE => 0,
+        TH_COCREATEINSTANCE => 5,
+        TH_COTASKMEMALLOC => 1,
+        TH_COTASKMEMFREE => 1,
+        TH_COTASKMEMREALLOC => 2,
+        TH_SHGETMALLOC => 1,
+        TH_COGETMALLOC => 2,
+        TH_CLSIDFROMSTRING => 2,
+        TH_STRINGFROMGUID2 => 3,
+        TH_CLSIDFROMPROGID => 2,
+        TH_PROGIDFROMCLSID => 2,
+        TH_COINITIALIZESECURITY => 9,
+        TH_COSETPROXYBLANKET => 8,
+        TH_OLEINITIALIZE => 1,
+        TH_OLEUNINITIALIZE => 0,
+        TH_SHGETFOLDERPATHA | TH_SHGETFOLDERPATHW => 5,
+        TH_SHGETSPECIALFOLDERPATHA | TH_SHGETSPECIALFOLDERPATHW => 4,
+        TH_SHGETKNOWNFOLDERPATH => 4,
+        TH_PATHFILEEXISTSA | TH_PATHFILEEXISTSW => 1,
+        TH_CREATEFILEMAPPINGA | TH_CREATEFILEMAPPINGW => 6,
+        TH_MAPVIEWOFFILE => 5,
+        TH_UNMAPVIEWOFFILE => 1,
+        TH_FLUSHVIEWOFFILE => 2,
+        TH_OPENFILEMAPPINGA | TH_OPENFILEMAPPINGW => 3,
+        TH_HEAPCREATE => 3,
+        TH_HEAPDESTROY => 1,
+        TH_HEAPREALLOC => 4,
+        TH_HEAPSIZE => 3,
+        TH_HEAPVALIDATE => 3,
+        TH_GETPROCESSHEAPS => 2,
+        TH_GETENVIRONMENTVARIABLEA | TH_GETENVIRONMENTVARIABLEW => 3,
+        TH_SETENVIRONMENTVARIABLEA | TH_SETENVIRONMENTVARIABLEW => 2,
+        TH_GETENVIRONMENTSTRINGSA | TH_GETENVIRONMENTSTRINGSW => 0,
+        TH_FREEENVIRONMENTSTRINGSA | TH_FREEENVIRONMENTSTRINGSW => 1,
+        TH_GETCURRENTDIRECTORYA | TH_GETCURRENTDIRECTORYW => 2,
+        TH_SETCURRENTDIRECTORYA | TH_SETCURRENTDIRECTORYW => 1,
+        TH_GETTEMPPATHA | TH_GETTEMPPATHW => 2,
+        TH_GETTEMPFILENAMEA | TH_GETTEMPFILENAMEW => 4,
+        TH_GETFILEATTRIBUTESA | TH_GETFILEATTRIBUTESW => 1,
+        TH_GETFILEATTRIBUTESEXA | TH_GETFILEATTRIBUTESEXW => 3,
+        TH_GETFULLPATHNAMEA | TH_GETFULLPATHNAMEW => 4,
+        TH_GETCOMPUTERNAMEA | TH_GETCOMPUTERNAMEW => 2,
+        TH_GETUSERNAMEA | TH_GETUSERNAMEW => 2,
+        TH_GETVERSION => 0,
+        TH_FILETIMETOSYSTEMTIME => 2,
+        TH_SYSTEMTIMETOFILETIME => 2,
+        TH_FILETIMETOLOCALFILETIME => 2,
+        TH_GETLOCALTIME => 1,
+        TH_GETSYSTEMTIME => 1,
+        TH_MULTIBYTETOWIDECHAR => 6,
+        TH_WIDECHARTOMULTIBYTE => 8,
+        TH_SYSTEMPARAMETERSINFOA | TH_SYSTEMPARAMETERSINFOW => 4,
+        TH_GETWINDOWLONGW | TH_SETWINDOWLONGW => 2,
+        TH_GETPARENT => 1,
+        TH_SETPARENT => 2,
+        TH_ISWINDOW => 1,
+        TH_ISWINDOWVISIBLE => 1,
+        TH_ISWINDOWENABLED => 1,
+        TH_ENABLEWINDOW => 2,
+        TH_GETACTIVEWINDOW => 0,
+        TH_SETACTIVEWINDOW => 1,
+        TH_GETFOCUS => 0,
+        TH_GETWINDOWTHREADPROCESSID => 2,
+        TH_GETQUEUESTATUS => 1,
+        TH_MSGWAITFORMULTIPLEOBJECTS => 5,
+        TH_GETLASTACTIVEPOPUP => 1,
+        TH_GETKEYNAMETEXTA | TH_GETKEYNAMETEXTW => 3,
+        TH_MESSAGEBOXW => 4,
+        TH_GETTOPWINDOW => 1,
+        TH_SETTIMER => 4,
+        TH_KILLTIMER => 2,
+        TH_GETDLGITEM => 2,
+        TH_SENDMESSAGEW => 4,
+        TH_POSTMESSAGEW => 4,
+        TH_CREATEFONTA | TH_CREATEFONTW => 14,
+        TH_GETTEXTMETRICSA | TH_GETTEXTMETRICSW => 2,
+        TH_GETTEXTEXTENTPOINT32A | TH_GETTEXTEXTENTPOINT32W => 4,
+        TH_SETBKMODE => 2,
+        TH_GETBKMODE => 1,
+        TH_SETTEXTALIGN => 2,
+        TH_GETTEXTALIGN => 1,
+        TH_DRAWTEXTA | TH_DRAWTEXTW => 5,
+        TH_EXTTEXTOUTA | TH_EXTTEXTOUTW => 7,
+        TH_CREATEPEN => 3,
+        TH_CREATEBRUSHINDIRECT => 1,
+        TH_RECTANGLE => 5,
+        TH_ELLIPSE => 5,
+        TH_MOVETOEX => 3,
+        TH_LINETO => 3,
+        TH_GETOBJECTW => 3,
+        TH_TEXTOUTW => 5,
+        id if id >= crate::com::COMC_BASE && id < crate::com::COMC_BASE + 100 => crate::com::comc_nargs(id),
         id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::comi_nargs(id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::coma_nargs(id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
@@ -691,7 +1091,6 @@ pub(crate) fn builtin_id(func: &str) -> Option<u32> {
         "SetUnhandledExceptionFilter" => TH_SETUNHANDLEDEXCEPTIONFILTER,
         "OutputDebugStringA" => TH_OUTPUTDEBUGSTRINGA,
         "GetSystemTimeAsFileTime" => TH_GETSYSTEMTIMEASFILETIME,
-        "GetModuleFileNameA" => TH_GETMODULEFILENAMEA,
         "GetCommandLineA" => TH_GETCOMMANDLINEA,
         "VirtualProtect" => TH_VIRTUALPROTECT,
         "GetCurrentProcess" => TH_GETCURRENTPROCESS,
@@ -807,6 +1206,445 @@ pub(crate) fn map_guest_path(p: &str) -> String {
     }
     while s.starts_with('/') { s.remove(0); }
     s
+}
+
+/// A file-mapping object (stage 8). Contents live in a guest buffer at `addr`.
+#[derive(Clone)]
+pub struct FileMap {
+    pub file: Option<u64>,
+    pub size: u64,
+    pub name: String,
+    pub addr: u64,
+}
+
+/// A mapped view of a FileMap (stage 8).
+#[derive(Clone)]
+pub struct MapView {
+    pub map: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub addr: u64,
+}
+
+/// Seed the process environment block with the variables real apps probe.
+pub fn seed_env() -> std::collections::HashMap<String, String> {
+    let mut e = std::collections::HashMap::new();
+    let pairs: &[(&str, &str)] = &[
+        ("OS", "Windows_NT"),
+        ("COMPUTERNAME", "SIMORGH-PC"),
+        ("USERNAME", "simorgh"),
+        ("USERPROFILE", "C:\\users\\simorgh"),
+        ("HOMEDRIVE", "C:"),
+        ("HOMEPATH", "\\users\\simorgh"),
+        ("APPDATA", "C:\\users\\simorgh\\Application Data"),
+        ("LOCALAPPDATA", "C:\\users\\simorgh\\Local Settings\\Application Data"),
+        ("ALLUSERSPROFILE", "C:\\ProgramData"),
+        ("PUBLIC", "C:\\users\\Public"),
+        ("PROGRAMFILES", "C:\\Program Files"),
+        ("PROGRAMFILES(X86)", "C:\\Program Files (x86)"),
+        ("COMMONPROGRAMFILES", "C:\\Program Files\\Common Files"),
+        ("SYSTEMROOT", "C:\\windows"),
+        ("WINDIR", "C:\\windows"),
+        ("SYSTEMDRIVE", "C:"),
+        ("TEMP", "C:\\users\\simorgh\\Local Settings\\Temp"),
+        ("TMP", "C:\\users\\simorgh\\Local Settings\\Temp"),
+        ("COMSPEC", "C:\\windows\\system32\\cmd.exe"),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"),
+        ("PATH", "C:\\windows\\system32;C:\\windows;C:\\game"),
+        ("NUMBER_OF_PROCESSORS", "4"),
+        ("PROCESSOR_ARCHITECTURE", "x86"),
+        ("PROCESSOR_IDENTIFIER", "x86 Family 6 Model 158 Stepping 9, Simorgh"),
+        ("PROCESSOR_LEVEL", "6"),
+        ("PROCESSOR_REVISION", "9e09"),
+        ("PSMODULEPATH", "C:\\windows\\system32\\WindowsPowerShell\\v1.0\\Modules"),
+        ("PROMPT", "$P$G"),
+        ("SESSIONNAME", "Console"),
+        ("LOGONSERVER", "\\\\SIMORGH-PC"),
+    ];
+    for &(k, v) in pairs { e.insert(k.to_string(), v.to_string()); }
+    e
+}
+
+fn write_str(cpu: &mut Cpu, ptr: u64, s: &str, wide: bool) -> u64 {
+    if wide {
+        let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+        if ptr != 0 { for (i, &u) in units.iter().enumerate() { cpu.mem.w16(ptr + i as u64 * 2, u); } }
+        (units.len() - 1) as u64
+    } else {
+        if ptr != 0 { cpu.mem.write(ptr, s.as_bytes()); cpu.mem.w8(ptr + s.len() as u64, 0); }
+        s.len() as u64
+    }
+}
+
+fn get_env(cpu: &mut Cpu, wide: bool) -> u64 {
+    let name = read_guest_str(cpu, arg(cpu, 0), wide);
+    let buf = arg(cpu, 1);
+    let cap = arg(cpu, 2) as usize;
+    match cpu.env.get(&name.to_uppercase()).cloned().or_else(|| cpu.env.get(&name).cloned()) {
+        Some(v) => {
+            let need = if wide { v.encode_utf16().count() + 1 } else { v.len() + 1 };
+            if buf == 0 || cap < need { return need as u64; }
+            write_str(cpu, buf, &v, wide);
+            (need - 1) as u64
+        }
+        None => { cpu.last_error = 203; 0 }
+    }
+}
+
+fn set_env(cpu: &mut Cpu, wide: bool) -> u64 {
+    let name = read_guest_str(cpu, arg(cpu, 0), wide);
+    let val_ptr = arg(cpu, 1);
+    if val_ptr == 0 { cpu.env.remove(&name); }
+    else { let v = read_guest_str(cpu, val_ptr, wide); cpu.env.insert(name, v); }
+    1
+}
+
+fn env_strings(cpu: &mut Cpu, wide: bool) -> u64 {
+    let mut keys: Vec<&String> = cpu.env.keys().collect();
+    keys.sort();
+    if wide {
+        let mut units: Vec<u16> = Vec::new();
+        for k in keys {
+            let s = format!("{k}={}", cpu.env[k]);
+            units.extend(s.encode_utf16()); units.push(0);
+        }
+        units.push(0);
+        let p = alloc(cpu, units.len() as u64 * 2);
+        for (i, &u) in units.iter().enumerate() { cpu.mem.w16(p + i as u64 * 2, u); }
+        p
+    } else {
+        let mut bytes: Vec<u8> = Vec::new();
+        for k in keys {
+            let s = format!("{k}={}", cpu.env[k]);
+            bytes.extend_from_slice(s.as_bytes()); bytes.push(0);
+        }
+        bytes.push(0);
+        let p = alloc(cpu, bytes.len() as u64);
+        cpu.mem.write(p, &bytes);
+        p
+    }
+}
+
+fn file_attrs(path: &str) -> u32 {
+    let host = map_guest_path(path);
+    match std::fs::metadata(&host) {
+        Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
+        Err(_) => 0xFFFF_FFFF,
+    }
+}
+
+fn ft_to_system(ft: u64) -> [u16; 8] {
+    // 100ns intervals since 1601-01-01 -> SYSTEMTIME
+    let secs = ft / 10_000_000;
+    let ms = (ft % 10_000_000 / 10_000) as u16;
+    let days = (secs / 86400) as i64;
+    let tod = secs % 86400;
+    // days since 1601-01-01 -> days since 1970-01-01 (134774 days apart),
+    // then Howard Hinnant's civil-from-days (z shifted to 0000-03-01 epoch).
+    let z = days - 134774 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let dow = ((days + 1) % 7) as u16; // 1601-01-01 was Monday(1)
+    [y as u16, m as u16, dow, d as u16, (tod / 3600) as u16, ((tod % 3600) / 60) as u16, (tod % 60) as u16, ms]
+}
+
+fn system_to_ft(st: &[u16; 8]) -> u64 {
+    let (y, m, d) = (st[0] as i64, st[1] as i64, st[3] as i64);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468 + 134774; // days since 1601-01-01
+    let secs = days * 86400 + st[4] as i64 * 3600 + st[5] as i64 * 60 + st[6] as i64;
+    (secs.max(0) as u64) * 10_000_000 + st[7] as u64 * 10_000
+}
+
+fn fill_systemtime(cpu: &mut Cpu, p: u64, st: &[u16; 8]) {
+    for i in 0..8 { cpu.mem.w16(p + i as u64 * 2, st[i]); }
+}
+
+fn now_systemtime() -> [u16; 8] {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let ft = (now.as_secs() + 11_644_473_600) * 10_000_000 + (now.subsec_nanos() as u64) / 100;
+    ft_to_system(ft)
+}
+
+/// kernel32 stage-8 extensions: file mapping, heaps, env, dir, attrs, time, names.
+fn dispatch_sys(cpu: &mut Cpu, id: u32) -> u64 {
+    match id {
+        TH_CREATEFILEMAPPINGA | TH_CREATEFILEMAPPINGW => {
+            let wide = id == TH_CREATEFILEMAPPINGW;
+            let hfile = arg(cpu, 0);
+            let hi = arg(cpu, 3); let lo = arg(cpu, 4);
+            let name = read_guest_str(cpu, arg(cpu, 5), wide);
+            let mut size = (hi << 32) | (lo & 0xFFFF_FFFF);
+            if size == 0 {
+                size = cpu.files.get(&hfile).and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+            }
+            if size == 0 { cpu.last_error = 87; return 0; }
+            let addr = alloc(cpu, size);
+            if let Some(f) = cpu.files.get_mut(&hfile) {
+                use std::io::{Read, Seek};
+                let _ = f.seek(std::io::SeekFrom::Start(0));
+                let mut buf = vec![0u8; size as usize];
+                let n = f.read(&mut buf).unwrap_or(0);
+                cpu.mem.write(addr, &buf[..n]);
+            }
+            let h = cpu.next_map; cpu.next_map += 1;
+            let file = if cpu.files.contains_key(&hfile) { Some(hfile) } else { None };
+            cpu.filemaps.insert(h, FileMap { file, size, name, addr });
+            cpu.last_error = 0;
+            h
+        }
+        TH_OPENFILEMAPPINGA | TH_OPENFILEMAPPINGW => {
+            let wide = id == TH_OPENFILEMAPPINGW;
+            let name = read_guest_str(cpu, arg(cpu, 2), wide);
+            let h = cpu.filemaps.iter().find(|(_, m)| m.name == name).map(|(&h, _)| h);
+            match h { Some(h) => h, None => { cpu.last_error = 2; 0 } }
+        }
+        TH_MAPVIEWOFFILE => {
+            let hmap = arg(cpu, 0);
+            let off = (arg(cpu, 2) << 32) | (arg(cpu, 3) & 0xFFFF_FFFF);
+            let mut size = arg(cpu, 4);
+            let m = match cpu.filemaps.get(&hmap) { Some(m) => (m.addr, m.size), None => { cpu.last_error = 6; return 0; } };
+            if size == 0 { size = m.1.saturating_sub(off); }
+            if off + size > m.1 { cpu.last_error = 1132; return 0; }
+            let addr = alloc(cpu, size.max(1));
+            let data = cpu.mem.read(m.0 + off, size as usize);
+            cpu.mem.write(addr, &data);
+            cpu.views.insert(addr, MapView { map: hmap, offset: off, size, addr });
+            addr
+        }
+        TH_UNMAPVIEWOFFILE => {
+            let addr = arg(cpu, 0);
+            if let Some(v) = cpu.views.remove(&addr) {
+                if let Some(m) = cpu.filemaps.get(&v.map) {
+                    let data = cpu.mem.read(addr, v.size as usize);
+                    let dst = m.addr + v.offset;
+                    cpu.mem.write(dst, &data);
+                    if let Some(fh) = m.file {
+                        if let Some(f) = cpu.files.get_mut(&fh) {
+                            use std::io::{Seek, Write};
+                            let _ = f.seek(std::io::SeekFrom::Start(v.offset));
+                            let _ = f.write_all(&data);
+                        }
+                    }
+                }
+                1
+            } else { 0 }
+        }
+        TH_FLUSHVIEWOFFILE => {
+            let addr = arg(cpu, 0);
+            if let Some(v) = cpu.views.get(&addr).cloned() {
+                if let Some(m) = cpu.filemaps.get(&v.map) {
+                    let data = cpu.mem.read(addr, v.size as usize);
+                    let dst = m.addr + v.offset;
+                    cpu.mem.write(dst, &data);
+                    if let Some(fh) = m.file {
+                        if let Some(f) = cpu.files.get_mut(&fh) {
+                            use std::io::{Seek, Write};
+                            let _ = f.seek(std::io::SeekFrom::Start(v.offset));
+                            let _ = f.write_all(&data);
+                        }
+                    }
+                }
+                1
+            } else { 0 }
+        }
+        TH_HEAPCREATE => { let h = cpu.next_heap; cpu.next_heap += 0x1000; cpu.last_error = 0; h }
+        TH_HEAPDESTROY => 1,
+        TH_HEAPREALLOC => {
+            let old = arg(cpu, 2); let size = arg(cpu, 3);
+            let oldsz = cpu.heap_sizes.get(&old).copied().unwrap_or(0) as usize;
+            let newp = alloc(cpu, size);
+            let n = oldsz.min(size as usize);
+            if n > 0 && old != 0 { let d = cpu.mem.read(old, n); cpu.mem.write(newp, &d); }
+            cpu.heap_sizes.remove(&old);
+            cpu.heap_sizes.insert(newp, size);
+            newp
+        }
+        TH_HEAPSIZE => { let p = arg(cpu, 2); cpu.heap_sizes.get(&p).copied().unwrap_or(u64::MAX) }
+        TH_HEAPVALIDATE => 1,
+        TH_GETPROCESSHEAPS => {
+            let n = arg(cpu, 0) as usize; let ptr = arg(cpu, 1);
+            if n > 0 && ptr != 0 { crate::ddraw::wptr(cpu, ptr, FAKE_HEAP); 1 } else { 1 }
+        }
+        TH_GETENVIRONMENTVARIABLEA => get_env(cpu, false),
+        TH_GETENVIRONMENTVARIABLEW => get_env(cpu, true),
+        TH_SETENVIRONMENTVARIABLEA => set_env(cpu, false),
+        TH_SETENVIRONMENTVARIABLEW => set_env(cpu, true),
+        TH_GETENVIRONMENTSTRINGSA => env_strings(cpu, false),
+        TH_GETENVIRONMENTSTRINGSW => env_strings(cpu, true),
+        TH_FREEENVIRONMENTSTRINGSA | TH_FREEENVIRONMENTSTRINGSW => 1,
+        TH_GETCURRENTDIRECTORYA | TH_GETCURRENTDIRECTORYW => {
+            let wide = id == TH_GETCURRENTDIRECTORYW;
+            let cap = arg(cpu, 0) as usize; let buf = arg(cpu, 1);
+            let d = cpu.cur_dir.clone();
+            let need = if wide { d.encode_utf16().count() + 1 } else { d.len() + 1 };
+            if buf == 0 || cap < need { return need as u64; }
+            write_str(cpu, buf, &d, wide)
+        }
+        TH_SETCURRENTDIRECTORYA | TH_SETCURRENTDIRECTORYW => {
+            let wide = id == TH_SETCURRENTDIRECTORYW;
+            let p = read_guest_str(cpu, arg(cpu, 0), wide);
+            cpu.cur_dir = p; 1
+        }
+        TH_GETTEMPPATHA | TH_GETTEMPPATHW => {
+            let wide = id == TH_GETTEMPPATHW;
+            let cap = arg(cpu, 0) as usize; let buf = arg(cpu, 1);
+            let t = "C:\\users\\simorgh\\Local Settings\\Temp\\";
+            let need = if wide { t.encode_utf16().count() + 1 } else { t.len() + 1 };
+            if buf == 0 || cap < need { return need as u64; }
+            write_str(cpu, buf, t, wide)
+        }
+        TH_GETTEMPFILENAMEA | TH_GETTEMPFILENAMEW => {
+            let wide = id == TH_GETTEMPFILENAMEW;
+            let path = read_guest_str(cpu, arg(cpu, 0), wide);
+            let prefix = read_guest_str(cpu, arg(cpu, 1), wide);
+            let unique = arg(cpu, 2) as u32;
+            let buf = arg(cpu, 3);
+            let pfx = if prefix.is_empty() { "tmp".to_string() } else { prefix.chars().take(3).collect() };
+            let n = if unique != 0 { unique } else { (crate::sched::now_ns() & 0xFFFF) as u32 };
+            let dir = if path.is_empty() { "C:\\users\\simorgh\\Local Settings\\Temp".to_string() } else { path };
+            let name = format!("{dir}\\{pfx}{n:04X}.tmp");
+            let host = map_guest_path(&name);
+            let _ = std::fs::create_dir_all(std::path::Path::new(&host).parent().unwrap_or(std::path::Path::new(".")));
+            let _ = std::fs::write(&host, b"");
+            write_str(cpu, buf, &name, wide);
+            n as u64
+        }
+        TH_GETFILEATTRIBUTESA | TH_GETFILEATTRIBUTESW => {
+            let wide = id == TH_GETFILEATTRIBUTESW;
+            let p = read_guest_str(cpu, arg(cpu, 0), wide);
+            file_attrs(&p) as u64
+        }
+        TH_GETFILEATTRIBUTESEXA | TH_GETFILEATTRIBUTESEXW => {
+            let wide = id == TH_GETFILEATTRIBUTESEXW;
+            let p = read_guest_str(cpu, arg(cpu, 0), wide);
+            let out = arg(cpu, 2);
+            let host = map_guest_path(&p);
+            match std::fs::metadata(&host) {
+                Ok(m) => {
+                    if out != 0 {
+                        let attrs = if m.is_dir() { 0x10u32 } else { 0x80 };
+                        cpu.mem.w32(out, attrs);
+                        let ft = now_systemtime(); let ftv = system_to_ft(&ft);
+                        for k in 0..3u64 { cpu.mem.w64(out + 4 + k * 8, ftv); }
+                        let sz = m.len();
+                        cpu.mem.w32(out + 28, (sz >> 32) as u32);
+                        cpu.mem.w32(out + 32, sz as u32);
+                    }
+                    1
+                }
+                Err(_) => { cpu.last_error = 2; 0 }
+            }
+        }
+        TH_GETFULLPATHNAMEA | TH_GETFULLPATHNAMEW => {
+            let wide = id == TH_GETFULLPATHNAMEW;
+            let p = read_guest_str(cpu, arg(cpu, 0), wide);
+            let cap = arg(cpu, 1) as usize; let buf = arg(cpu, 2); let filepart = arg(cpu, 3);
+            let full = if p.len() >= 2 && p.as_bytes()[1] == b':' { p.clone() }
+                       else { format!("{}\\{}", cpu.cur_dir, p) };
+            let need = if wide { full.encode_utf16().count() + 1 } else { full.len() + 1 };
+            if buf == 0 || cap < need { return need as u64; }
+            write_str(cpu, buf, &full, wide);
+            if filepart != 0 {
+                let pos = full.rfind('\\').map(|i| i + 1).unwrap_or(0);
+                let off = if wide { full[..pos].encode_utf16().count() as u64 * 2 } else { pos as u64 };
+                crate::ddraw::wptr(cpu, filepart, buf + off);
+            }
+            (need - 1) as u64
+        }
+        TH_GETCOMPUTERNAMEA | TH_GETCOMPUTERNAMEW => {
+            let wide = id == TH_GETCOMPUTERNAMEW;
+            let buf = arg(cpu, 0); let size_ptr = arg(cpu, 1);
+            let name = "SIMORGH-PC";
+            let need = if wide { name.encode_utf16().count() as u32 } else { name.len() as u32 };
+            if size_ptr != 0 { cpu.mem.w32(size_ptr, need); }
+            write_str(cpu, buf, name, wide);
+            1
+        }
+        TH_GETUSERNAMEA | TH_GETUSERNAMEW => {
+            let wide = id == TH_GETUSERNAMEW;
+            let buf = arg(cpu, 0); let size_ptr = arg(cpu, 1);
+            let name = "simorgh";
+            let need = if wide { name.encode_utf16().count() as u32 } else { name.len() as u32 };
+            if size_ptr != 0 { cpu.mem.w32(size_ptr, need); }
+            write_str(cpu, buf, name, wide);
+            1
+        }
+        TH_GETVERSION => 0x0000_000A, // Windows 10.0
+        TH_FILETIMETOSYSTEMTIME => {
+            let ft_ptr = arg(cpu, 0); let st = arg(cpu, 1);
+            let ft = if ft_ptr != 0 { cpu.mem.r64(ft_ptr) } else { 0 };
+            let s = ft_to_system(ft);
+            if st != 0 { fill_systemtime(cpu, st, &s); }
+            1
+        }
+        TH_SYSTEMTIMETOFILETIME => {
+            let st = arg(cpu, 0); let ft_ptr = arg(cpu, 1);
+            let mut s = [0u16; 8];
+            if st != 0 { for i in 0..8 { s[i] = cpu.mem.r16(st + i as u64 * 2); } }
+            let ft = system_to_ft(&s);
+            if ft_ptr != 0 { cpu.mem.w64(ft_ptr, ft); }
+            1
+        }
+        TH_FILETIMETOLOCALFILETIME => {
+            let in_ptr = arg(cpu, 0); let out_ptr = arg(cpu, 1);
+            let ft = if in_ptr != 0 { cpu.mem.r64(in_ptr) } else { 0 };
+            if out_ptr != 0 { cpu.mem.w64(out_ptr, ft); }
+            1
+        }
+        TH_GETLOCALTIME | TH_GETSYSTEMTIME => {
+            let st = arg(cpu, 0);
+            let s = now_systemtime();
+            if st != 0 { fill_systemtime(cpu, st, &s); }
+            0
+        }
+        TH_MULTIBYTETOWIDECHAR => {
+            let src = arg(cpu, 2); let srclen = arg(cpu, 3) as i32;
+            let dst = arg(cpu, 4); let dstlen = arg(cpu, 5) as usize;
+            let bytes = if srclen < 0 {
+                let mut v = Vec::new(); let mut a = src;
+                for _ in 0..65536 { let c = cpu.mem.r8(a); if c == 0 { break; } v.push(c); a += 1; }
+                v
+            } else { cpu.mem.read(src, srclen as usize) };
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            let units: Vec<u16> = if srclen < 0 { s.encode_utf16().chain(std::iter::once(0)).collect() } else { s.encode_utf16().collect() };
+            if dst == 0 || dstlen == 0 { return units.len() as u64; }
+            let n = units.len().min(dstlen);
+            for i in 0..n { cpu.mem.w16(dst + i as u64 * 2, units[i]); }
+            n as u64
+        }
+        TH_WIDECHARTOMULTIBYTE => {
+            let src = arg(cpu, 2); let srclen = arg(cpu, 3) as i32;
+            let dst = arg(cpu, 4); let dstlen = arg(cpu, 5) as usize;
+            let mut units: Vec<u16> = Vec::new();
+            if srclen < 0 {
+                let mut a = src;
+                for _ in 0..65536 { let c = cpu.mem.r16(a); if c == 0 { break; } units.push(c); a += 2; }
+                units.push(0);
+            } else {
+                for i in 0..srclen as u64 { units.push(cpu.mem.r16(src + i * 2)); }
+            }
+            let s = String::from_utf16_lossy(&units);
+            let bytes = s.as_bytes();
+            if dst == 0 || dstlen == 0 { return bytes.len() as u64; }
+            let n = bytes.len().min(dstlen);
+            cpu.mem.write(dst, &bytes[..n]);
+            n as u64
+        }
+        _ => 0,
+    }
 }
 
 /// Execute a Win32 thunk. Returns the value placed in RAX.
@@ -927,8 +1765,8 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_DISABLETHREADLIBRARYCALLS => 1,
         TH_GETPROCESSHEAP => FAKE_HEAP,
-        TH_HEAPALLOC => alloc(cpu, arg(cpu, 2)),
-        TH_HEAPFREE => 1,
+        TH_HEAPALLOC => { let sz = arg(cpu, 2); let p = alloc(cpu, sz); cpu.heap_sizes.insert(p, sz); p },
+        TH_HEAPFREE => { cpu.heap_sizes.remove(&arg(cpu, 2)); 1 },
         TH_QUERYPERFCOUNTER => {
             let ptr = arg(cpu, 0);
             let ns = cpu.start.elapsed().as_nanos() as u64;
@@ -1412,6 +2250,14 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_XINPUTSETSTATE => crate::input::xinput_setstate(cpu),
         TH_XINPUTGETCAPABILITIES => crate::input::xinput_getcapabilities(cpu),
         TH_XINPUTENABLE => crate::input::xinput_enable(cpu),
+        // stage 8 routing
+        id if id >= TH_REGOPENKEYEXA && id <= TH_REGFLUSHKEY => crate::registry::dispatch(cpu, id),
+        id if id >= TH_COINITIALIZE && id <= TH_OLEUNINITIALIZE => crate::com::dispatch(cpu, id),
+        id if id >= TH_SHGETFOLDERPATHA && id <= TH_PATHFILEEXISTSW => crate::shell::dispatch(cpu, id),
+        id if id >= TH_CREATEFILEMAPPINGA && id <= TH_WIDECHARTOMULTIBYTE => dispatch_sys(cpu, id),
+        id if id >= TH_SYSTEMPARAMETERSINFOA && id <= TH_POSTMESSAGEW => crate::window::dispatch(cpu, id),
+        id if id >= TH_CREATEFONTA && id <= TH_TEXTOUTW => crate::gdi::dispatch(cpu, id),
+        id if id >= crate::com::COMC_BASE && id < crate::com::COMC_BASE + 100 => crate::com::dispatch_comc(cpu, id),
         id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::dispatch_comi(cpu, id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::dispatch_coma(cpu, id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
@@ -1619,5 +2465,133 @@ mod tests {
         cpu.r[RCX] = 0x5678;
         assert_eq!(dispatch_thunk(&mut cpu, TH_SETUNHANDLEDEXCEPTIONFILTER), 0x1234);
         assert_eq!(cpu.unhandled_filter, 0x5678);
+    }
+
+    // ---- stage 8: kernel32 extensions (mode32 stdcall helper) ----
+    fn sys_cpu() -> Cpu {
+        let mut c = Cpu::new(GuestMemory::new());
+        c.mode = 32; c.r[RSP] = 0x80000;
+        register_builtins(&mut c);
+        c
+    }
+    fn scall(c: &mut Cpu, id: u32, args: &[u64]) -> u64 {
+        for (i, &v) in args.iter().enumerate() { c.mem.w32(c.r[RSP] + 4 + i as u64 * 4, v as u32); }
+        dispatch_thunk(c, id)
+    }
+
+    #[test]
+    fn filemapping_roundtrip() {
+        let path = temp_path("map");
+        std::fs::write(&path, b"MAPDATA-0123456789").unwrap();
+        let mut c = sys_cpu();
+        let gp = format!("Z:\\{}", path.display());
+        c.mem.write(0x4000, gp.as_bytes()); c.mem.w8(0x4000 + gp.len() as u64, 0);
+        // CreateFileA(path, GENERIC_READ|WRITE, 0,0, OPEN_EXISTING=3, 0,0)
+        let h = scall(&mut c, TH_CREATEFILEA, &[0x4000, 0xC000_0000, 0, 0, 3, 0, 0]);
+        assert!(h != u64::MAX);
+        // CreateFileMappingA(h, 0, PAGE_READWRITE=4, 0, 0, name)
+        c.mem.write(0x4100, b"mymap\0");
+        let hm = scall(&mut c, TH_CREATEFILEMAPPINGA, &[h, 0, 4, 0, 0, 0x4100]);
+        assert!(hm != 0);
+        // MapViewOfFile(hm, FILE_MAP_WRITE=2, 0,0,0)
+        let view = scall(&mut c, TH_MAPVIEWOFFILE, &[hm, 2, 0, 0, 0]);
+        assert!(view != 0);
+        assert_eq!(&c.mem.read(view, 7), b"MAPDATA");
+        // modify + flush + verify host file changed
+        c.mem.write(view, b"XYZ");
+        assert_eq!(scall(&mut c, TH_FLUSHVIEWOFFILE, &[view, 3]), 1);
+        let host = std::fs::read(&path).unwrap();
+        assert_eq!(&host[..3], b"XYZ");
+        assert_eq!(scall(&mut c, TH_UNMAPVIEWOFFILE, &[view]), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn heap_realloc_size() {
+        let mut c = sys_cpu();
+        let p = scall(&mut c, TH_HEAPALLOC, &[FAKE_HEAP, 0, 32]);
+        assert!(p != 0);
+        c.mem.w32(p, 0xCAFE_BABE);
+        assert_eq!(scall(&mut c, TH_HEAPSIZE, &[FAKE_HEAP, 0, p]), 32);
+        let p2 = scall(&mut c, TH_HEAPREALLOC, &[FAKE_HEAP, 0, p, 64]);
+        assert!(p2 != 0);
+        assert_eq!(c.mem.r32(p2), 0xCAFE_BABE);
+        assert_eq!(scall(&mut c, TH_HEAPSIZE, &[FAKE_HEAP, 0, p2]), 64);
+        assert_eq!(scall(&mut c, TH_HEAPFREE, &[FAKE_HEAP, 0, p2]), 1);
+        let hc = scall(&mut c, TH_HEAPCREATE, &[0, 0, 0]);
+        assert!(hc != 0);
+        assert_eq!(scall(&mut c, TH_HEAPDESTROY, &[hc]), 1);
+    }
+
+    #[test]
+    fn env_var_and_strings() {
+        let mut c = sys_cpu();
+        c.mem.write(0x4000, b"OS\0");
+        let n = scall(&mut c, TH_GETENVIRONMENTVARIABLEA, &[0x4000, 0x5000, 64]);
+        assert_eq!(n, 10); // "Windows_NT"
+        assert_eq!(&c.mem.read(0x5000, 10), b"Windows_NT");
+        // set a custom var
+        c.mem.write(0x4100, b"SIMORGH_VAR\0");
+        c.mem.write(0x4200, b"hello\0");
+        assert_eq!(scall(&mut c, TH_SETENVIRONMENTVARIABLEA, &[0x4100, 0x4200]), 1);
+        let n = scall(&mut c, TH_GETENVIRONMENTVARIABLEA, &[0x4100, 0x5100, 64]);
+        assert_eq!(n, 5);
+        assert_eq!(&c.mem.read(0x5100, 5), b"hello");
+        // env block contains OS=Windows_NT
+        let blk = scall(&mut c, TH_GETENVIRONMENTSTRINGSA, &[]);
+        assert!(blk != 0);
+        let data = c.mem.read(blk, 4096);
+        let s = String::from_utf8_lossy(&data);
+        assert!(s.contains("OS=Windows_NT"));
+    }
+
+    #[test]
+    fn file_attrs_and_computer_name() {
+        let path = temp_path("attr");
+        std::fs::write(&path, b"data").unwrap();
+        let mut c = sys_cpu();
+        let gp = format!("Z:\\{}", path.display());
+        c.mem.write(0x4000, gp.as_bytes()); c.mem.w8(0x4000 + gp.len() as u64, 0);
+        assert_eq!(scall(&mut c, TH_GETFILEATTRIBUTESA, &[0x4000]), 0x80); // NORMAL
+        // GetFileAttributesExA fills size
+        let r = scall(&mut c, TH_GETFILEATTRIBUTESEXA, &[0x4000, 0, 0x6000]);
+        assert_eq!(r, 1);
+        assert_eq!(c.mem.r32(0x6000 + 32), 4); // size low
+        // computer name
+        c.mem.w32(0x6100, 64);
+        assert_eq!(scall(&mut c, TH_GETCOMPUTERNAMEA, &[0x6200, 0x6100]), 1);
+        assert_eq!(&c.mem.read(0x6200, 9), b"SIMORGH-P");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn time_conversion_roundtrip() {
+        let mut c = sys_cpu();
+        // 2020-01-01 00:00:00 UTC -> FILETIME
+        let st: [u16; 8] = [2020, 1, 3, 1, 0, 0, 0, 0]; // year,month,dow,day,...
+        for i in 0..8 { c.mem.w16(0x4000 + i as u64 * 2, st[i]); }
+        assert_eq!(scall(&mut c, TH_SYSTEMTIMETOFILETIME, &[0x4000, 0x5000]), 1);
+        let ft = c.mem.r64(0x5000);
+        // known FILETIME for 2020-01-01 = 132223104000000000
+        assert_eq!(ft, 132223104000000000);
+        // back to system time
+        assert_eq!(scall(&mut c, TH_FILETIMETOSYSTEMTIME, &[0x5000, 0x6000]), 1);
+        assert_eq!(c.mem.r16(0x6000), 2020);
+        assert_eq!(c.mem.r16(0x6002), 1);
+        assert_eq!(c.mem.r16(0x6006), 1);
+    }
+
+    #[test]
+    fn multibyte_widechar_roundtrip() {
+        let mut c = sys_cpu();
+        c.mem.write(0x4000, b"Hi!");
+        // MultiByteToWideChar(CP_UTF8=65001, 0, src, 3, dst, 16)
+        let n = scall(&mut c, TH_MULTIBYTETOWIDECHAR, &[65001, 0, 0x4000, 3, 0x5000, 16]);
+        assert_eq!(n, 3);
+        assert_eq!(c.mem.r16(0x5000), 'H' as u16);
+        // WideCharToMultiByte back
+        let n = scall(&mut c, TH_WIDECHARTOMULTIBYTE, &[65001, 0, 0x5000, 3, 0x6000, 16, 0, 0]);
+        assert_eq!(n, 3);
+        assert_eq!(&c.mem.read(0x6000, 3), b"Hi!");
     }
 }

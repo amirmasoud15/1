@@ -128,6 +128,18 @@ pub struct Cpu {
     pub gfx: crate::gdi::Gfx,
     pub audio: crate::audio::Audio,
     pub input: crate::input::Input,
+    /// Stage 8: registry / COM / shell / file-mapping / env state.
+    pub registry: crate::registry::Registry,
+    pub com_init: u32,
+    pub com_model: u32,
+    pub taskmem: std::collections::HashMap<u64, u64>,
+    pub filemaps: std::collections::HashMap<u64, crate::win32::FileMap>,
+    pub views: std::collections::HashMap<u64, crate::win32::MapView>,
+    pub next_map: u64,
+    pub env: std::collections::HashMap<String, String>,
+    pub cur_dir: String,
+    pub heap_sizes: std::collections::HashMap<u64, u64>,
+    pub next_heap: u64,
     /// Host-side name of the main executable (GetModuleFileName).
     pub exe_path: String,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
@@ -155,6 +167,16 @@ impl Cpu {
             gfx: crate::gdi::Gfx::new(),
             audio: crate::audio::Audio::new(),
             input: crate::input::Input::new(),
+            registry: crate::registry::Registry::new(),
+            com_init: 0, com_model: 0,
+            taskmem: std::collections::HashMap::new(),
+            filemaps: std::collections::HashMap::new(),
+            views: std::collections::HashMap::new(),
+            next_map: 0x5000,
+            env: crate::win32::seed_env(),
+            cur_dir: String::from("C:\\game"),
+            heap_sizes: std::collections::HashMap::new(),
+            next_heap: 0x00AB_0000,
             next_stub: win32::STUB_BASE, exe_path: String::from("app.exe"), cur_rex: 0,
         }
     }

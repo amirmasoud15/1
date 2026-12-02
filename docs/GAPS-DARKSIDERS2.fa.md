@@ -185,18 +185,30 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   GetCommandLineA, GetSystemTimeAsFileTime`. **۳ تست پاس**.
 - [ ] 🟠 **ماژول/پروسه — بقیه**: `GetStartupInfo, GetProcessTimes,
   GetModuleHandleEx`. تلاش: کم.
-- [ ] 🟠 **رجیستری**: `RegOpenKeyEx, RegQueryValueEx, RegCloseKey, RegCreateKeyEx`
-  (برای تنظیمات و مسیر نصب). تلاش: متوسط.
+- [x] 🟠 **رجیستری** — ✅ **انجام شد در v0.14**: `RegOpenKeyEx/RegQueryValueEx/
+  RegCloseKey/RegCreateKeyEx/RegSetValueEx/RegEnumKeyEx/RegEnumValue/RegDeleteKey/
+  RegDeleteValue/RegQueryInfoKey/RegFlushKey` (A/W). درختِ حافظه‌ای با کلیدهای
+  واقعیِ ویندوز (DirectX، Windows NT، MachineGuid، Shell Folders). فایل:
+  `src/registry.rs`. **۴ تست واحد + تستِ پذیرشِ PE32 از IAT**. (پایدار روی دیسک نیست.)
 - [ ] 🟠 **زمان/تایمر**: `timeGetTime, timeBeginPeriod/timeEndPeriod,
   CreateWaitableTimer, SetWaitableTimer, GetSystemTimeAsFileTime`. تلاش: کم.
 - [x] 🟠 **خطا/دیباگ** — ✅ **انجام شد در v0.5**: `SetUnhandledExceptionFilter
   (ثبت و برگرداندن قبلی)، OutputDebugStringA (لاگ)، IsDebuggerPresent (=۰)،
   Get/SetLastError`. `RaiseException` به آیتم SEH در بخش «الف» منتقل شد
   چون به زنجیرهٔ exception نیاز دارد. **۱ تست پاس**.
-- [ ] 🟡 **محیط/مسیر**: `GetEnvironmentVariable, GetCurrentDirectory,
-  SetCurrentDirectory, GetTempPath, SearchPath, GetFullPathName`. تلاش: کم.
-- [ ] 🟡 **کتابخانهٔ Shell/کاربر**: `SHGetFolderPath, SHGetKnownFolderPath,
-  GetUserName, GetComputerName` (برای ذخیرهٔ savegame). تلاش: کم.
+- [x] 🟡 **محیط/مسیر** — ✅ **انجام شد در v0.14**: `GetEnvironmentVariable/
+  SetEnvironmentVariable/GetEnvironmentStrings/FreeEnvironmentStrings,
+  GetCurrentDirectory/SetCurrentDirectory, GetTempPath/GetTempFileName,
+  GetFullPathName, GetFileAttributes(Ex), GetComputerName/GetUserName` (A/W).
+  بلوکِ محیط با ۳۰ متغیرِ واقعی seed می‌شود. **۲ تست واحد**. (SearchPath هنوز نیست.)
+- [x] 🟡 **کتابخانهٔ Shell/کاربر** — ✅ **انجام شد در v0.14**: `SHGetFolderPath/
+  SHGetSpecialFolderPath/SHGetKnownFolderPath/PathFileExists` (CSIDL/KNOWNFOLDERID
+  → پروفایلِ sandbox زیر CWD)، `CoInitialize/CoCreateInstance/CoTaskMem*/IMalloc`
+  (COM پایه، CLSIDهای DirectX به کارخانه‌های نرم‌افزاری route می‌شوند)،
+  `CreateFileMapping/MapViewOfFile/FlushViewOfFile`، `HeapCreate/HeapReAlloc/HeapSize`.
+  فایل‌ها: `src/shell.rs`/`src/com.rs` + `dispatch_sys`. **۱۴ تست واحد + دموی GUI**.
+- [ ] 🟡 **باقی‌ماندهٔ Win32**: common controls/dialogها، `FindFirstFile/FindNextFile/
+  CreateDirectory`، `SetFilePointerEx/GetFileSizeEx`، رجیستری پایدار. تلاش: متوسط.
 
 ### ه) گرافیک Direct3D 9 — 🔴 بحرانی (بزرگ‌ترین شکاف)
 

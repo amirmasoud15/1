@@ -267,14 +267,22 @@ impl Cpu {
             // sleep the host until the nearest deadline and wake it — this
             // preserves single-threaded Sleep frame pacing.
             let mut guard = 0;
-            while pick == usize::MAX && guard < 10_000 {
+            // A GUI thread blocked in GetMessage with a live display is NOT a
+            // deadlock: host keyboard/mouse/gamepad input can arrive at any
+            // time. Poll for it periodically instead of terminating.
+            let msg_poll = self.display.is_some()
+                && self.threads.iter().any(|t| t.state == ThreadState::Blocked
+                    && matches!(t.wait, WaitKind::Msg { .. }));
+            while pick == usize::MAX && (guard < 10_000 || msg_poll) {
                 guard += 1;
+                let now = now_ns();
                 let mut nearest = u64::MAX;
                 for t in self.threads.iter() {
                     if t.state == ThreadState::Blocked {
                         let d = match t.wait.clone() {
                             WaitKind::Sleep { deadline } => deadline,
                             WaitKind::Objects { deadline, .. } => deadline,
+                            WaitKind::Msg { .. } if self.display.is_some() => now + 16_000_000,
                             _ => u64::MAX,
                         };
                         if d < nearest { nearest = d; }

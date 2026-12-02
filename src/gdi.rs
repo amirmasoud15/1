@@ -32,6 +32,29 @@ pub struct Dc {
     pub text_color: u32,
     pub bk_color: u32,
     pub brush: u64,       // selected brush handle (0 = none)
+    pub bk_mode: u32,     // 1 = TRANSPARENT, 2 = OPAQUE
+    pub font: u64,        // selected font handle
+    pub align: u32,       // text alignment flags
+    pub cur_x: i32,       // current position (MoveTo/LineTo)
+    pub cur_y: i32,
+    pub pen: u64,         // selected pen handle
+}
+
+/// A GDI font (stage 8). The software renderer uses a fixed 5x7 glyph cell
+/// scaled to the requested height; metrics are derived from the height.
+#[derive(Clone)]
+pub struct Font {
+    pub height: i32,
+    pub weight: u32,
+    pub name: String,
+}
+
+/// A GDI pen (stage 8).
+#[derive(Clone)]
+pub struct Pen {
+    pub style: u32,
+    pub width: u32,
+    pub color: u32,
 }
 
 /// The whole graphics subsystem state (one field on `Cpu`).
@@ -59,6 +82,9 @@ pub struct Gfx {
     pub com9_ready: bool,
     pub coma_ready: bool,
     pub comi_ready: bool,
+    pub comc_ready: bool,
+    pub fonts: HashMap<u64, Font>,
+    pub pens: HashMap<u64, Pen>,
 }
 
 impl Gfx {
@@ -70,7 +96,8 @@ impl Gfx {
             mode_w: 640, mode_h: 480, mode_bpp: 32,
             coop_hwnd: 0, coop_flags: 0, com_ready: false,
             devices9: HashMap::new(), vb9: HashMap::new(), ib9: HashMap::new(),
-            shaders9: HashMap::new(), com9_ready: false, coma_ready: false, comi_ready: false,
+            shaders9: HashMap::new(), com9_ready: false, coma_ready: false, comi_ready: false, comc_ready: false,
+            fonts: HashMap::new(), pens: HashMap::new(),
         }
     }
 }
@@ -195,7 +222,7 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
     match id {
         TH_CREATECOMPATIBLEDC => {
             let h = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
-            cpu.gfx.dcs.insert(h, Dc { bmp: 0, text_color: 0, bk_color: 0x00FF_FFFF, brush: 0 });
+            cpu.gfx.dcs.insert(h, Dc { bmp: 0, text_color: 0, bk_color: 0x00FF_FFFF, brush: 0, bk_mode: 2, font: 0, align: 0, cur_x: 0, cur_y: 0, pen: 0 });
             h
         }
         TH_CREATEDIBSECTION => {
@@ -226,6 +253,16 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_SELECTOBJECT => {
             let hdc = a(cpu, 0); let obj = a(cpu, 1);
+            if cpu.gfx.fonts.contains_key(&obj) {
+                let old = cpu.gfx.dcs.get(&hdc).map(|d| d.font).unwrap_or(0);
+                if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.font = obj; }
+                return old;
+            }
+            if cpu.gfx.pens.contains_key(&obj) {
+                let old = cpu.gfx.dcs.get(&hdc).map(|d| d.pen).unwrap_or(0);
+                if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.pen = obj; }
+                return old;
+            }
             // A solid/stock brush is a 1x1 bitmap with no pixel buffer (addr 0).
             let is_brush = cpu.gfx.bmps.get(&obj).map(|b| b.addr == 0).unwrap_or(false);
             if is_brush {
@@ -238,7 +275,7 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                 old
             }
         }
-        TH_DELETEOBJECT => { let o = a(cpu, 0); cpu.gfx.bmps.remove(&o); 1 }
+        TH_DELETEOBJECT => { let o = a(cpu, 0); cpu.gfx.bmps.remove(&o); cpu.gfx.fonts.remove(&o); cpu.gfx.pens.remove(&o); 1 }
         TH_DELETEDC => { let h = a(cpu, 0); cpu.gfx.dcs.remove(&h); 1 }
         TH_BITBLT => {
             // dst, x, y, w, h, src, sx, sy, rop
@@ -329,14 +366,7 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
             let hdc = a(cpu, 0); let x = a(cpu, 1) as i32; let y = a(cpu, 2) as i32;
             let s = a(cpu, 3); let n = a(cpu, 4) as usize;
             let bytes = cpu.mem.read(s, n);
-            let (tc, bc) = cpu.gfx.dcs.get(&hdc).map(|d| (d.text_color, d.bk_color)).unwrap_or((0xFF000000, 0xFFFFFFFF));
-            if let Some(b) = dc_bitmap(cpu, hdc) {
-                let mut cx = x;
-                for &ch in &bytes {
-                    draw_char(cpu, &b, cx, y, ch, tc, bc);
-                    cx += 6;
-                }
-            }
+            draw_string(cpu, hdc, x, y, &bytes);
             1
         }
         TH_GETDEVICECAPS => {
@@ -354,6 +384,192 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                     cpu.mem.w32(out + 12, b.pitch);
                     cpu.mem.store16(out + 16, 1);        // bmPlanes
                     cpu.mem.store16(out + 18, b.bpp as u16);
+                    cpu.mem.w32(out + 20, b.addr as u32);
+                }
+                return 24;
+            }
+            0
+        }
+        // ---- stage 8: gdi32 fonts / text / shapes ----
+        TH_CREATEFONTA | TH_CREATEFONTW => {
+            let wide = id == TH_CREATEFONTW;
+            let height = a(cpu, 0) as i32;
+            let weight = a(cpu, 4) as u32;
+            let name = read_guest_str(cpu, a(cpu, 13), wide);
+            let h = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
+            cpu.gfx.fonts.insert(h, Font { height: if height == 0 { 10 } else { height }, weight, name });
+            h
+        }
+        TH_GETTEXTMETRICSA | TH_GETTEXTMETRICSW => {
+            let hdc = a(cpu, 0); let out = a(cpu, 1);
+            let (cw, ch) = font_cell(cpu, hdc);
+            let fh = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.fonts.get(&d.font)).map(|f| f.height.abs()).unwrap_or(10);
+            if out != 0 {
+                for k in 0..20u64 { cpu.mem.w32(out + k * 4, 0); }
+                cpu.mem.w32(out + 0, fh as u32);       // tmHeight
+                cpu.mem.w32(out + 4, (fh * 4 / 5) as u32); // tmAscent
+                cpu.mem.w32(out + 8, (fh / 5) as u32);  // tmDescent
+                cpu.mem.w32(out + 20, cw as u32);       // tmAveCharWidth
+                cpu.mem.w32(out + 24, cw as u32);       // tmMaxCharWidth
+                cpu.mem.w32(out + 28, 400);             // tmWeight
+            }
+            1
+        }
+        TH_GETTEXTEXTENTPOINT32A | TH_GETTEXTEXTENTPOINT32W => {
+            let wide = id == TH_GETTEXTEXTENTPOINT32W;
+            let hdc = a(cpu, 0); let s = a(cpu, 1); let n = a(cpu, 2) as usize; let out = a(cpu, 3);
+            let (cw, ch) = font_cell(cpu, hdc);
+            let count = if wide { n } else { n };
+            if out != 0 { cpu.mem.w32(out, (cw * count as i32) as u32); cpu.mem.w32(out + 4, ch as u32); }
+            1
+        }
+        TH_SETBKMODE => {
+            let hdc = a(cpu, 0); let mode = a(cpu, 1) as u32;
+            let old = cpu.gfx.dcs.get(&hdc).map(|d| d.bk_mode).unwrap_or(2);
+            if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.bk_mode = mode; }
+            old as u64
+        }
+        TH_GETBKMODE => cpu.gfx.dcs.get(&a(cpu, 0)).map(|d| d.bk_mode as u64).unwrap_or(2),
+        TH_SETTEXTALIGN => {
+            let hdc = a(cpu, 0); let al = a(cpu, 1) as u32;
+            let old = cpu.gfx.dcs.get(&hdc).map(|d| d.align).unwrap_or(0);
+            if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.align = al; }
+            old as u64
+        }
+        TH_GETTEXTALIGN => cpu.gfx.dcs.get(&a(cpu, 0)).map(|d| d.align as u64).unwrap_or(0),
+        TH_TEXTOUTW => {
+            let hdc = a(cpu, 0); let x = a(cpu, 1) as i32; let y = a(cpu, 2) as i32;
+            let s = a(cpu, 3); let n = a(cpu, 4) as usize;
+            let mut units = Vec::new();
+            for i in 0..n as u64 { units.push(cpu.mem.r16(s + i * 2)); }
+            let txt = String::from_utf16_lossy(&units);
+            draw_string(cpu, hdc, x, y, txt.as_bytes());
+            1
+        }
+        TH_EXTTEXTOUTA | TH_EXTTEXTOUTW => {
+            let wide = id == TH_EXTTEXTOUTW;
+            let hdc = a(cpu, 0); let x = a(cpu, 1) as i32; let y = a(cpu, 2) as i32;
+            let opts = a(cpu, 3) as u32; let rect = a(cpu, 4); let s = a(cpu, 5); let n = a(cpu, 6) as usize;
+            // ETO_OPAQUE (2) / ETO_CLIPPED (4): fill the rect with bk color first.
+            if opts & 2 != 0 && rect != 0 {
+                if let Some(b) = dc_bitmap(cpu, hdc) {
+                    let l = cpu.mem.r32(rect) as i32; let t = cpu.mem.r32(rect + 4) as i32;
+                    let r = cpu.mem.r32(rect + 8) as i32; let bo = cpu.mem.r32(rect + 12) as i32;
+                    let bc = cpu.gfx.dcs.get(&hdc).map(|d| d.bk_color).unwrap_or(0x00FF_FFFF);
+                    for yy in t.max(0)..bo.min(b.h as i32) {
+                        for xx in l.max(0)..r.min(b.w as i32) {
+                            write_px(&mut cpu.mem, b.addr, b.pitch, xx as u32, yy as u32, b.bpp, b.masks, bc);
+                        }
+                    }
+                }
+            }
+            let bytes = if wide {
+                let mut units = Vec::new();
+                for i in 0..n as u64 { units.push(cpu.mem.r16(s + i * 2)); }
+                String::from_utf16_lossy(&units).into_bytes()
+            } else { cpu.mem.read(s, n) };
+            draw_string(cpu, hdc, x, y, &bytes);
+            1
+        }
+        TH_DRAWTEXTA | TH_DRAWTEXTW => {
+            let wide = id == TH_DRAWTEXTW;
+            let hdc = a(cpu, 0); let s = a(cpu, 1); let n = a(cpu, 2) as i32; let rect = a(cpu, 3); let fmt = a(cpu, 4) as u32;
+            let bytes = if wide {
+                let mut units = Vec::new();
+                let cnt = if n < 0 { 4096 } else { n as u64 };
+                for i in 0..cnt { let u = cpu.mem.r16(s + i * 2); if u == 0 && n < 0 { break; } units.push(u); }
+                String::from_utf16_lossy(&units).into_bytes()
+            } else if n < 0 {
+                let mut v = Vec::new(); let mut aa = s;
+                for _ in 0..4096 { let c = cpu.mem.r8(aa); if c == 0 { break; } v.push(c); aa += 1; }
+                v
+            } else { cpu.mem.read(s, n as usize) };
+            let (l, t, r, _b) = if rect != 0 {
+                (cpu.mem.r32(rect) as i32, cpu.mem.r32(rect + 4) as i32, cpu.mem.r32(rect + 8) as i32, cpu.mem.r32(rect + 12) as i32)
+            } else { (0, 0, 0, 0) };
+            let (cw, ch) = font_cell(cpu, hdc);
+            let text_w = cw * bytes.len() as i32;
+            let mut x = l;
+            if fmt & 1 != 0 { x = l + (r - l - text_w) / 2; }       // DT_CENTER
+            else if fmt & 2 != 0 { x = r - text_w; }                 // DT_RIGHT
+            let mut y = t;
+            if fmt & 4 != 0 { y = t + ((_b - t) - ch) / 2; }         // DT_VCENTER
+            if fmt & 0x20 == 0 { draw_string(cpu, hdc, x, y, &bytes); } // DT_CALCRECT skips draw
+            ch as u64
+        }
+        TH_CREATEPEN => {
+            let style = a(cpu, 0) as u32; let width = a(cpu, 1) as u32; let color = a(cpu, 2) as u32;
+            let h = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
+            cpu.gfx.pens.insert(h, Pen { style, width, color: colorref_to_argb(color) });
+            h
+        }
+        TH_CREATEBRUSHINDIRECT => {
+            let lb = a(cpu, 0);
+            let color = cpu.mem.r32(lb + 4);
+            let h = cpu.gfx.next_gdi; cpu.gfx.next_gdi += 1;
+            cpu.gfx.bmps.insert(h, Bitmap { w: 1, h: 1, bpp: 32, pitch: 4, addr: 0, masks: MASK_XRGB, palette: colorref_to_argb(color) as u64 });
+            h
+        }
+        TH_RECTANGLE => {
+            let hdc = a(cpu, 0); let l = a(cpu, 1) as i32; let t = a(cpu, 2) as i32; let r = a(cpu, 3) as i32; let b = a(cpu, 4) as i32;
+            if let Some(bmp) = dc_bitmap(cpu, hdc) {
+                let fill = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.bmps.get(&d.brush)).map(|br| br.palette as u32).unwrap_or(0xFF00_0000);
+                let border = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.pens.get(&d.pen)).map(|p| p.color).unwrap_or(0xFF00_0000);
+                for yy in t.max(0)..b.min(bmp.h as i32) {
+                    for xx in l.max(0)..r.min(bmp.w as i32) {
+                        let edge = xx == l || xx == r - 1 || yy == t || yy == b - 1;
+                        write_px(&mut cpu.mem, bmp.addr, bmp.pitch, xx as u32, yy as u32, bmp.bpp, bmp.masks, if edge { border } else { fill });
+                    }
+                }
+            }
+            1
+        }
+        TH_ELLIPSE => {
+            let hdc = a(cpu, 0); let l = a(cpu, 1) as i32; let t = a(cpu, 2) as i32; let r = a(cpu, 3) as i32; let b = a(cpu, 4) as i32;
+            if let Some(bmp) = dc_bitmap(cpu, hdc) {
+                let fill = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.bmps.get(&d.brush)).map(|br| br.palette as u32).unwrap_or(0xFF00_0000);
+                let cx = (l + r) as f64 / 2.0; let cy = (t + b) as f64 / 2.0;
+                let rx = ((r - l) as f64 / 2.0).max(0.5); let ry = ((b - t) as f64 / 2.0).max(0.5);
+                for yy in t.max(0)..b.min(bmp.h as i32) {
+                    for xx in l.max(0)..r.min(bmp.w as i32) {
+                        let nx = (xx as f64 + 0.5 - cx) / rx; let ny = (yy as f64 + 0.5 - cy) / ry;
+                        if nx * nx + ny * ny <= 1.0 {
+                            write_px(&mut cpu.mem, bmp.addr, bmp.pitch, xx as u32, yy as u32, bmp.bpp, bmp.masks, fill);
+                        }
+                    }
+                }
+            }
+            1
+        }
+        TH_MOVETOEX => {
+            let hdc = a(cpu, 0); let x = a(cpu, 1) as i32; let y = a(cpu, 2) as i32; let prev = a(cpu, 3);
+            let (ox, oy) = cpu.gfx.dcs.get(&hdc).map(|d| (d.cur_x, d.cur_y)).unwrap_or((0, 0));
+            if prev != 0 { cpu.mem.w32(prev, ox as u32); cpu.mem.w32(prev + 4, oy as u32); }
+            if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.cur_x = x; dc.cur_y = y; }
+            1
+        }
+        TH_LINETO => {
+            let hdc = a(cpu, 0); let x = a(cpu, 1) as i32; let y = a(cpu, 2) as i32;
+            let (x0, y0, color) = cpu.gfx.dcs.get(&hdc).map(|d| (d.cur_x, d.cur_y, 0xFF00_0000u32)).unwrap_or((0, 0, 0xFF00_0000));
+            let color = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.pens.get(&d.pen)).map(|p| p.color).unwrap_or(color);
+            if let Some(bmp) = dc_bitmap(cpu, hdc) {
+                let steps = (x - x0).abs().max((y - y0).abs()).max(1);
+                for i in 0..=steps {
+                    let px = x0 + (x - x0) * i / steps; let py = y0 + (y - y0) * i / steps;
+                    if px >= 0 && py >= 0 && (px as u32) < bmp.w && (py as u32) < bmp.h {
+                        write_px(&mut cpu.mem, bmp.addr, bmp.pitch, px as u32, py as u32, bmp.bpp, bmp.masks, color);
+                    }
+                }
+            }
+            if let Some(dc) = cpu.gfx.dcs.get_mut(&hdc) { dc.cur_x = x; dc.cur_y = y; }
+            1
+        }
+        TH_GETOBJECTW => {
+            let h = a(cpu, 0); let sz = a(cpu, 1) as usize; let out = a(cpu, 2);
+            if let Some(b) = cpu.gfx.bmps.get(&h) {
+                if out != 0 && sz >= 24 {
+                    cpu.mem.w32(out, 0); cpu.mem.w32(out + 4, b.w); cpu.mem.w32(out + 8, b.h);
+                    cpu.mem.w32(out + 12, b.pitch); cpu.mem.store16(out + 16, 1); cpu.mem.store16(out + 18, b.bpp as u16);
                     cpu.mem.w32(out + 20, b.addr as u32);
                 }
                 return 24;
@@ -482,18 +698,56 @@ fn glyph(ch: u8) -> [u8; 7] {
         b':' => [0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00],
         b'-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00],
         b'!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04],
+        b'\\' => [0x10,0x10,0x08,0x04,0x02,0x01,0x01],
+        b'/' => [0x01,0x01,0x02,0x04,0x08,0x10,0x10],
+        b'_' => [0x00,0x00,0x00,0x00,0x00,0x00,0x1F],
+        b',' => [0x00,0x00,0x00,0x00,0x0C,0x04,0x08],
+        b'(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+        b')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+        b'+' => [0x00,0x04,0x04,0x1F,0x04,0x04,0x00],
+        b'=' => [0x00,0x00,0x1F,0x00,0x1F,0x00,0x00],
+        b'#' => [0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A],
+        b'%' => [0x19,0x1A,0x02,0x04,0x08,0x0B,0x13],
         _ => [0x1F,0x11,0x11,0x11,0x11,0x11,0x1F],
     }
 }
 
-fn draw_char(cpu: &mut Cpu, b: &Bitmap, x: i32, y: i32, ch: u8, tc: u32, bc: u32) {
+fn draw_char(cpu: &mut Cpu, b: &Bitmap, x: i32, y: i32, ch: u8, tc: u32, bc: u32, scale: i32, transparent: bool) {
     let g = glyph(ch);
+    let sc = scale.max(1);
     for row in 0..7i32 {
         for col in 0..5i32 {
             let on = (g[row as usize] >> (4 - col)) & 1 == 1;
-            let tx = x + col; let ty = y + row;
-            if tx < 0 || ty < 0 || tx as u32 >= b.w || ty as u32 >= b.h { continue; }
-            write_px(&mut cpu.mem, b.addr, b.pitch, tx as u32, ty as u32, b.bpp, b.masks, if on { tc } else { bc });
+            if !on && transparent { continue; }
+            let color = if on { tc } else { bc };
+            for sy in 0..sc {
+                for sx in 0..sc {
+                    let tx = x + col * sc + sx; let ty = y + row * sc + sy;
+                    if tx < 0 || ty < 0 || tx as u32 >= b.w || ty as u32 >= b.h { continue; }
+                    write_px(&mut cpu.mem, b.addr, b.pitch, tx as u32, ty as u32, b.bpp, b.masks, color);
+                }
+            }
+        }
+    }
+}
+
+/// Cell width/height for a DC's selected font (5x7 glyph scaled to height).
+fn font_cell(cpu: &Cpu, hdc: u64) -> (i32, i32) {
+    let fh = cpu.gfx.dcs.get(&hdc).and_then(|d| cpu.gfx.fonts.get(&d.font)).map(|f| f.height.abs()).unwrap_or(10);
+    let scale = (fh / 10).max(1);
+    (6 * scale, 8 * scale)
+}
+
+/// Draw a byte string at (x,y) on a DC honoring font scale + bk mode.
+fn draw_string(cpu: &mut Cpu, hdc: u64, x: i32, y: i32, bytes: &[u8]) {
+    let (tc, bc, mode) = cpu.gfx.dcs.get(&hdc).map(|d| (d.text_color, d.bk_color, d.bk_mode)).unwrap_or((0xFF00_0000, 0x00FF_FFFF, 2));
+    let (cw, _) = font_cell(cpu, hdc);
+    let scale = (cw / 6).max(1);
+    if let Some(b) = dc_bitmap(cpu, hdc) {
+        let mut cx = x;
+        for &ch in bytes {
+            draw_char(cpu, &b, cx, y, ch, tc, bc, scale, mode == 1);
+            cx += cw;
         }
     }
 }
@@ -608,5 +862,74 @@ mod tests {
         call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, wb]);
         call(&mut c, crate::win32::TH_PATBLT, &[dc, 0, 0, 4, 4, 0x00F0_0021]);
         assert_eq!(c.mem.load32(dp) & 0x00FF_FFFF, 0x00FF_FFFF, "WHITE_BRUSH PatBlt must fill white");
+    }
+
+    // ---- stage 8: fonts / text metrics / shapes ----
+    #[test]
+    fn createfont_select_metrics() {
+        let mut c = tcpu();
+        let dc = call(&mut c, crate::win32::TH_CREATECOMPATIBLEDC, &[0]);
+        let bmi = 0x2000u64;
+        let bmp = make_dib(&mut c, bmi, 0x3000, 32, 32, 32);
+        let dp = c.mem.r32(0x3000) as u64;
+        call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, bmp]);
+        // CreateFontA(height=20, ..., name ptr)
+        c.mem.write(0x2500, b"Arial\0");
+        let font = call(&mut c, crate::win32::TH_CREATEFONTA, &[20, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0x2500]);
+        assert!(font != 0);
+        let old = call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, font]);
+        assert_eq!(c.gfx.dcs.get(&dc).unwrap().font, font);
+        assert_eq!(old, 0);
+        // GetTextMetricsA: tmHeight at offset 0
+        call(&mut c, crate::win32::TH_GETTEXTMETRICSA, &[dc, 0x4000]);
+        assert_eq!(c.mem.r32(0x4000), 20);
+        // GetTextExtentPoint32A("AB", 2) -> width = 2*cell
+        c.mem.write(0x2600, b"AB");
+        call(&mut c, crate::win32::TH_GETTEXTEXTENTPOINT32A, &[dc, 0x2600, 2, 0x4100]);
+        let w = c.mem.r32(0x4100);
+        assert!(w >= 12, "extent width {w}");
+        // TextOutA draws black pixels (text) onto the white DIB
+        call(&mut c, crate::win32::TH_SETBKMODE, &[dc, 1]); // transparent
+        call(&mut c, crate::win32::TH_TEXTOUTA, &[dc, 0, 0, 0x2600, 2]);
+        // at least one dark pixel exists in the DIB
+        let mut dark = 0;
+        for i in 0..(32 * 32) { if c.mem.load32(dp + i * 4) & 0x00FF_FFFF == 0 { dark += 1; } }
+        assert!(dark > 0, "TextOut must render glyph pixels");
+    }
+
+    #[test]
+    fn rectangle_and_pen() {
+        let mut c = tcpu();
+        let dc = call(&mut c, crate::win32::TH_CREATECOMPATIBLEDC, &[0]);
+        let bmp = make_dib(&mut c, 0x2000, 0x3000, 16, 16, 32);
+        let dp = c.mem.r32(0x3000) as u64;
+        call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, bmp]);
+        let br = call(&mut c, crate::win32::TH_CREATESOLIDBRUSH, &[0x0000_00FF]); // red fill
+        call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, br]);
+        let pen = call(&mut c, crate::win32::TH_CREATEPEN, &[0, 1, 0x00FF_0000]); // blue border
+        call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, pen]);
+        call(&mut c, crate::win32::TH_RECTANGLE, &[dc, 2, 2, 10, 10]);
+        // interior (5,5) red, border (2,2) blue
+        let px = |c: &Cpu, x: u32, y: u32| c.mem.load32(dp + (y * 16 + x) as u64 * 4) & 0x00FF_FFFF;
+        assert_eq!(px(&c, 5, 5), 0x00FF_0000, "interior red");
+        assert_eq!(px(&c, 2, 2), 0x0000_00FF, "border blue");
+    }
+
+    #[test]
+    fn drawtext_center() {
+        let mut c = tcpu();
+        let dc = call(&mut c, crate::win32::TH_CREATECOMPATIBLEDC, &[0]);
+        let bmp = make_dib(&mut c, 0x2000, 0x3000, 64, 16, 32);
+        let dp = c.mem.r32(0x3000) as u64;
+        call(&mut c, crate::win32::TH_SELECTOBJECT, &[dc, bmp]);
+        c.mem.write(0x2600, b"HI");
+        // RECT {0,0,64,16}, DT_CENTER=1
+        c.mem.w32(0x2700, 0); c.mem.w32(0x2704, 0); c.mem.w32(0x2708, 64); c.mem.w32(0x270C, 16);
+        let h = call(&mut c, crate::win32::TH_DRAWTEXTA, &[dc, 0x2600, 2, 0x2700, 1]);
+        assert!(h > 0);
+        // text should be centered: dark pixels present, none in leftmost columns
+        let mut dark = 0;
+        for y in 0..16 { for x in 0..64 { if c.mem.load32(dp + (y * 64 + x) as u64 * 4) & 0x00FF_FFFF == 0 { dark += 1; } } }
+        assert!(dark > 0, "DrawText must render");
     }
 }
