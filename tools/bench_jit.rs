@@ -59,6 +59,34 @@ fn setup32() -> Cpu {
     cpu
 }
 
+// ---- packed-SSE hot loop (stage 3 acceptance: zero fallbacks) ----
+fn code_sse() -> Vec<u8> {
+    let mut c = Vec::new();
+    c.extend_from_slice(&[0x31, 0xC0]);                 // xor eax,eax
+    c.push(0xB9); c.extend_from_slice(&5_000_000u32.to_le_bytes()); // mov ecx,5M
+    let lp = c.len();
+    c.extend_from_slice(&[0x0F, 0x58, 0xC1]);           // addps xmm0,xmm1
+    c.extend_from_slice(&[0xFF, 0xC9]);                 // dec ecx
+    let rel = lp as i64 - (c.len() as i64 + 2);
+    c.push(0x75); c.push(rel as u8);                    // jnz loop
+    c.push(0x48); c.push(0xB8); c.extend_from_slice(&(THUNK_BASE + 16).to_le_bytes());
+    c.extend_from_slice(&[0x31, 0xC9]);                 // xor ecx,ecx (exit 0)
+    c.extend_from_slice(&[0xFF, 0xD0]);                 // call ExitProcess
+    c.push(0xF4);
+    c
+}
+fn setup_sse() -> Cpu {
+    let mut cpu = Cpu::new(GuestMemory::new());
+    win32::register_builtins(&mut cpu);
+    cpu.mem.write(0x10000, &code_sse());
+    cpu.rip = 0x10000;
+    cpu.r[RSP] = 0x800000;
+    cpu.max_steps = 50_000_000;
+    let one = 0x3F800000u32 as u128;
+    cpu.xmm[1] = one | (one << 32) | (one << 64) | (one << 96); // [1,1,1,1]
+    cpu
+}
+
 fn main() {
     let mut a = setup();
     let t = Instant::now();
@@ -93,4 +121,22 @@ fn main() {
     assert_eq!(a32.exit_code, b32.exit_code, "JIT32/interp32 exit mismatch");
     assert_eq!(jit32.fallbacks, 0, "32-bit hot loop must not fall back");
     assert!(mips32 >= 500.0, "stage-2 acceptance: need >=500 MIPS, got {mips32:.2}");
+
+    // packed-SSE hot loop
+    let mut asse = setup_sse();
+    let t = Instant::now();
+    let steps = asse.run().unwrap();
+    let dt = t.elapsed().as_secs_f64();
+    println!("interp_sse: steps={} time={:.3}s MIPS={:.2} exit={:?}", steps, dt, steps as f64 / dt / 1e6, asse.exit_code);
+    let mut bsse = setup_sse();
+    let mut jsse = Jit::new();
+    let t = Instant::now();
+    let steps = run_jit(&mut bsse, &mut jsse).unwrap();
+    let dt = t.elapsed().as_secs_f64();
+    let mips_sse = steps as f64 / dt / 1e6;
+    println!("jit_sse:    steps={} time={:.3}s MIPS={:.2} exit={:?} compiles={} hits={} fallbacks={}",
+        steps, dt, mips_sse, bsse.exit_code, jsse.compiles, jsse.hits, jsse.fallbacks);
+    assert_eq!(asse.exit_code, bsse.exit_code, "SSE JIT/interp exit mismatch");
+    assert_eq!(jsse.fallbacks, 0, "stage-3 acceptance: hot SSE loop must have zero fallbacks");
+    assert!(mips_sse >= 500.0, "stage-3: SSE loop need >=500 MIPS, got {mips_sse:.2}");
 }

@@ -40,12 +40,18 @@ EXE ← IAT ← `mydll.dll` واقعیِ روی دیسک با relocation و DllM
 JIT (integration). x64 بدون پس‌رفت: ۱۲۳۹ MIPS. مجموع **۱۲۲ تست سبز**
 (۹۶ واحد + ۱۴ selftest + ۱۲ integration).
 
-### ۳) SSE بسته‌ای + SSSE3/SSE4.1 🔄
+### ۳) SSE بسته‌ای + SSSE3/SSE4.1 ✅ (v0.9.0)
 `MULPS/ADDPS/SHUFPS/UNPCK/MOVAPS/CMPPS/PACKSS/PSLL/PSRL/PEXTRW/PINSRW/PSHUFB/
 PTEST` در مفسر و سپس JIT. رندر نرم‌افزاری و Havok به این‌ها نیاز دارند.
-*معیار:* تست‌های تفاضلی برای هر گروه؛ بدون fallback در حلقه‌های داغ.
+**انجام شد:** مفسر کاملِ بسته‌ای SSE2/SSSE3/SSE4.1 (`src/sse.rs`) + emission
+بومی در JIT (`emit_sse`) با دروازهٔ CPUID میزبان برای SSSE3/SSE4.1 (وگرنه
+بازگشت به مفسر). **نتیجه:** ۱۷ تست واحد مفسر + ۱۰ تست هم‌ارزی تفاضلی
+JIT↔مفسر برای هر گروه (حساب بسته‌ای، shuffle/unpack، compare/logic،
+pack/shift، PSHUFB/PTEST/ROUND/BLEND/DPP). حلقهٔ داغ SSE: **~۱۱۰۰ MIPS با
+صفر fallback** (~۹۵× مفسر). مجموع **۱۴۹ تست سبز** (۱۲۳ واحد + ۱۴ selftest +
+۱۲ integration). x64/x86 بدون پس‌رفت.
 
-### ۴) GDI + DirectDraw + D3D7 نرم‌افزاری ⬜
+### ۴) GDI + DirectDraw + D3D7 نرم‌افزاری 🔄
 `gdi32` (BitBlt/StretchBlt/CreateDIBSection/TextOut)، `IDirectDraw7`
 (surface/flip/palette)، `IDirect3DDevice7` (DrawPrimitive/state/texture/light)
 با **رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده**. اولین پیکسلِ واقعیِ بازی.
@@ -86,7 +92,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0) و ۲ ✅ (v0.8.0) انجام شدند؛ مرحلهٔ ۳ (SSE بسته‌ای) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0) و ۳ ✅ (v0.9.0) انجام شدند؛ مرحلهٔ ۴ (GDI/DDraw/D3D7) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

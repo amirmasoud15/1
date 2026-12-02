@@ -1,6 +1,6 @@
 <div dir="rtl">
 
-# معماری سیمرغ (نسخهٔ Rust — 0.8)
+# معماری سیمرغ (نسخهٔ Rust — 0.9)
 
 این سند طراحیِ هستهٔ یکپارچهٔ سیمرغ را توضیح می‌دهد: چرا این‌گونه ساخته شده،
 اجزا چگونه با هم کار می‌کنند، و مسیر رشد چیست. اصلِ حاکم بر طراحی، درخواستِ
@@ -71,10 +71,13 @@ Win32 هیچ «مرزِ فرآیندی» یا RPC ندارند — همه در �
 - عملیات رشته‌ای با REP/REPE/REPNE (MOVS/STOS/LODS/CMPS/SCAS)، عملیات بیتی
   (BT/BTS/BTR/BTC، BSF/BSR، TZCNT/LZCNT/POPCNT)، SHLD/SHRD، XADD/CMPXCHG/BSWAP،
   LOOP/JRCXZ، ENTER/LEAVE، PUSHF/POPF/SAHF/LAHF، CPUID/RDTSC.
-- **زیرمجموعهٔ SSE2**: ثبات‌های XMM، جابه‌جایی (MOVSS/MOVSD/MOVDQA/MOVDQU/MOVD/MOVQ)،
-  حساب اسکالر تک/دودقتی (ADD/SUB/MUL/DIV/SQRT/MIN/MAX)، تبدیل‌ها
-  (CVTSI2SD/CVTSD2SI/CVTSS2SD/CVTSD2SS)، مقایسه (UCOMISD/COMISS) و منطق
-  بسته‌ای (PXOR/PAND/POR/PANDN/PCMPEQ).
+- **SSE2/SSSE3/SSE4.1 کاملِ بسته‌ای (v0.9)**: ثبات‌های XMM، جابه‌جایی
+  (MOVSS/MOVSD/MOVAPS/MOVUPS/MOVDQA/MOVDQU/MOVD/MOVQ)، حساب بسته‌ای و اسکالر
+  (ADDPS/MULPS/… و ADD/SUB/MUL/DIV/SQRT/MIN/MAX)، shuffle/unpack
+  (SHUFPS/PSHUFD/UNPCK*)، مقایسه (CMPPS/UCOMISD/COMISS)، pack/shift
+  (PACKSS/PACKUS/PSLL/PSRL/PSRA)، اشباع (PADDSUB/PSUBUS)، PSHUFB/PALIGNR/PTEST،
+  ROUND/BLEND/DPP، تبدیل‌ها (CVTPS2DQ/CVTDQ2PS/CVTSI2SD/…) و منطق بسته‌ای
+  (PXOR/PAND/POR/PANDN/PCMPEQ). مفسر در `src/sse.rs`؛ emission بومی در JIT.
 - **حالت اجرای ۳۲ بیتی** (`mode=32`): آدرس‌دهی مطلق، پشتهٔ ۴ بیتی، INC/DEC
   تک‌بایتی، و قرارداد **stdcall** برای thunkها (پاک‌سازیِ آرگومان توسط callee).
 - **نکتهٔ درستی۱:** در حالت long، `FF /2 CALL`، `FF /4 JMP` و `FF /6 PUSH`
@@ -124,13 +127,13 @@ Win32 هیچ «مرزِ فرآیندی» یا RPC ندارند — همه در �
   فاکتوریل با CALL/RET/IMUL، پل syscall، دستورات توسعه‌یافته، SBB/ADC،
   PE سرتاسری، hello از طریق جدول import واقعی، **REP MOVSB**، **SSE2 اسکالر**،
   و **PE32 با stdcall**.
-- **۹۶ تست واحد** (memory/pe/win32/cpu/x87/sched/seh/window/loader/jit — شامل
-  چرخش‌ها، رشته‌ای، بیتی، SSE، x87 (۱۴)، relocation (۳)، فایل I/O (۵)،
-  ریسمان/همگام‌سازی (۹)، SEH (۴)، پنجره (۲)، بارگذار DLL (۴)، حالت ۳۲ بیتی، صحتِ کش
-  و **۲۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86) + **۱۲ تست integration** (اجرای
+- **۱۲۳ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit — شامل
+  چرخش‌ها، رشته‌ای، بیتی، x87 (۱۴)، relocation (۳)، فایل I/O (۵)،
+  ریسمان/همگام‌سازی (۹)، SEH (۴)، پنجره (۲)، بارگذار DLL (۴)، حالت ۳۲ بیتی، صحتِ کش،
+  **۱۷ تست SSE بسته‌ای** و **۳۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86+SSE) + **۱۲ تست integration** (اجرای
   نمونه‌های همراه، رندر بازی، هم‌ارزی JIT روی PE واقعی، ریسمان با IAT واقعی،
   و EXE ← IAT ← DLL واقعیِ روی دیسک).
-- مجموعاً **۱۲۲ تست، همگی پاس**.
+- مجموعاً **۱۴۹ تست، همگی پاس**.
 
 ## ۷.۵. JIT بلوکی و نمایشگر زنده (نسخهٔ 0.4)
 
@@ -147,6 +150,14 @@ EFLAGS میزبان نگه داشته می‌شوند. حافظهٔ اجرایی
 چهاربایتی‌اند، `0x40–0x4F` به INC/DEC دیکد می‌شود (نه REX)، rm=5/mod=0 آدرس
 مطلق disp32 است، و پیشوندهای FS/GS بلوک را به مفسر برمی‌گردانند (TEB/SEH).
 اندازه‌گیری: **۱۲۳۵ MIPS** روی حلقهٔ محک ۳۲-بیتی (~۶۴× مفسر)، صفر fallback.
+
+**SSE بسته‌ای در JIT (v0.9):** دستورهای XMM به‌صورت بومی emit می‌شوند
+(`emit_sse`): چون ISA مهمان و میزبان یکی است، بایت‌های opcode مهمان عیناً
+نشر می‌شوند و فقط عملوندها به `movdqu` از/به `JitCtx.xmm` (آفست ۲۵۶) و
+spill slot پشته نگاشت می‌گردند. چهار گونه: load/store/arith/shift-group؛
+حافظه از طریق `load128/store128` میزبان. SSSE3/SSE4.1 با CPUID میزبان
+دروازه می‌شوند (اگر نبود، بازگشت به مفسر). اندازه‌گیری: **~۱۱۰۰ MIPS** روی
+حلقهٔ داغ SSE (~۹۵× مفسر)، **صفر fallback**؛ ۱۰ تست هم‌ارزی تفاضلی.
 
 **زنجیرهٔ بلوک:** پرش‌های رو به عقب (حلقه‌ها) به‌جای بازگشت به دیسپچر، مستقیماً
 به ابتدای بلوک می‌پرند (`chain_self`) و فقط یک بررسی بودجهٔ گام انجام می‌دهند.
@@ -168,13 +179,13 @@ EFLAGS میزبان نگه داشته می‌شوند. حافظهٔ اجرایی
 مرحله در `docs/PLAN.fa.md`):
 
 ۱. گسترش سطح Win32 (فایل/حافظه/رجیستری/پردازش) به‌صورت بومی.
-۲. گسترش پوشش JIT (REP/STOS، شیفت حافظه‌ای، SSE بسته‌ای) برای fallback صفر.
+۲. گسترش پوشش JIT (REP/STOS، شیفت حافظه‌ای) برای fallback صفر — SSE بسته‌ای ✅ در v0.9.
 ۳. اجرای ARM64 روی میزبان ARM64 (مفسر قابل‌حمل + JIT بومی) و AVX/AVX-512.
 ۴. لایهٔ گرافیکیِ کامل: نگاشت DXGI/Direct3D به Vulkan میزبان.
 ۵. سطح کامل NT syscall و سازگاری با برنامه‌های پیچیده.
 
 (مفسر x86 ۳۲ بیتی و SSE2 در 0.3؛ JIT بلوکی، زنجیرهٔ بلوک، نمایشگر زنده و
-بازیِ ۱۲۰ فریمی در 0.4 پیاده‌سازی شدند.)
+بازیِ ۱۲۰ فریمی در 0.4؛ SSE بسته‌ای کامل + JIT آن در 0.9 پیاده‌سازی شدند.)
 
 هر مرحله همان «یک چیزِ واحد» را حفظ می‌کند.
 

@@ -44,6 +44,9 @@ const CTX_STORE16: i32 = 200;
 const CTX_STORE32: i32 = 208;
 const CTX_STORE64: i32 = 216;
 const CTX_BUDGET: i32 = 224;
+const CTX_LOAD128: i32 = 232;
+const CTX_STORE128: i32 = 240;
+const CTX_XMM: i32 = 256;
 
 #[repr(C)]
 pub struct JitCtx {
@@ -61,6 +64,10 @@ pub struct JitCtx {
     pub store32: extern "C" fn(*mut u8, u64, u64),    // 208
     pub store64: extern "C" fn(*mut u8, u64, u64),    // 216
     pub budget: u64,           // 224  max steps this block-chain may run
+    pub load128: extern "C" fn(*mut u8, u64, *mut u8),    // 232
+    pub store128: extern "C" fn(*mut u8, u64, *const u8), // 240
+    pub _pad: u64,             // 248  pin xmm to 256 regardless of u128 align
+    pub xmm: [u128; 16],       // 256
 }
 
 extern "C" fn h_load8(o: *mut u8, a: u64) -> u64 { unsafe { (*(o as *mut GuestMemory)).load8(a) as u64 } }
@@ -71,6 +78,8 @@ extern "C" fn h_store8(o: *mut u8, a: u64, v: u64) { unsafe { (*(o as *mut Guest
 extern "C" fn h_store16(o: *mut u8, a: u64, v: u64) { unsafe { (*(o as *mut GuestMemory)).store16(a, v as u16) } }
 extern "C" fn h_store32(o: *mut u8, a: u64, v: u64) { unsafe { (*(o as *mut GuestMemory)).store32(a, v as u32) } }
 extern "C" fn h_store64(o: *mut u8, a: u64, v: u64) { unsafe { (*(o as *mut GuestMemory)).store64(a, v) } }
+extern "C" fn h_load128(o: *mut u8, a: u64, dst: *mut u8) { unsafe { std::ptr::write_unaligned(dst as *mut u128, (*(o as *mut GuestMemory)).load128(a)); } }
+extern "C" fn h_store128(o: *mut u8, a: u64, src: *const u8) { unsafe { (*(o as *mut GuestMemory)).store128(a, std::ptr::read_unaligned(src as *const u128)); } }
 
 impl JitCtx {
     fn new(mem: &mut GuestMemory) -> JitCtx {
@@ -79,7 +88,7 @@ impl JitCtx {
             opaque: mem as *mut GuestMemory as *mut u8,
             load8: h_load8, load16: h_load16, load32: h_load32, load64: h_load64,
             store8: h_store8, store16: h_store16, store32: h_store32, store64: h_store64,
-            budget: 0,
+            budget: 0, load128: h_load128, store128: h_store128, _pad: 0, xmm: [0; 16],
         }
     }
 }
@@ -315,11 +324,167 @@ impl<'a> Dec<'a> {
     }
 }
 
+// ---- native SSE emission (stage 3) ----
+// movdqu xmm(0/1), [rbx+off]  (load=true)  or  [rbx+off], xmm  (load=false)
+fn movdqu_ctx(e: &mut Emitter, xmm: u8, off: i32, load: bool) {
+    e.b(0xF3); e.b(0x0F); e.b(if load { 0x6F } else { 0x7F });
+    e.b(0x80 | ((xmm & 7) << 3) | 3); e.d32(off);
+}
+// movdqu xmm, [rsp]  /  [rsp], xmm   (16-byte spill slot)
+fn movdqu_rsp(e: &mut Emitter, xmm: u8, load: bool) {
+    e.b(0xF3); e.b(0x0F); e.b(if load { 0x6F } else { 0x7F });
+    e.b(((xmm & 7) << 3) | 4); e.b(0x24); // SIB: [rsp]
+}
+
+/// Classify an SSE encoding for native emission.
+/// Returns (kind, imm8) where kind: 0=packed arith, 1=load, 2=store,
+/// 3=reg-only arith (scalar or partial-load packed). None = interpret it.
+fn sse_class(op2: u8, op3: u8, op16: bool, rep: u8, host: HostFeat) -> Option<(u8, bool)> {
+    if op2 == 0x38 {
+        if !op16 { return None; }
+        match op3 {
+            0x00 | 0x01..=0x0b | 0x1c | 0x1d | 0x1e => if host.ssse3 { Some((0, false)) } else { None },
+            0x20..=0x25 | 0x30..=0x35 => if host.sse41 { Some((3, false)) } else { None }, // pmovsx/zx: reg only
+            0x28 | 0x29 | 0x38..=0x3f | 0x40 | 0x41 => if host.sse41 { Some((0, false)) } else { None },
+            _ => None, // PTEST/BLENDV* use flags or implicit xmm0 -> interpret
+        }
+    } else if op2 == 0x3a {
+        if !op16 { return None; }
+        match op3 {
+            0x0f => if host.ssse3 { Some((0, true)) } else { None },       // PALIGNR
+            0x08 | 0x09 | 0x0c | 0x0d | 0x0e | 0x40 | 0x41 => if host.sse41 { Some((0, true)) } else { None },
+            0x0a | 0x0b => if host.sse41 { Some((3, true)) } else { None }, // ROUNDSS/SD reg only
+            _ => None,
+        }
+    } else if rep == 0xF2 || rep == 0xF3 {
+        // scalar: reg-reg only (mem forms have partial-load semantics)
+        match op2 {
+            0x10 | 0x11 => Some((3, false)), // MOVSS/SD reg-reg: native merge (kind 3)
+            0x58 | 0x59 | 0x5c | 0x5e | 0x51 | 0x5d | 0x5f => Some((3, false)),
+            0x6f | 0x7f if rep == 0xF3 => Some((if op2 == 0x6f { 1 } else { 2 }, false)), // MOVDQU
+            _ => None,
+        }
+    } else {
+        // packed PS (none) / PD (66) / integer (66)
+        match op2 {
+            0x10 | 0x28 => Some((1, false)),
+            0x11 | 0x29 => Some((2, false)),
+            0x6f if op16 => Some((1, false)), 0x7f if op16 => Some((2, false)),
+            0x14 | 0x15 | 0x51 | 0x54 | 0x55 | 0x56 | 0x57 | 0x58 | 0x59 | 0x5c | 0x5d | 0x5e | 0x5f => Some((0, false)),
+            0x52 | 0x53 if !op16 => Some((0, false)),
+            0x5a | 0x5b | 0xe6 => Some((0, false)),
+            0xc2 | 0xc6 => Some((0, true)),
+            0x70 if op16 => Some((0, true)),
+            0x71 | 0x72 | 0x73 if op16 => Some((4, true)), // shift group by imm8
+            0x60 | 0x61 | 0x62 | 0x6c | 0x68 | 0x69 | 0x6a | 0x6d if op16 => Some((0, false)),
+            0x63 | 0x67 | 0x6b | 0x64 | 0x65 | 0x66 | 0x74 | 0x75 | 0x76 if op16 => Some((0, false)),
+            0xd4 | 0xfb | 0xfc | 0xfd | 0xfe | 0xf8 | 0xf9 | 0xfa if op16 => Some((0, false)),
+            0xd5 | 0xe5 | 0xe4 | 0xf4 | 0xf5 | 0xdb | 0xdf | 0xeb | 0xef if op16 => Some((0, false)),
+            0xdc | 0xdd | 0xec | 0xed | 0xd8 | 0xd9 | 0xe8 | 0xe9 if op16 => Some((0, false)),
+            0xda | 0xde | 0xea | 0xee | 0xe0 | 0xe3 | 0xf6 if op16 => Some((0, false)),
+            0xd1 | 0xd2 | 0xd3 | 0xe1 | 0xe2 | 0xf1 | 0xf2 | 0xf3 if op16 => Some((0, false)),
+            _ => None,
+        }
+    }
+}
+
+/// Emit a packed/scalar SSE instruction natively. Returns false if the
+/// encoding is not supported (caller falls back to the interpreter).
+fn emit_sse(e: &mut Emitter, d: &mut Dec, op2: u8, rex: u8, op16: bool, rep: u8, live: &mut bool, host: HostFeat) -> bool {
+    let three = op2 == 0x38 || op2 == 0x3a;
+    let op3 = if three { d.u8() } else { 0 };
+    let (kind, has_imm) = match sse_class(op2, op3, op16, rep, host) { Some(x) => x, None => return false };
+    let (reg, rm) = d.modrm(rex);
+    let imm = if has_imm { Some(d.u8()) } else { None };
+    // native opcode bytes = exactly the guest prefix+opcode (same ISA)
+    let mut native: Vec<u8> = Vec::new();
+    if op16 { native.push(0x66); }
+    if rep == 0xF2 { native.push(0xF2); } else if rep == 0xF3 { native.push(0xF3); }
+    native.push(0x0F);
+    if three { native.push(op2); native.push(op3); } else { native.push(op2); }
+    // reg-only kinds require a register operand
+    if kind == 3 && !matches!(rm, Addr::Reg(_)) { return false; }
+    if kind == 4 {
+        // shift group: rm is the dst xmm, reg is the opcode extension (/2,/4,/6...)
+        let i = match rm { Addr::Reg(i) => i, _ => return false };
+        let ext = (reg & 7) as u8;
+        let valid = match op2 { 0x71 | 0x72 => matches!(ext, 2 | 4 | 6), 0x73 => matches!(ext, 2 | 3 | 6 | 7), _ => false };
+        if !valid { return false; }
+        let off = CTX_XMM + (i * 16) as i32;
+        movdqu_ctx(e, 0, off, true);
+        e.bs(&native); e.b(0xC0 | (ext << 3)); // op xmm0, imm8 (reg=ext, rm=xmm0)
+        if let Some(im) = imm { e.b(im); }
+        movdqu_ctx(e, 0, off, false);
+        return true;
+    }
+    // scalar mov (F2/F3 10/11) only reg-reg here; mem has zero/merge semantics
+    if (rep == 0xF2 || rep == 0xF3) && (op2 == 0x10 || op2 == 0x11) && !matches!(rm, Addr::Reg(_)) { return false; }
+    let mem = matches!(rm, Addr::Mem { .. });
+    if mem && *live { e.spill_flags(); *live = false; }
+
+
+    let dst_off = CTX_XMM + (reg * 16) as i32;
+    match kind {
+        1 => { // load reg <- rm (full 128)
+            match rm {
+                Addr::Reg(i) => { movdqu_ctx(e, 0, CTX_XMM + (i * 16) as i32, true); }
+                Addr::Mem { .. } => {
+                    e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                    e.bs(&[0x48, 0x8D, 0x14, 0x24]); // lea rdx,[rsp]
+                    e.call_ctx(CTX_LOAD128);
+                    movdqu_rsp(e, 0, true);
+                }
+            }
+            movdqu_ctx(e, 0, dst_off, false);
+        }
+        2 => { // store rm <- reg
+            movdqu_ctx(e, 0, dst_off, true);
+            match rm {
+                Addr::Reg(i) => { movdqu_ctx(e, 0, CTX_XMM + (i * 16) as i32, false); }
+                Addr::Mem { .. } => {
+                    movdqu_rsp(e, 0, false);
+                    e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                    e.bs(&[0x48, 0x8D, 0x14, 0x24]); // lea rdx,[rsp]
+                    e.call_ctx(CTX_STORE128);
+                }
+            }
+        }
+        _ => { // 0 = packed arith, 3 = reg-only arith / scalar mov (merge)
+            // MOVSS/SD store form (F2/F3 0F 11 rm,reg): dst=rm, src=reg.
+            let scalar_store = (rep == 0xF2 || rep == 0xF3) && op2 == 0x11;
+            let d_off = if scalar_store {
+                match rm { Addr::Reg(i) => CTX_XMM + (i * 16) as i32, _ => dst_off }
+            } else { dst_off };
+            movdqu_ctx(e, 0, d_off, true);            // host xmm0 = dst (full)
+            if scalar_store {
+                movdqu_ctx(e, 1, CTX_XMM + (reg * 16) as i32, true); // host xmm1 = src(reg)
+            } else {
+                match rm {
+                    Addr::Reg(i) => { movdqu_ctx(e, 1, CTX_XMM + (i * 16) as i32, true); }
+                    Addr::Mem { .. } => {
+                        e.addr(&rm); e.mov_r_r(HSI, HAX, true); e.mov_r_ctx(HDI, CTX_OPAQUE);
+                        e.bs(&[0x48, 0x8D, 0x14, 0x24]);
+                        e.call_ctx(CTX_LOAD128);
+                        movdqu_rsp(e, 1, true);
+                    }
+                }
+            }
+            // op host_xmm0(dst), host_xmm1(src). For 0F 11 dst=rm so modrm=C8,
+            // otherwise dst=reg so modrm=C1. Native scalar mov merges low lane
+            // and preserves the upper lanes of dst — exactly the guest semantics.
+            e.bs(&native); e.b(if scalar_store { 0xC8 } else { 0xC1 });
+            if let Some(im) = imm { e.b(im); }
+            movdqu_ctx(e, 0, d_off, false);           // store dst (full)
+        }
+    }
+    true
+}
+
 const MAX_BLOCK: u64 = 64;
 
 /// Translate one basic block starting at `start`. Returns (code, n_insns, byte_len).
 /// None if the first instruction is unsupported (dispatcher will interpret it).
-fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
+fn translate(cpu: &Cpu, start: u64, host: HostFeat) -> Option<(Vec<u8>, u64, u64)> {
     let m32 = cpu.mode == 32;
     let mut d = Dec { cpu, rip: start, m32 };
     let mut e = Emitter::new(m32);
@@ -341,11 +506,13 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
         let insn_start = d.rip;
         let mut rex = 0u8;
         let mut op16 = false;
+        let mut rep = 0u8;
         let mut seg_fs_gs = false;
         loop {
             let b = cpu.mem.load8(d.rip);
             if !m32 && (0x40..=0x4f).contains(&b) { rex = b; d.rip += 1; }
             else if b == 0x66 { op16 = true; d.rip += 1; }
+            else if b == 0xF2 || b == 0xF3 { rep = b; d.rip += 1; }
             else if matches!(b, 0x64 | 0x65) { seg_fs_gs = true; d.rip += 1; }
             else if matches!(b, 0x67 | 0x2e | 0x3e | 0x26 | 0x36) { d.rip += 1; }
             else { break; }
@@ -354,7 +521,9 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
         if seg_fs_gs { if n == 0 { return None; } e.exit_to(insn_start, n, live); break; }
         let w = rex & 8 != 0;
         let sz: u8 = if w { 8 } else { 4 };
-        if op16 { if n == 0 { return None; } e.exit_to(insn_start, n, live); break; }
+        // 66 is a 16-bit operand override for ALU ops (not JITed), but a
+        // mandatory prefix for packed SSE (66 0F ...) — let those through.
+        if op16 && cpu.mem.load8(d.rip) != 0x0F { if n == 0 { return None; } e.exit_to(insn_start, n, live); break; }
         let op = d.u8();
         n += 1;
 
@@ -604,7 +773,11 @@ fn translate(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                         live = true; store_reg(&mut e, reg, sz);
                     }
                     0x1f => { let (_r, _rm) = d.modrm(rex); } // multi-byte NOP
-                    _ => { if n == 1 { return None; } e.exit_to(insn_start, n - 1, live); break; }
+                    _ => {
+                        if !emit_sse(&mut e, &mut d, op2, rex, op16, rep, &mut live, host) {
+                            if n == 1 { return None; } e.exit_to(insn_start, n - 1, live); break;
+                        }
+                    }
                 }
             }
             0x70..=0x7f => { // Jcc rel8
@@ -817,6 +990,9 @@ struct Block {
     sig_len: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct HostFeat { pub ssse3: bool, pub sse41: bool }
+
 pub struct Jit {
     pool: ExecPool,
     blocks: HashMap<u64, Block>,
@@ -824,11 +1000,26 @@ pub struct Jit {
     pub hits: u64,
     pub fallbacks: u64,
     pub enabled: bool,
+    host: HostFeat,
 }
 
 impl Jit {
     pub fn new() -> Jit {
-        Jit { pool: ExecPool::new(16 * 1024 * 1024), blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64") }
+        let mut pool = ExecPool::new(16 * 1024 * 1024);
+        let mut host = HostFeat { ssse3: false, sse41: false };
+        if cfg!(target_arch = "x86_64") {
+            // Tiny CPUID stub: mov eax,1; push rbx; cpuid; mov [rdi],ecx;
+            // mov [rdi+4],edx; pop rbx; ret.  ECX.9=SSSE3, ECX.19=SSE4.1.
+            let stub: &[u8] = &[0xB8,1,0,0,0, 0x53, 0x0F,0xA2, 0x89,0x0F, 0x89,0x57,0x04, 0x5B, 0xC3];
+            if let Some(ptr) = pool.alloc(stub) {
+                let f: extern "C" fn(*mut u32) = unsafe { std::mem::transmute(ptr) };
+                let mut out = [0u32; 2];
+                f(out.as_mut_ptr());
+                host.ssse3 = out[0] & (1 << 9) != 0;
+                host.sse41 = out[0] & (1 << 19) != 0;
+            }
+        }
+        Jit { pool, blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64"), host }
     }
 
     fn signature(cpu: &Cpu, rip: u64, len: u64) -> ([u8; 24], usize) {
@@ -846,7 +1037,7 @@ impl Jit {
             self.blocks.remove(&rip);
         }
         // compile
-        let (code, n, byte_len) = match translate(cpu, rip) { Some(t) => t, None => { self.fallbacks += 1; return None; } };
+        let (code, n, byte_len) = match translate(cpu, rip, self.host) { Some(t) => t, None => { self.fallbacks += 1; return None; } };
         if self.blocks.len() > 8192 || self.pool.used + code.len() + 64 > self.pool.cap {
             self.blocks.clear(); self.pool.reset();
         }
@@ -874,9 +1065,11 @@ pub fn run_jit(cpu: &mut Cpu, jit: &mut Jit) -> Result<u64> {
                 let func = jit.blocks.get(&(k as u64)).unwrap().func;
                 let mut ctx = JitCtx::new(&mut cpu.mem);
                 ctx.r = cpu.r; ctx.flags = cpu.flags; ctx.rip = cpu.rip;
+                ctx.xmm = cpu.xmm;
                 ctx.budget = cpu.max_steps.saturating_sub(cpu.steps);
                 unsafe { func(&mut ctx); }
                 cpu.r = ctx.r; cpu.flags = ctx.flags; cpu.rip = ctx.rip;
+                cpu.xmm = ctx.xmm;
                 cpu.steps += ctx.steps;
             }
             None => { cpu.step()?; cpu.steps += 1; }
@@ -1073,6 +1266,120 @@ mod tests {
         assert_eq!(b.exit_code, Some(42));
         assert_eq!(a.r[RSP], b.r[RSP], "stdcall stack cleanup differs");
         assert_eq!(a.r[RSP], 0x80000, "stack not restored");
+    }
+
+    // ---- packed SSE differential tests (stage 3) ----
+    fn pack4(a: u32, b: u32, c: u32, d: u32) -> u128 {
+        (a as u128) | ((b as u128) << 32) | ((c as u128) << 64) | ((d as u128) << 96)
+    }
+    fn equiv_sse(code: &[u8], init: &[(usize, u128)], max_fb: u64) {
+        let mut a = prep(code);
+        let mut b = prep(code);
+        for &(r, v) in init { a.xmm[r] = v; b.xmm[r] = v; }
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.xmm, b.xmm, "xmm differ\n interp={:?}\n jit   ={:?}", a.xmm, b.xmm);
+        assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "sse flags differ");
+        assert!(jit.compiles > 0, "nothing JITed");
+        assert!(jit.fallbacks <= max_fb, "SSE fell back {} times (max {})", jit.fallbacks, max_fb);
+    }
+
+    #[test]
+    fn jit_sse_addps_mulps() {
+        // movaps xmm2,xmm0 ; addps xmm0,xmm1 ; mulps xmm0,xmm2 ; hlt
+        equiv_sse(&[0x0F,0x28,0xD0, 0x0F,0x58,0xC1, 0x0F,0x59,0xC2, 0xF4],
+            &[(0, pack4(0x3F800000,0x40000000,0x40400000,0x40800000)),
+              (1, pack4(0x41200000,0x41A00000,0x42000000,0x42200000))], 1);
+    }
+
+    #[test]
+    fn jit_sse_packed_int() {
+        // paddd xmm0,xmm1 ; psubd xmm0,xmm2 ; pxor xmm0,xmm3 ; por xmm0,xmm4
+        equiv_sse(&[0x66,0x0F,0xFE,0xC1, 0x66,0x0F,0xFA,0xC2, 0x66,0x0F,0xEF,0xC3, 0x66,0x0F,0xEB,0xC4, 0xF4],
+            &[(0, pack4(10,20,30,40)), (1, pack4(1,2,3,4)), (2, pack4(5,5,5,5)),
+              (3, pack4(0xFF,0,0xFF,0)), (4, pack4(0x100,0x200,0,0))], 1);
+    }
+
+    #[test]
+    fn jit_sse_shuffle() {
+        // shufps xmm0,xmm1,0x1B ; pshufd xmm2,xmm0,0x1B ; unpcklps xmm0,xmm2
+        equiv_sse(&[0x0F,0xC6,0xC1,0x1B, 0x66,0x0F,0x70,0xD0,0x1B, 0x0F,0x14,0xC2, 0xF4],
+            &[(0, pack4(10,11,12,13)), (1, pack4(20,21,22,23))], 1);
+    }
+
+    #[test]
+    fn jit_sse_cmpps() {
+        // cmpps xmm0,xmm1,LT(1) ; cmpps xmm2,xmm3,UNORD(3)
+        equiv_sse(&[0x0F,0xC2,0xC1,0x01, 0x0F,0xC2,0xD3,0x03, 0xF4],
+            &[(0, pack4(0x3F800000,0x40A00000,0x7FC00000,0x40400000)),
+              (1, pack4(0x40000000,0x40A00000,0x3F800000,0x3F800000)),
+              (2, pack4(0x3F800000,0x7FC00000,0,0)), (3, pack4(0,0x40000000,0,0))], 1);
+    }
+
+    #[test]
+    fn jit_sse_shifts_pack() {
+        // pslld xmm0,4 ; psrad xmm0,2 ; packssdw xmm0,xmm1 ; pcmpeqb xmm0,xmm2
+        equiv_sse(&[0x66,0x0F,0x72,0xF0,0x04, 0x66,0x0F,0x72,0xE0,0x02, 0x66,0x0F,0x6B,0xC1, 0x66,0x0F,0x74,0xC2, 0xF4],
+            &[(0, pack4(1,0x80000000,70000,4)), (1, pack4(100,200,300,400)), (2, pack4(0,0,0,0))], 1);
+    }
+
+    #[test]
+    fn jit_sse_mem_load_store() {
+        // movups xmm0,[0x3000] ; addps xmm0,xmm1 ; movups [0x3100],xmm0
+        let mut a = prep(&[0x0F,0x10,0x04,0x25,0x00,0x30,0,0, 0x0F,0x58,0xC1, 0x0F,0x11,0x04,0x25,0x00,0x31,0,0, 0xF4]);
+        let mut b = prep(&[0x0F,0x10,0x04,0x25,0x00,0x30,0,0, 0x0F,0x58,0xC1, 0x0F,0x11,0x04,0x25,0x00,0x31,0,0, 0xF4]);
+        let v = pack4(0x3F800000,0x40000000,0x40400000,0x40800000);
+        a.mem.store128(0x3000, v); b.mem.store128(0x3000, v);
+        let one = pack4(0x3F800000,0x3F800000,0x3F800000,0x3F800000);
+        a.xmm[1] = one; b.xmm[1] = one;
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.xmm[0], b.xmm[0]);
+        assert_eq!(a.mem.load128(0x3100), b.mem.load128(0x3100));
+        assert!(jit.fallbacks <= 1);
+    }
+
+    #[test]
+    fn jit_sse_scalar() {
+        // addss xmm0,xmm1 ; mulss xmm0,xmm1 (upper lanes preserved)
+        equiv_sse(&[0xF3,0x0F,0x58,0xC1, 0xF3,0x0F,0x59,0xC1, 0xF4],
+            &[(0, pack4(0x40000000,0xDEADBEEF,0x12345678,0x9ABCDEF0)),
+              (1, pack4(0x40400000,0,0,0))], 1);
+    }
+
+    #[test]
+    fn jit_sse_scalar_mov_merge() {
+        // movss xmm0,xmm1 (merge low32, keep upper96) ; movsd xmm2,xmm3 (merge low64)
+        equiv_sse(&[0xF3,0x0F,0x10,0xC1, 0xF2,0x0F,0x10,0xD3, 0xF4],
+            &[(0, pack4(0xAAAAAAAA,0xBBBBBBBB,0xCCCCCCCC,0xDDDDDDDD)),
+              (1, pack4(0x3F800000,0x11111111,0x22222222,0x33333333)),
+              (2, 0x123456789ABCDEF0_1122334455667788u128),
+              (3, 0x4000000000000000_9988776655443322u128)], 1);
+    }
+
+    #[test]
+    fn jit_sse_ssse3_pshufb() {
+        // pshufb xmm0,xmm1 (reverse) — only if host SSSE3
+        let mut a = prep(&[0x66,0x0F,0x38,0x00,0xC1, 0xF4]);
+        let mut b = prep(&[0x66,0x0F,0x38,0x00,0xC1, 0xF4]);
+        let mut av = 0u128; let mut mv = 0u128;
+        for i in 0..16u128 { av |= (i + 1) << (i * 8); mv |= (15 - i) << (i * 8); }
+        a.xmm[0] = av; b.xmm[0] = av; a.xmm[1] = mv; b.xmm[1] = mv;
+        a.run().unwrap();
+        let mut jit = Jit::new();
+        run_jit(&mut b, &mut jit).unwrap();
+        assert_eq!(a.xmm[0], b.xmm[0]);
+    }
+
+    #[test]
+    fn jit_sse41_round_blend_dpp() {
+        // roundps xmm0,xmm1,0 (nearest) ; blendps xmm0,xmm2,0x5 ; dpps xmm0,xmm3,0xF1
+        equiv_sse(&[0x66,0x0F,0x3A,0x08,0xC1,0x00, 0x66,0x0F,0x3A,0x0C,0xC2,0x05, 0x66,0x0F,0x3A,0x40,0xC3,0xF1, 0xF4],
+            &[(1, pack4(0x3FC00000,0x40200000,0xBFC00000,0x4019999A)),
+              (2, pack4(0x41200000,0,0x42000000,0)),
+              (3, pack4(0x40A00000,0x40C00000,0x40E00000,0x41000000))], 1);
     }
 
     #[test]

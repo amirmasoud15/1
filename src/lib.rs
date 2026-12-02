@@ -24,6 +24,7 @@
 pub mod error;
 pub mod memory;
 pub mod x87;
+pub mod sse;
 pub mod cpu;
 pub mod pe;
 pub mod loader;

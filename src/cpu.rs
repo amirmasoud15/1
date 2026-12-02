@@ -34,7 +34,7 @@ pub const RBX: usize = 3; pub const RSP: usize = 4; pub const RBP: usize = 5;
 pub const RSI: usize = 6; pub const RDI: usize = 7;
 
 #[derive(Clone, Copy)]
-enum Rm { Reg(usize), Mem(u64) }
+pub(crate) enum Rm { Reg(usize), Mem(u64) }
 
 #[inline]
 pub fn mask(sz: u8) -> u64 {
@@ -181,7 +181,7 @@ impl Cpu {
     }
 
     #[inline] fn flag(&self, f: u64) -> bool { self.flags & f != 0 }
-    #[inline] fn setflag(&mut self, f: u64, on: bool) {
+    #[inline] pub(crate) fn setflag(&mut self, f: u64, on: bool) {
         if on { self.flags |= f; } else { self.flags &= !f; }
     }
 
@@ -254,7 +254,7 @@ impl Cpu {
     }
 
     // ---- modrm / sib (mode-aware) ----
-    fn modrm(&mut self, rex: u8) -> (usize, Rm) {
+    pub(crate) fn modrm(&mut self, rex: u8) -> (usize, Rm) {
         let m = self.u8();
         let (mod_, reg, rm) = ((m >> 6) & 3, (m >> 3) & 7, m & 7);
         let reg = reg as usize + if rex & 4 != 0 { 8 } else { 0 };
@@ -298,7 +298,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn read_rm(&self, rm: Rm, sz: u8) -> u64 {
+    pub(crate) fn read_rm(&self, rm: Rm, sz: u8) -> u64 {
         match rm { Rm::Reg(i) => self.get(i, sz), Rm::Mem(a) => self.mem.read_sz(a.wrapping_add(self.cur_seg), sz) }
     }
     #[inline]
@@ -1433,12 +1433,12 @@ impl Cpu {
                 let r = if single {
                     let x = f32::from_bits(a as u32); let y = f32::from_bits(b as u32);
                     let z = match op2 { 0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                                        0x51 => x.sqrt(), 0x5d => x.min(y), _ => x.max(y) };
+                                        0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
                     z.to_bits() as u64
                 } else {
                     let x = f64::from_bits(a); let y = f64::from_bits(b);
                     let z = match op2 { 0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                                        0x51 => x.sqrt(), 0x5d => x.min(y), _ => x.max(y) };
+                                        0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
                     z.to_bits()
                 };
                 self.xmm[reg] = (self.xmm[reg] & !(mask(width) as u128)) | (r as u128);
@@ -1498,7 +1498,10 @@ impl Cpu {
                 }
                 self.setflag(OF, false); self.setflag(SF, false); self.setflag(AF, false);
             }
-            _ => return Err(Error::Unsupported(format!("SSE 0F {op2:02X} (66={op16} rep={rep:02X})"))),
+            _ => {
+                if self.sse_packed(op2, rex, op16, rep)? { return Ok(()); }
+                return Err(Error::Unsupported(format!("SSE 0F {op2:02X} (66={op16} rep={rep:02X})")));
+            }
         }
         Ok(())
     }
