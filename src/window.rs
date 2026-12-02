@@ -21,6 +21,17 @@ pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_CREATE: u32 = 0x0001;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_INPUT: u32 = 0x00FF;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 
 #[derive(Clone)]
 pub struct Window {
@@ -60,23 +71,71 @@ fn arg(cpu: &Cpu, n: u64) -> u64 {
     }
 }
 
-/// Translate live-display key edges into window messages.
+/// Translate live-display input edges into window messages: full keyboard
+/// (WM_KEYDOWN/UP/CHAR), mouse (move/buttons/wheel) and WM_INPUT when the
+/// guest registered RawInput. Reads the same snapshot the input APIs use.
 pub fn pump_input(cpu: &mut Cpu) {
-    let keys = match &cpu.display { Some(d) => d.lock().unwrap().keys, None => return };
-    let changed = keys ^ cpu.last_keys;
-    if changed == 0 { return; }
+    if cpu.display.is_none() { return; }
+    crate::input::refresh(cpu);
     let hwnd = cpu.windows.values().find(|w| w.visible).map(|w| w.hwnd).unwrap_or(0);
-    cpu.last_keys = keys;
     if hwnd == 0 { return; }
-    let map: [(u32, u32); 6] = [(1, 0x25), (2, 0x27), (4, 0x26), (8, 0x28), (16, 0x20), (32, 0x1B)];
-    for &(bit, vk) in map.iter() {
-        if changed & bit != 0 {
-            let down = keys & bit != 0;
-            cpu.msgq.push(Msg { hwnd, msg: if down { WM_KEYDOWN } else { WM_KEYUP }, wparam: vk as u64, lparam: 0 });
-            if down && (vk == 0x20 || vk == 0x1B) {
-                cpu.msgq.push(Msg { hwnd, msg: WM_CHAR, wparam: vk as u64, lparam: 0 });
+    // keyboard edges (all 256 VKs)
+    let vk = cpu.input.vk;
+    for k in 0..256usize {
+        let now = vk[k] & 0x80;
+        let prev = cpu.input.prev_vk[k] & 0x80;
+        if now != prev {
+            let down = now != 0;
+            let alt = vk[0x12] & 0x80 != 0;
+            let msg = if down { if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN } }
+                      else { if alt { WM_SYSKEYUP } else { WM_KEYUP } };
+            cpu.msgq.push(Msg { hwnd, msg, wparam: k as u64, lparam: 0 });
+            if down && !alt {
+                let ch = if k >= 0x41 && k <= 0x5A { k + 32 }
+                         else if k >= 0x30 && k <= 0x39 { k }
+                         else if k == 0x20 { 0x20 } else { 0 };
+                if ch != 0 { cpu.msgq.push(Msg { hwnd, msg: WM_CHAR, wparam: ch as u64, lparam: 0 }); }
+            }
+            if cpu.input.raw_flags & 1 != 0 {
+                cpu.msgq.push(Msg { hwnd, msg: WM_INPUT, wparam: 0, lparam: 1 });
             }
         }
+        cpu.input.prev_vk[k] = vk[k];
+    }
+    // mouse move
+    if cpu.input.mouse_x != cpu.input.prev_mx || cpu.input.mouse_y != cpu.input.prev_my {
+        let lp = (((cpu.input.mouse_y as u32) & 0xFFFF) << 16) | ((cpu.input.mouse_x as u32) & 0xFFFF);
+        cpu.msgq.push(Msg { hwnd, msg: WM_MOUSEMOVE, wparam: cpu.input.mouse_buttons as u64, lparam: lp as u64 });
+        cpu.input.prev_mx = cpu.input.mouse_x;
+        cpu.input.prev_my = cpu.input.mouse_y;
+        if cpu.input.raw_flags & 2 != 0 {
+            cpu.msgq.push(Msg { hwnd, msg: WM_INPUT, wparam: 0, lparam: 2 });
+        }
+    }
+    // mouse button edges
+    let mb = cpu.input.mouse_buttons;
+    let changed = mb ^ cpu.input.prev_mbtn;
+    if changed != 0 {
+        let lp = (((cpu.input.mouse_y as u32) & 0xFFFF) << 16) | ((cpu.input.mouse_x as u32) & 0xFFFF);
+        let pairs: [(u32, u32, u32); 3] = [
+            (1, WM_LBUTTONDOWN, WM_LBUTTONUP),
+            (2, WM_RBUTTONDOWN, WM_RBUTTONUP),
+            (4, WM_MBUTTONDOWN, WM_MBUTTONUP),
+        ];
+        for &(bit, dn, up) in pairs.iter() {
+            if changed & bit != 0 {
+                cpu.msgq.push(Msg { hwnd, msg: if mb & bit != 0 { dn } else { up }, wparam: mb as u64, lparam: lp as u64 });
+            }
+        }
+        cpu.input.prev_mbtn = mb;
+    }
+    // wheel
+    if cpu.input.wheel != cpu.input.prev_wheel {
+        let delta = cpu.input.wheel - cpu.input.prev_wheel;
+        cpu.input.prev_wheel = cpu.input.wheel;
+        let wp = ((delta as u32) << 16) | (mb & 0xFFFF);
+        let lp = (((cpu.input.mouse_y as u32) & 0xFFFF) << 16) | ((cpu.input.mouse_x as u32) & 0xFFFF);
+        cpu.msgq.push(Msg { hwnd, msg: WM_MOUSEWHEEL, wparam: wp as u64, lparam: lp as u64 });
     }
 }
 

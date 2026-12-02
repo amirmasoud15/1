@@ -211,6 +211,27 @@ pub const TH_WAVEOUTGETNUMDEVS: u32 = 175;
 pub const TH_PLAYSOUNDA: u32 = 176;
 pub const TH_TIMEGETTIME: u32 = 177;
 pub const TH_WAVEOUTSETVOLUME: u32 = 178;
+pub const TH_GETKEYSTATE: u32 = 179;
+pub const TH_GETKEYBOARDSTATE: u32 = 180;
+pub const TH_GETCURSORPOS: u32 = 181;
+pub const TH_SETCURSORPOS: u32 = 182;
+pub const TH_CLIPCURSOR: u32 = 183;
+pub const TH_GETCLIPCURSOR: u32 = 184;
+pub const TH_MAPVIRTUALKEYA: u32 = 185;
+pub const TH_MAPVIRTUALKEYW: u32 = 186;
+pub const TH_SETCAPTURE: u32 = 187;
+pub const TH_RELEASECAPTURE: u32 = 188;
+pub const TH_GETCAPTURE: u32 = 189;
+pub const TH_GETDOUBLECLICKTIME: u32 = 190;
+pub const TH_VKKEYSCANA: u32 = 191;
+pub const TH_GETKEYBOARDLAYOUT: u32 = 192;
+pub const TH_REGISTERRAWINPUTDEVICES: u32 = 193;
+pub const TH_GETRAWINPUTDATA: u32 = 194;
+pub const TH_DIRECTINPUT8CREATE: u32 = 195;
+pub const TH_XINPUTGETSTATE: u32 = 196;
+pub const TH_XINPUTSETSTATE: u32 = 197;
+pub const TH_XINPUTGETCAPABILITIES: u32 = 198;
+pub const TH_XINPUTENABLE: u32 = 199;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -398,6 +419,35 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_PLAYSOUNDA, "winmm!PlaySoundW"),
     (TH_TIMEGETTIME, "winmm!timeGetTime"),
     (TH_WAVEOUTSETVOLUME, "winmm!waveOutSetVolume"),
+    (TH_GETKEYSTATE, "user32!GetKeyState"),
+    (TH_GETKEYBOARDSTATE, "user32!GetKeyboardState"),
+    (TH_GETCURSORPOS, "user32!GetCursorPos"),
+    (TH_SETCURSORPOS, "user32!SetCursorPos"),
+    (TH_CLIPCURSOR, "user32!ClipCursor"),
+    (TH_GETCLIPCURSOR, "user32!GetClipCursor"),
+    (TH_MAPVIRTUALKEYA, "user32!MapVirtualKeyA"),
+    (TH_MAPVIRTUALKEYW, "user32!MapVirtualKeyW"),
+    (TH_SETCAPTURE, "user32!SetCapture"),
+    (TH_RELEASECAPTURE, "user32!ReleaseCapture"),
+    (TH_GETCAPTURE, "user32!GetCapture"),
+    (TH_GETDOUBLECLICKTIME, "user32!GetDoubleClickTime"),
+    (TH_VKKEYSCANA, "user32!VkKeyScanA"),
+    (TH_GETKEYBOARDLAYOUT, "user32!GetKeyboardLayout"),
+    (TH_REGISTERRAWINPUTDEVICES, "user32!RegisterRawInputDevices"),
+    (TH_GETRAWINPUTDATA, "user32!GetRawInputData"),
+    (TH_DIRECTINPUT8CREATE, "dinput8!DirectInput8Create"),
+    (TH_XINPUTGETSTATE, "xinput1_3!XInputGetState"),
+    (TH_XINPUTGETSTATE, "xinput1_4!XInputGetState"),
+    (TH_XINPUTGETSTATE, "xinput9_1_0!XInputGetState"),
+    (TH_XINPUTGETSTATE, "xinput1_1!XInputGetState"),
+    (TH_XINPUTSETSTATE, "xinput1_3!XInputSetState"),
+    (TH_XINPUTSETSTATE, "xinput1_4!XInputSetState"),
+    (TH_XINPUTSETSTATE, "xinput9_1_0!XInputSetState"),
+    (TH_XINPUTGETCAPABILITIES, "xinput1_3!XInputGetCapabilities"),
+    (TH_XINPUTGETCAPABILITIES, "xinput1_4!XInputGetCapabilities"),
+    (TH_XINPUTGETCAPABILITIES, "xinput9_1_0!XInputGetCapabilities"),
+    (TH_XINPUTENABLE, "xinput1_3!XInputEnable"),
+    (TH_XINPUTENABLE, "xinput1_4!XInputEnable"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -563,6 +613,27 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_PLAYSOUNDA => 3,
         TH_TIMEGETTIME => 0,
         TH_WAVEOUTSETVOLUME => 2,
+        TH_GETKEYSTATE => 1,
+        TH_GETKEYBOARDSTATE => 1,
+        TH_GETCURSORPOS => 1,
+        TH_SETCURSORPOS => 2,
+        TH_CLIPCURSOR => 1,
+        TH_GETCLIPCURSOR => 1,
+        TH_MAPVIRTUALKEYA | TH_MAPVIRTUALKEYW => 2,
+        TH_SETCAPTURE => 1,
+        TH_RELEASECAPTURE => 0,
+        TH_GETCAPTURE => 0,
+        TH_GETDOUBLECLICKTIME => 0,
+        TH_VKKEYSCANA => 1,
+        TH_GETKEYBOARDLAYOUT => 1,
+        TH_REGISTERRAWINPUTDEVICES => 3,
+        TH_GETRAWINPUTDATA => 5,
+        TH_DIRECTINPUT8CREATE => 5,
+        TH_XINPUTGETSTATE => 2,
+        TH_XINPUTSETSTATE => 2,
+        TH_XINPUTGETCAPABILITIES => 3,
+        TH_XINPUTENABLE => 1,
+        id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::comi_nargs(id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::coma_nargs(id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
@@ -889,15 +960,9 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             0
         }
         TH_GETASYNCKEYSTATE => {
-            let vk = arg(cpu, 0) & 0xFFFF;
-            let bit = match vk {
-                0x25 => crate::display::KEY_LEFT, 0x26 => crate::display::KEY_UP,
-                0x27 => crate::display::KEY_RIGHT, 0x28 => crate::display::KEY_DOWN,
-                0x20 => crate::display::KEY_SPACE, 0x1B => crate::display::KEY_ESC,
-                _ => 0,
-            };
-            let keys = cpu.display.as_ref().map(|d| d.lock().unwrap().keys).unwrap_or(0);
-            if keys & bit != 0 { 0x8000 } else { 0 }
+            crate::input::refresh(cpu);
+            let vk = (arg(cpu, 0) & 0xFF) as usize;
+            if cpu.input.vk[vk] & 0x80 != 0 { 0x8000 } else { 0 }
         }
         TH_DISP_INIT => {
             let (w, h) = (arg(cpu, 0) as u32, arg(cpu, 1) as u32);
@@ -1327,6 +1392,27 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_PLAYSOUNDA => crate::audio::playsound(cpu),
         TH_TIMEGETTIME => crate::audio::timegettime(cpu),
         TH_WAVEOUTSETVOLUME => crate::audio::waveout_setvolume(cpu),
+        TH_GETKEYSTATE => crate::input::getkeystate(cpu),
+        TH_GETKEYBOARDSTATE => crate::input::getkeyboardstate(cpu),
+        TH_GETCURSORPOS => crate::input::getcursorpos(cpu),
+        TH_SETCURSORPOS => crate::input::setcursorpos(cpu),
+        TH_CLIPCURSOR => crate::input::clipcursor(cpu),
+        TH_GETCLIPCURSOR => crate::input::getclipcursor(cpu),
+        TH_MAPVIRTUALKEYA | TH_MAPVIRTUALKEYW => crate::input::mapvirtualkey(cpu),
+        TH_SETCAPTURE => crate::input::setcapture(cpu),
+        TH_RELEASECAPTURE => crate::input::releasecapture(cpu),
+        TH_GETCAPTURE => crate::input::getcapture(cpu),
+        TH_GETDOUBLECLICKTIME => crate::input::getdoubleclicktime(cpu),
+        TH_VKKEYSCANA => crate::input::vkkeyscan(cpu),
+        TH_GETKEYBOARDLAYOUT => crate::input::getkeyboardlayout(cpu),
+        TH_REGISTERRAWINPUTDEVICES => crate::input::registerrawinputdevices(cpu),
+        TH_GETRAWINPUTDATA => crate::input::getrawinputdata(cpu),
+        TH_DIRECTINPUT8CREATE => crate::input::create_dinput8(cpu),
+        TH_XINPUTGETSTATE => crate::input::xinput_getstate(cpu),
+        TH_XINPUTSETSTATE => crate::input::xinput_setstate(cpu),
+        TH_XINPUTGETCAPABILITIES => crate::input::xinput_getcapabilities(cpu),
+        TH_XINPUTENABLE => crate::input::xinput_enable(cpu),
+        id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::dispatch_comi(cpu, id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::dispatch_coma(cpu, id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),

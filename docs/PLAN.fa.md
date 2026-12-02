@@ -316,3 +316,22 @@ GetStatus/GetCurrentPosition/readback) و دموی زندهٔ `examples/dsoundde
 پس‌رفت (jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۷۹ MIPS، صفر fallback).
 محدودیت: افکت‌های XAudio2/DirectSound3D و کدک‌های ADPCM/WMA هنوز پردازش
 نمی‌شوند؛ WASAPI پیاده نیست. گام بعد: **ورودی** (مرحلهٔ ۷).
+
+## مرحلهٔ ۱۹ — ورودی کامل (v0.13) ✅
+ماژولِ `src/input.rs` ورودیِ کامل را پیاده می‌کند: **DirectInput8**
+(IDirectInput8A/IDirectInputDevice8A برای کیبورد/ماوس/جوی‌استیک: CreateDevice/
+Acquire/GetDeviceState/SetCooperativeLevel/GetCapabilities)، **XInput**
+(GetState/SetState/GetCapabilities/Enable با fallback کیبورد→گیم‌پد)، **RawInput**
+(RegisterRawInputDevices/GetRawInputData) و user32 (GetKeyState/GetKeyboardState/
+GetCursorPos/SetCursorPos/ClipCursor/MapVirtualKey/capture/VkKeyScan). نمایشگر
+زنده کدِ خام کلید (`/vk`)، ماوس (`/mouse`/`/wheel`) و گیم‌پد (`/pad`) را می‌فرستد؛
+`input::refresh` snapshot می‌سازد. مسیرِ COMِ `COMI_BASE=6000`؛ اسلات‌ها/nargs
+از Wine. پنجره پیام‌های کامل کیبورد/ماوس/WM_INPUT می‌سازد.
+**اثبات:** تستِ `pe32_input_dinput_xinput_via_iat` (ورودیِ تزریق‌شده از میزبان →
+DirectInput/XInput/GetAsyncKeyState/GetCursorPos → خودآزمایی) و دموی زندهٔ
+`examples/inputdemo.exe` (مربع سبز با کیبورد/گیم‌پد + نشانگر ماوس + بلوک A،
+~۵۷ FPS؛ تصویر `examples/inputdemo_frame.png`).
+**۱۸۳ تست سبز** (۱۵۳ واحد + ۱۶ integration + ۱۴ selftest)؛ بنچمارک بدون
+پس‌رفت (JIT دست‌نخورده: jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۹۰ MIPS، صفر fallback).
+محدودیت: force-feedback رندر نمی‌شود؛ action-map/buffered تهی؛ یک پد.
+گام بعد: **گستردگی Win32** (مرحلهٔ ۸).

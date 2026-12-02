@@ -269,3 +269,17 @@ cargo build --release     # یا ./install.sh
 cargo test                # تست‌ها
 simorgh selftest          # تست‌های داخل باینری
 ```
+
+### ورودی (`src/input.rs`) — مرحلهٔ ۷
+ماژولِ `src/input.rs` ورودیِ کامل را روی یک **snapshot مشترک** (`Cpu::input`)
+پیاده می‌کند. نمایشگرِ زنده کدِ خامِ کلیدِ ویندوز (`POST /vk`)، موقعیت/دکمه/اسکرول
+ماوس (`/mouse`/`/wheel`) و گیم‌پدِ standard-mapping (`/pad`) را می‌فرستد؛
+`input::refresh` آن‌ها را به snapshot کپی می‌کند و **همهٔ APIها همان را می‌خوانند**
+(DirectInput8، XInput، user32، RawInput) — پس تستِ headless دقیقاً همان مسیرِ
+دمویِ زنده را می‌راند. مسیرِ COMِ جداگانه `COMI_BASE=6000` با گامِ ۱۰۰
+(`ComObj.kind=30+kind`)؛ اسلات‌ها و تعدادِ آرگومان دقیقاً از `dinput.h`/`xinput.h`
+Wine استخراج شده‌اند. جدولِ VK→DIK حالتِ کیبوردِ ۲۵۶-بایتی را می‌سازد؛ ماوس دلتای
+تجمعی می‌دهد؛ DIJOYSTATE از گیم‌پد پر می‌شود. پنجره (`window::pump_input`) لبه‌های
+کیبورد را به WM_KEYDOWN/UP/CHAR/SYSKEY، ماوس را به WM_MOUSEMOVE/دکمه/wheel و
+WM_INPUT (وقتی RawInput ثبت شده) نگاشت می‌کند. force-feedback پذیرفته ولی رندر
+نمی‌شود؛ action-map/buffered تهی برمی‌گردند.

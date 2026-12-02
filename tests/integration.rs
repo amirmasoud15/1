@@ -598,3 +598,95 @@ fn pe32_dsound_buffer_via_iat() {
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(0), "DirectSound guest self-check failed (exit {:?})", rep.exit_code);
 }
+
+// ---- Stage 7: a real PE32 guest reads host-injected input through DirectInput8,
+// XInput and user32. The test attaches a live display and sets keyboard/mouse/
+// gamepad state host-side (exactly what the browser feeds), then the guest
+// verifies it via the real COM/IAT input path. ----
+#[test]
+fn pe32_input_dinput_xinput_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("dinput8.dll", &["DirectInput8Create"]),
+        ("xinput1_3.dll", &["XInputGetState"]),
+        ("user32.dll", &["GetAsyncKeyState", "GetCursorPos"]),
+        ("kernel32.dll", &["ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    let mut kind = Vec::new();
+    // DirectInput8Create(0, 0x0800, 0, out=0x7000, 0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x7000); d3d_push(&mut code, 0);
+    d3d_push(&mut code, 0x0800); d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites); kind.push(0);
+    // CreateDevice(GUID_SysKeyboard, out=0x7004, 0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x7004);
+    d3d_push(&mut code, 0); let guid_push = code.len() - 4;
+    d3d_com_call(&mut code, 0x7000, 3);
+    // SetCooperativeLevel(0, DISCL_BACKGROUND|NONEXCLUSIVE=0x0A)
+    d3d_push(&mut code, 0x0A); d3d_push(&mut code, 0); d3d_com_call(&mut code, 0x7004, 13);
+    // Acquire
+    d3d_com_call(&mut code, 0x7004, 7);
+    // GetDeviceState(256, 0x6000)
+    d3d_push(&mut code, 0x6000); d3d_push(&mut code, 256); d3d_com_call(&mut code, 0x7004, 9);
+    // check DIK_A (0x1E) pressed: mov al,[0x601E]; test al,0x80; jz fail
+    code.extend_from_slice(&[0xA0, 0x1E, 0x60, 0x00, 0x00]);
+    code.extend_from_slice(&[0xA8, 0x80]);
+    let jz1 = code.len() + 2; code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    // XInputGetState(0, 0x6100)
+    d3d_push(&mut code, 0x6100); d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites); kind.push(1);
+    // check A button (0x1000) in wButtons at [0x6104]
+    code.push(0xA1); code.extend_from_slice(&0x6104u32.to_le_bytes());
+    code.extend_from_slice(&[0x25, 0x00, 0x10, 0x00, 0x00]); // and eax,0x1000 (sets ZF if clear)
+    let jz2 = code.len() + 2; code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz fail
+    // GetAsyncKeyState('A'=0x41)
+    d3d_push(&mut code, 0x41); d3d_call_iat(&mut code, &mut sites); kind.push(2);
+    code.extend_from_slice(&[0x85, 0xC0]);                 // test eax,eax
+    let jz3 = code.len() + 2; code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    // GetCursorPos(0x6200); require x==100
+    d3d_push(&mut code, 0x6200); d3d_call_iat(&mut code, &mut sites); kind.push(3);
+    code.push(0xA1); code.extend_from_slice(&0x6200u32.to_le_bytes());
+    code.extend_from_slice(&[0x83, 0xF8, 0x64]);           // cmp eax,100
+    let jnz4 = code.len() + 2; code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne fail
+    // success
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites); kind.push(4);
+    let fail_off = code.len();
+    d3d_push(&mut code, 99); d3d_call_iat(&mut code, &mut sites); kind.push(5);
+
+    // GUID_SysKeyboard (16 bytes)
+    let guid: [u8; 16] = [0x61,0x2B,0x1D,0x6F, 0xA0,0xD5, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00];
+    let msg = guid.to_vec();
+
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat: Vec<u64> = pe0.imports.iter().map(|i| pe0.image_base + i.iat_rva as u64).collect();
+    for i in 0..sites.len() {
+        let s = sites[i];
+        let v = match kind[i] { 0=>iat[0], 1=>iat[1], 2=>iat[2], 3=>iat[2]+4, 4=>iat[3], _=>iat[3] };
+        code[s..s+4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    code[guid_push..guid_push+4].copy_from_slice(&base.to_le_bytes());
+    let fail_abs = 0x40_1000 + fail_off as u32;
+    for jz in [jz1, jz2, jz3] {
+        let n = 0x40_1000 + jz as u32 + 4;
+        code[jz..jz+4].copy_from_slice(&fail_abs.wrapping_sub(n).to_le_bytes());
+    }
+    let n = 0x40_1000 + jnz4 as u32 + 4;
+    code[jnz4..jnz4+4].copy_from_slice(&fail_abs.wrapping_sub(n).to_le_bytes());
+
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    // Attach a display and inject input host-side (the browser-fed path).
+    let disp = simorgh::display::new_shared();
+    {
+        let mut s = disp.lock().unwrap();
+        s.vk[0x41] = 0x80;              // 'A' pressed
+        s.pad_connected = true;
+        s.pad_buttons = 0x1000;         // gamepad A
+        s.mouse_x = 100; s.mouse_y = 50;
+    }
+    let rep = simorgh::run_pe_game(raw, disp, 2_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0), "input guest self-check failed (exit {:?})", rep.exit_code);
+}

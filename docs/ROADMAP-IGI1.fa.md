@@ -55,8 +55,8 @@ integration با IAT واقعی این را ثابت می‌کنند).
 | ۱ | **بارگذاری DLL** | ✅ v0.7 | `loader.rs`: PEهای DLL بار می‌شوند، exportها (نام/ordinal) resolve می‌شوند، reloc اعمال می‌شود، `DllMain` صدا زده می‌شود. تست end-to-end با DLL واقعی پاس. |
 | ۲ | **DirectDraw + Direct3D 7** | ✅ v0.10 | `DirectDrawCreateEx`/`IDirectDraw7` (surface/flip/palette) و `IDirect3D7`/`IDirect3DDevice7` (DrawPrimitive/state/texture/light) در `src/ddraw.rs`/`src/d3d7.rs`؛ اسلات‌های COM طبق ABI واقعی Wine. تستِ پذیرشِ PE32 از IAT/COM پاس. |
 | ۳ | **گرافیک میزبان** | ✅ v0.10 | رندر نرم‌افزاری روی فریم‌بافرِ نمایشگر زنده (گزینهٔ الف): تبدیل‌ها، z-buffer، رنگ رأس، بافت، نورپردازی. دموی `examples/d3d7demo.exe` مکعب چرخان + quad بافت‌دار را در ۳۲۰×۲۴۰ نشان می‌دهد. backend سریع‌تر (Vulkan) اختیاری/آینده. |
-| ۴ | **DirectSound** | 🟠 | `DirectSoundCreate`/`IDirectSoundBuffer` (Play/Stop/Lock). نگاشت به بک‌اند صوتی میزبان یا stubِ بی‌صدا برای رسیدن به gameplay. |
-| ۵ | **DirectInput** | 🟠 | `DirectInputCreate`/`IDirectInputDevice` برای ماوس/صفحه‌کلید/جوی‌استیک. نگاشت به ورودی نمایشگر زنده (همان مسیر user32). |
+| ۴ | **DirectSound** | ✅ v0.12 | `DirectSoundCreate`/`IDirectSoundBuffer8` (Play/Stop/Lock/GetCurrentPosition) روی میکسر نرم‌افزاری؛ XAudio2 و winmm هم پیاده. دموی ملودی ۸ نتی + WAV قابل پخش. |
+| ۵ | **DirectInput** | ✅ v0.13 | `DirectInput8Create`/`IDirectInputDevice8` برای کیبورد/ماوس/جوی‌استیک + XInput/RawInput. نگاشت به ورودی زندهٔ مرورگر (`/vk`/`/mouse`/`/pad`). دموی `inputdemo.exe`. |
 | ۶ | **JIT ۳۲-بیتی** | ✅ v0.8 | jit32 ≈۱۲۳۹ MIPS (~۶۴× مفسر)؛ x87/SSE در JIT و کش مقیاس‌پذیر هنوز جای رشد دارد. |
 | ۷ | **CRT/MSVCRT** | 🟡 | `msvcrt.dll`/`msvcr70.dll` — توابع CRT (malloc/printf/…) یا به‌صورت DLL مهمان یا thunk. |
 
@@ -92,11 +92,12 @@ IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر 
 - هر فاز یک آزمونِ end-to-end دارد (مثل selftestهای فعلی) تا پیشرفت
   **اندازه‌گیری‌شده** بماند، نه ادعا.
 
-**وضعیت فعلی:** فاز A، B، C، هستهٔ فاز E و بخشِ صدای فاز D کامل و تست‌شده
-(**۱۷۷ تست سبز، v0.12**). **GDI/DDraw/D3D7 ✅** (مرحلهٔ ۴ / فاز C)،
-**D3D9 نرم‌افزاری ✅** (مرحلهٔ ۵) و **صدای DirectSound/XAudio2/winmm ✅**
-(مرحلهٔ ۶ / فاز D) — تصویر و صدای واقعیِ IGI محقق شد (دموی مکعب چرخان +
-quad بافت‌دار، و ملودیِ ۸ نتی با میکسر نرم‌افزاری). گام بعدیِ اختصاصیِ IGI:
-**ورودی** (فاز D: DirectInput)؛ و در نقشهٔ عمومیِ ۱۰ مرحله‌ای گام بعد
-**ورودی** (مرحلهٔ ۷) است. برای اجرای خودِ IGI هنوز به **exe قانونیِ بدون DRM**
+**وضعیت فعلی:** فاز A، B، C، هستهٔ فاز E و **فاز D کامل** (صدا + ورودی)
+تست‌شده (**۱۸۳ تست سبز، v0.13**). **GDI/DDraw/D3D7 ✅** (مرحلهٔ ۴ / فاز C)،
+**D3D9 نرم‌افزاری ✅** (مرحلهٔ ۵)، **صدای DirectSound/XAudio2/winmm ✅**
+(مرحلهٔ ۶ / فاز D) و **ورودیِ DirectInput8/XInput/ماوس/گیم‌پد ✅** (مرحلهٔ ۷ / فاز D)
+— تصویر، صدا و ورودیِ واقعیِ IGI محقق شد (دموی مکعب چرخان، ملودیِ ۸ نتی، و
+دموی ورودی با کیبورد/ماوس/گیم‌پد). گام بعدیِ اختصاصیِ IGI: **Bink/ویدیو** و
+**گستردگی Win32**؛ و در نقشهٔ عمومیِ ۱۰ مرحله‌ای گام بعد **گستردگی Win32**
+(مرحلهٔ ۸) است. برای اجرای خودِ IGI هنوز به **exe قانونیِ بدون DRM**
 که کاربر فراهم کند نیاز است.

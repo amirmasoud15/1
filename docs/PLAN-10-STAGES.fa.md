@@ -131,10 +131,33 @@ RMS/zero-crossing). **۶ تست واحدِ audio** + ۱ تستِ پذیرشِ س
 پردازش نمی‌شوند (mix خشک)؛ کدک‌های ADPCM/WMA دیکد نمی‌شوند (فقط PCM).
 WASAPI/IAudioClient هنوز پیاده نیست.
 
-### ۷) ورودی ⬜
-`DirectInput8`/`IDirectInputDevice8`، `XInputGetState/SetState`،
-`RawInput`، ماوس/صفحه‌کلید/جوی‌استیک → ورودی میزبان (همان مسیر user32).
-*معیار:* یک بازی منو را با کیبورد/ماوس/گیم‌پد navigate کند.
+### ۷) ورودی ✅ (v0.13.0)
+`DirectInput8`/`IDirectInputDevice8` (کیبورد/ماوس/جوی‌استیک)،
+`XInputGetState/SetState/GetCapabilities/Enable`، `RawInput`، و user32 کامل‌تر
+(GetKeyState/GetKeyboardState/GetCursorPos/SetCursorPos/ClipCursor/MapVirtualKey/
+capture) → ورودی میزبان از نمایشگر زنده.
+*معیار:* یک بازی منو را با کیبورد/ماوس/گیم‌پد navigate کند + تست وضعیت دکمه/محور.
+**انجام شد:** ماژولِ تازه `src/input.rs` (~۶۰۰ خط). نمایشگر زنده حالا کدِ خامِ
+کلید ویندوز (`/vk`)، موقعیت/دکمه/اسکرول ماوس (`/mouse`/`/wheel`) و گیم‌پدِ
+standard-mapping (`/pad`) را می‌فرستد؛ `input::refresh` آن‌ها را به `Cpu::input`
+snapshot می‌کند و همهٔ APIها همان را می‌خوانند (پس تستِ headless دقیقاً همان
+مسیر را می‌راند). مسیرِ COMِ جداگانه `COMI_BASE=6000` گامِ ۱۰۰ (`ComObj.kind=30+kind`)؛
+اسلات‌ها/nargs دقیقاً از `dinput.h`/`xinput.h` Wine. جدولِ VK→DIK، حالتِ کیبوردِ
+۲۵۶-بایتی، دلتای ماوس، DIJOYSTATE از گیم‌پد، و fallback کیبورد→گیم‌پد برای XInput.
+پنجره: پیام‌های کامل WM_KEYDOWN/UP/CHAR/SYSKEY، ماوس (move/buttons/wheel) و
+WM_INPUT وقتی RawInput ثبت شده باشد.
+**اثباتِ پذیرش:** تستِ سراسریِ `pe32_input_dinput_xinput_via_iat` یک PE32 واقعی
+را با نمایشگرِ پیوسته و ورودیِ تزریق‌شده از سمت میزبان می‌راند؛ مهمان از
+DirectInput8 (GetDeviceState کیبورد)، XInputGetState (دکمه/محور)، GetAsyncKeyState
+و GetCursorPos همان ورودی را می‌خواند و خودآزمایی می‌کند. دموی زندهٔ
+`examples/inputdemo.exe` (سازنده `tools/gen_inputdemo.rs`): مربعِ سبز با
+WASD/جهت‌نما و استیکِ چپِ گیم‌پد حرکت می‌کند، نشانگرِ قرمز ماوس را دنبال می‌کند و
+بلوکِ زرد با دکمهٔ A روشن می‌شود (~۵۷ FPS؛ تصویر `examples/inputdemo_frame.png`).
+**۵ تست واحدِ input** + ۱ تستِ پذیرشِ سراسری. مجموع **۱۸۳ تست سبز**
+(۱۵۳ واحد + ۱۶ integration + ۱۴ selftest). بنچمارک بدون پس‌رفت (JIT دست‌نخورده):
+jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۹۰ MIPS با صفر fallback.
+**محدودیتِ صادقانه:** افکت‌های force-feedback پذیرفته ولی رندر نمی‌شوند؛
+action-map و دادهٔ bufferedِ DirectInput تهی برمی‌گردند؛ یک پدِ XInput.
 
 ### ۸) گستردگی Win32 ⬜
 رجیستری (`RegOpenKeyEx/RegQueryValueEx`)، COM پایه (`CoInitialize/
@@ -155,7 +178,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0) و ۶ ✅ (v0.12.0) انجام شدند؛ مرحلهٔ ۷ (ورودی) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0)، ۶ ✅ (v0.12.0) و ۷ ✅ (v0.13.0) انجام شدند؛ مرحلهٔ ۸ (گستردگی Win32) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

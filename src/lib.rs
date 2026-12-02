@@ -30,6 +30,7 @@ pub mod ddraw;
 pub mod d3d7;
 pub mod d3d9;
 pub mod audio;
+pub mod input;
 pub mod cpu;
 pub mod pe;
 pub mod loader;

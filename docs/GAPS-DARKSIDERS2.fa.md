@@ -243,17 +243,19 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   SetCurrentPosition/Lock`، `IXAudio2/CreateSourceVoice/SubmitSourceBuffer/Start/GetState`.
   افکت‌ها و DirectSound3D هنوز پردازش نمی‌شوند. تلاشِ باقی‌مانده: متوسط.
 
-### ز) ورودی — 🟠 مهم
+### ز) ورودی — ✅ انجام شد (v0.13)
 
-- [ ] 🟠 **DirectInput8**: `DirectInput8Create`, `IDirectInputDevice8` برای
-  کیبورد/ماوس/گیم‌پد (`GetDeviceState/SetDataFormat/Acquire/Poll`). تلاش: متوسط.
-- [ ] 🟠 **XInput**: `XInputGetState/XInputSetState` برای کنترلر Xbox 360.
-  تلاش: کم تا متوسط.
-- [ ] 🟡 **Raw Input و ماوس**: `RegisterRawInputDevices/GetRawInputData`,
-  `GetCursorPos/SetCursorPos/ShowCursor/ClipCursor`, `GetKeyboardState`.
-  تلاش: کم.
-- [ ] 🟡 **نگاشت ورودی مرورگر→مهمان**: نمایشگر فعلی فقط ۶ کلید دارد؛ باید
-  ماوس، کلیک، اسکرول و گیم‌پد به لایهٔ ورودی وصل شوند. تلاش: متوسط.
+- [x] ✅ **DirectInput8**: `DirectInput8Create`, `IDirectInputDevice8` برای
+  کیبورد/ماوس/جوی‌استیک (`GetDeviceState/SetDataFormat/Acquire/Poll/GetCapabilities`).
+- [x] ✅ **XInput**: `XInputGetState/SetState/GetCapabilities/Enable` با fallback
+  کیبورد→گیم‌پد (WASD استیک، جهت‌نما dpad، Space=A، Enter=Start).
+- [x] ✅ **Raw Input و ماوس**: `RegisterRawInputDevices/GetRawInputData`,
+  `GetCursorPos/SetCursorPos/ClipCursor/GetKeyboardState/GetKeyState/MapVirtualKey/capture`.
+- [x] ✅ **نگاشت ورودی مرورگر→مهمان**: نمایشگر کدِ خام کلید (`/vk`)، ماوس
+  (`/mouse`/`/wheel`) و گیم‌پد standard-mapping (`/pad`) را می‌فرستد؛ همه به
+  `Cpu::input` snapshot و سپس همهٔ APIها وصل‌اند.
+- [ ] 🟡 **باقی‌مانده**: افکت‌های force-feedback (پذیرفته ولی رندر نمی‌شوند)،
+  action-map و دادهٔ buffered (تهی)، چند پدِ همزمان. تلاش: متوسط.
 
 ### ح) ویدیو — Bink — 🟡 متوسط
 

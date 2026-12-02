@@ -127,6 +127,7 @@ pub struct Cpu {
     /// Graphics subsystem (GDI / DirectDraw / D3D7) — stage 4.
     pub gfx: crate::gdi::Gfx,
     pub audio: crate::audio::Audio,
+    pub input: crate::input::Input,
     /// Host-side name of the main executable (GetModuleFileName).
     pub exe_path: String,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
@@ -153,6 +154,7 @@ impl Cpu {
             modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
             gfx: crate::gdi::Gfx::new(),
             audio: crate::audio::Audio::new(),
+            input: crate::input::Input::new(),
             next_stub: win32::STUB_BASE, exe_path: String::from("app.exe"), cur_rex: 0,
         }
     }

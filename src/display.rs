@@ -37,6 +37,15 @@ pub struct DisplayShared {
     pub audio_clock: u64,     // total master frames produced
     pub audio_base: u64,      // clock value of pcm[0] (ring trim)
     pub audio_voices: u32,
+    // ---- stage 7 input (browser-fed) ----
+    pub vk: [u8; 256],        // async key state, high bit = pressed
+    pub mouse_x: i32, pub mouse_y: i32,
+    pub mouse_buttons: u32,   // 1 left, 2 right, 4 middle
+    pub wheel: i32,           // accumulated wheel delta
+    pub pad_buttons: u32, pub pad_lt: u32, pub pad_rt: u32,
+    pub pad_lx: i32, pub pad_ly: i32, pub pad_rx: i32, pub pad_ry: i32,
+    pub pad_connected: bool,
+    pub input_seq: u64,       // bumped on every input event (edge detection)
 }
 
 impl DisplayShared {
@@ -46,6 +55,9 @@ impl DisplayShared {
             running: true, first_present: None, last_present: Instant::now(),
             started: Instant::now(),
             pcm: Vec::new(), audio_rate: 44100, audio_clock: 0, audio_base: 0, audio_voices: 0,
+            vk: [0; 256], mouse_x: 0, mouse_y: 0, mouse_buttons: 0, wheel: 0,
+            pad_buttons: 0, pad_lt: 0, pad_rt: 0, pad_lx: 0, pad_ly: 0, pad_rx: 0, pad_ry: 0,
+            pad_connected: false, input_seq: 0,
         }
     }
     pub fn init(&mut self, w: u32, h: u32) {
@@ -89,7 +101,7 @@ const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
 <h1>سیمرغ — Simorgh Live Display</h1>
 <canvas id="c" width="320" height="240"></canvas>
 <div id="hud">connecting…</div>
-<div class="hint">Arrow keys / WASD to move · Space · Esc</div>
+<div class="hint">Keyboard · Mouse (move/click/wheel) · Gamepad — all live</div>
 <button id="snd" style="font-size:14px;padding:6px 14px;background:#313244;color:#cdd6f4;border:1px solid #45475a;border-radius:6px;cursor:pointer">🔊 enable sound</button>
 <script>
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
@@ -110,10 +122,24 @@ async function stats(){
  }catch(e){}
  setTimeout(stats,400);
 }
-const KEYMAP={ArrowLeft:1,ArrowRight:2,ArrowUp:4,ArrowDown:8,a:1,d:2,w:4,s:8,' ':16,Escape:32};
-function send(code,down){fetch('/key',{method:'POST',body:code+','+(down?1:0)});}
-addEventListener('keydown',e=>{const c=KEYMAP[e.key];if(c){send(c,1);e.preventDefault();}});
-addEventListener('keyup',e=>{const c=KEYMAP[e.key];if(c){send(c,0);e.preventDefault();}});
+function sendVK(vk,down){fetch('/vk',{method:'POST',body:vk+','+(down?1:0)});}
+addEventListener('keydown',e=>{sendVK(e.keyCode,1);if([32,37,38,39,40].indexOf(e.keyCode)>=0)e.preventDefault();});
+addEventListener('keyup',e=>{sendVK(e.keyCode,0);});
+function mpos(e){const r=cv.getBoundingClientRect();return[Math.round((e.clientX-r.left)/r.width*W),Math.round((e.clientY-r.top)/r.height*H)];}
+let mbtn=0;
+cv.addEventListener('mousemove',e=>{const p=mpos(e);fetch('/mouse',{method:'POST',body:p[0]+','+p[1]+','+mbtn});});
+cv.addEventListener('mousedown',e=>{mbtn|=(1<<e.button);const p=mpos(e);fetch('/mouse',{method:'POST',body:p[0]+','+p[1]+','+mbtn});e.preventDefault();});
+addEventListener('mouseup',e=>{mbtn&=~(1<<e.button);});
+cv.addEventListener('wheel',e=>{fetch('/wheel',{method:'POST',body:(e.deltaY<0?120:-120)});e.preventDefault();},{passive:false});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+function pollPad(){const gps=navigator.getGamepads?navigator.getGamepads():[];for(const g of gps){if(!g)continue;
+ let b=0;const M=[[0,0x1000],[1,0x2000],[2,0x4000],[3,0x8000],[4,0x100],[5,0x200],[8,0x20],[9,0x10],[10,0x40],[11,0x80],[12,1],[13,2],[14,4],[15,8]];
+ for(const mm of M){if(g.buttons[mm[0]]&&g.buttons[mm[0]].pressed)b|=mm[1];}
+ const lt=Math.round((g.buttons[6]?g.buttons[6].value:0)*255),rt=Math.round((g.buttons[7]?g.buttons[7].value:0)*255);
+ const ax=i=>Math.round((g.axes[i]||0)*32767);
+ fetch('/pad',{method:'POST',body:[b,lt,rt,ax(0),-ax(1),ax(2),-ax(3)].join(',')});break;}
+ setTimeout(pollPad,100);}
+pollPad();
 let AC=null,sndCursor=0,nextT=0,sndOn=false;
 document.getElementById('snd').addEventListener('click',async function(){
  if(sndOn)return; sndOn=true; this.textContent='🔊 sound on';
@@ -246,6 +272,56 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             let _ = stream.write_all(&body);
             let _ = stream.flush();
             return;
+        }
+        ("POST", "/vk") => {
+            // body: "vk,down" — raw Windows virtual-key code
+            if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                let mut it = body.trim().split(',');
+                let vk: usize = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let down: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let mut s = shared.lock().unwrap();
+                if vk < 256 {
+                    if down != 0 { s.vk[vk] |= 0x80; } else { s.vk[vk] &= 0x7F; }
+                    // keep the legacy 6-bit mask in sync for SimorghGetKeys/Pong
+                    let bit = match vk { 0x25=>1,0x27=>2,0x26=>4,0x28=>8,0x20=>16,0x1B=>32,_=>0 };
+                    if bit != 0 { if down != 0 { s.keys |= bit; } else { s.keys &= !bit; } }
+                    s.input_seq += 1;
+                }
+            }
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+        ("POST", "/mouse") => {
+            // body: "x,y,buttons"
+            if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                let mut it = body.trim().split(',');
+                let x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let b: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut s = shared.lock().unwrap();
+                s.mouse_x = x; s.mouse_y = y; s.mouse_buttons = b; s.input_seq += 1;
+            }
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+        ("POST", "/wheel") => {
+            if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                let d: i32 = body.trim().parse().unwrap_or(0);
+                let mut s = shared.lock().unwrap();
+                s.wheel += d; s.input_seq += 1;
+            }
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+        ("POST", "/pad") => {
+            // body: "buttons,lt,rt,lx,ly,rx,ry"
+            if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                let v: Vec<i32> = body.trim().split(',').map(|x| x.parse().unwrap_or(0)).collect();
+                if v.len() >= 7 {
+                    let mut s = shared.lock().unwrap();
+                    s.pad_buttons = v[0] as u32; s.pad_lt = v[1] as u32; s.pad_rt = v[2] as u32;
+                    s.pad_lx = v[3]; s.pad_ly = v[4]; s.pad_rx = v[5]; s.pad_ry = v[6];
+                    s.pad_connected = true; s.input_seq += 1;
+                }
+            }
+            ("200 OK", "text/plain", b"ok".to_vec())
         }
         ("POST", "/key") => {
             // body: "code,down"

@@ -58,6 +58,7 @@ pub struct Gfx {
     pub shaders9: HashMap<u64, Vec<u32>>,
     pub com9_ready: bool,
     pub coma_ready: bool,
+    pub comi_ready: bool,
 }
 
 impl Gfx {
@@ -69,7 +70,7 @@ impl Gfx {
             mode_w: 640, mode_h: 480, mode_bpp: 32,
             coop_hwnd: 0, coop_flags: 0, com_ready: false,
             devices9: HashMap::new(), vb9: HashMap::new(), ib9: HashMap::new(),
-            shaders9: HashMap::new(), com9_ready: false, coma_ready: false,
+            shaders9: HashMap::new(), com9_ready: false, coma_ready: false, comi_ready: false,
         }
     }
 }
