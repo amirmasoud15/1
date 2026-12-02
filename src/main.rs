@@ -251,7 +251,7 @@ fn cmd_doctor() -> ExitCode {
     }
     println!("  host cores:     {} (rasterizer workers; SIMORGH_THREADS overrides)", simorgh::parallel::workers());
     println!("  Win32 thunks:   374 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version)");
-    println!("  subsystems:     GDI · DirectDraw/D3D7 · D3D9 (software) · DirectSound/XAudio2/winmm");
+    println!("  subsystems:     GDI · DirectDraw/D3D7 · D3D9 (software) · DirectSound/XAudio2/winmm/WASAPI");
     println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH");
     println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay-import · .rsrc resources");
     println!("  acceleration:   block JIT (x64+x86+SSE) with hot-block cache eviction");

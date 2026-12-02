@@ -466,6 +466,174 @@ pub fn seh_rsrc_fixture() -> (Vec<u8>, u64, u64, u64) {
     (f.raw, va(tlsval_off), va(cbreason_off), va(tick_off))
 }
 
+// ---------------------------------------------------------------------------
+// Stage-11 acceptance fixture: a PE32 guest that renders a 440 Hz tone through
+// WASAPI (CoCreateInstance(MMDeviceEnumerator) -> GetDefaultAudioEndpoint ->
+// Activate(IAudioClient) -> Initialize -> GetService(IAudioRenderClient) ->
+// Start -> GetBuffer/ReleaseBuffer -> Stop), then prints "WASAPI OK".
+// ---------------------------------------------------------------------------
+pub fn wasapi_fixture() -> Vec<u8> {
+    fn push(c: &mut Vec<u8>, v: u32) { c.push(0x68); c.extend_from_slice(&v.to_le_bytes()); }
+    fn pushmem(c: &mut Vec<u8>, a: u32) { c.push(0xFF); c.push(0x35); c.extend_from_slice(&a.to_le_bytes()); }
+    fn call_iat(c: &mut Vec<u8>, sites: &mut Vec<usize>) { c.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); sites.push(c.len() - 4); }
+    fn com_call(c: &mut Vec<u8>, obj: u32, method: u32) {
+        pushmem(c, obj);
+        c.push(0xA1); c.extend_from_slice(&obj.to_le_bytes());
+        c.extend_from_slice(&[0x8B, 0x00]);
+        let off = method * 4;
+        if off < 128 { c.extend_from_slice(&[0xFF, 0x50, off as u8]); }
+        else { c.extend_from_slice(&[0xFF, 0x90]); c.extend_from_slice(&off.to_le_bytes()); }
+    }
+    fn mov_mem_eax(c: &mut Vec<u8>, a: u32) { c.push(0xA3); c.extend_from_slice(&a.to_le_bytes()); }
+    fn mov_eax_mem(c: &mut Vec<u8>, a: u32) { c.push(0xA1); c.extend_from_slice(&a.to_le_bytes()); }
+    fn mov_eax_imm(c: &mut Vec<u8>, v: u32) { c.push(0xB8); c.extend_from_slice(&v.to_le_bytes()); }
+    fn mov_ecx_imm(c: &mut Vec<u8>, v: u32) { c.push(0xB9); c.extend_from_slice(&v.to_le_bytes()); }
+    fn mov_edi_imm(c: &mut Vec<u8>, v: u32) { c.push(0xBF); c.extend_from_slice(&v.to_le_bytes()); }
+    fn mov_esi_imm(c: &mut Vec<u8>, v: u32) { c.push(0xBE); c.extend_from_slice(&v.to_le_bytes()); }
+    let _ = mov_mem_eax; let _ = mov_eax_imm; let _ = mov_edi_imm;
+
+    let imports: &[(&str, &[&str])] = &[
+        ("ole32.dll", &["CoCreateInstance"]),
+        ("kernel32.dll", &["GetStdHandle", "WriteFile", "ExitProcess"]),
+    ];
+    // site kinds: 0 CoCreateInstance, 1 GetStdHandle, 2 WriteFile, 3 ExitProcess
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    let mut kind = Vec::new();
+    // data-blob offsets (patched into absolute guest addresses after build)
+    let mut patch: Vec<(usize, &'static str)> = Vec::new(); // (code offset, data label)
+
+    // CoCreateInstance(&clsid, 0, CLSCTX_INPROC=1, &iid_enum, &enum_ptr)
+    patch.push((code.len() + 1, "enum_ptr")); push(&mut code, 0);
+    patch.push((code.len() + 1, "iid_enum")); push(&mut code, 0);
+    push(&mut code, 1); push(&mut code, 0);
+    patch.push((code.len() + 1, "clsid")); push(&mut code, 0);
+    call_iat(&mut code, &mut sites); kind.push(0);
+    // enum->GetDefaultAudioEndpoint(0, 0, &dev_ptr)
+    patch.push((code.len() + 1, "dev_ptr")); push(&mut code, 0);
+    push(&mut code, 0); push(&mut code, 0);
+    // com_call needs the enum_ptr address; patch the pushmem + mov eax,[obj]
+    let enum_obj_site = code.len();
+    com_call(&mut code, 0, 4);
+    patch.push((enum_obj_site + 2, "enum_ptr"));
+    patch.push((enum_obj_site + 7, "enum_ptr"));
+    // dev->Activate(&iid_acl, 1, 0, &client_ptr)
+    patch.push((code.len() + 1, "client_ptr")); push(&mut code, 0);
+    push(&mut code, 0); push(&mut code, 1);
+    patch.push((code.len() + 1, "iid_acl")); push(&mut code, 0);
+    let dev_obj_site = code.len();
+    com_call(&mut code, 0, 3);
+    patch.push((dev_obj_site + 2, "dev_ptr"));
+    patch.push((dev_obj_site + 7, "dev_ptr"));
+    // client->Initialize(0,0, dur=1_000_000, 0, &wfx, 0)  [8 dword args]
+    push(&mut code, 0); // sessionGuid
+    patch.push((code.len() + 1, "wfx")); push(&mut code, 0); // pFormat
+    push(&mut code, 0); push(&mut code, 0); // periodicity lo/hi
+    push(&mut code, 0); push(&mut code, 1_000_000); // duration lo/hi
+    push(&mut code, 0); push(&mut code, 0); // flags, share
+    let cli_obj_site = code.len();
+    com_call(&mut code, 0, 3);
+    patch.push((cli_obj_site + 2, "client_ptr"));
+    patch.push((cli_obj_site + 7, "client_ptr"));
+    // client->GetBufferSize(&bufsz)
+    patch.push((code.len() + 1, "bufsz")); push(&mut code, 0);
+    let cli2 = code.len(); com_call(&mut code, 0, 4);
+    patch.push((cli2 + 2, "client_ptr")); patch.push((cli2 + 7, "client_ptr"));
+    // client->GetService(&iid_render, &render_ptr)
+    patch.push((code.len() + 1, "render_ptr")); push(&mut code, 0);
+    patch.push((code.len() + 1, "iid_render")); push(&mut code, 0);
+    let cli3 = code.len(); com_call(&mut code, 0, 14);
+    patch.push((cli3 + 2, "client_ptr")); patch.push((cli3 + 7, "client_ptr"));
+    // client->Start()
+    let cli4 = code.len(); com_call(&mut code, 0, 10);
+    patch.push((cli4 + 2, "client_ptr")); patch.push((cli4 + 7, "client_ptr"));
+    // render->GetBuffer(441, &data_ptr)
+    patch.push((code.len() + 1, "data_ptr")); push(&mut code, 0);
+    push(&mut code, 441);
+    let rc_site = code.len(); com_call(&mut code, 0, 3);
+    patch.push((rc_site + 2, "render_ptr")); patch.push((rc_site + 7, "render_ptr"));
+    // copy sine table: esi=&sine, edi=[data_ptr], ecx=441 dwords; rep movsd
+    patch.push((code.len() + 1, "sine")); mov_esi_imm(&mut code, 0);
+    mov_eax_mem(&mut code, 0); let dp_site = code.len() - 4; patch.push((dp_site, "data_ptr"));
+    code.extend_from_slice(&[0x89, 0xC7]); // mov edi,eax
+    mov_ecx_imm(&mut code, 441);
+    code.extend_from_slice(&[0xF3, 0xA5]); // rep movsd
+    // render->ReleaseBuffer(441, 0)
+    push(&mut code, 0); push(&mut code, 441);
+    let rc2 = code.len(); com_call(&mut code, 0, 4);
+    patch.push((rc2 + 2, "render_ptr")); patch.push((rc2 + 7, "render_ptr"));
+    // client->Stop()
+    let cli5 = code.len(); com_call(&mut code, 0, 11);
+    patch.push((cli5 + 2, "client_ptr")); patch.push((cli5 + 7, "client_ptr"));
+    // WriteFile(GetStdHandle(-11), msg, 10, &written, 0)
+    push(&mut code, 0);
+    patch.push((code.len() + 1, "written")); push(&mut code, 0);
+    push(&mut code, 10);
+    patch.push((code.len() + 1, "msg")); push(&mut code, 0);
+    push(&mut code, 0xFFFF_FFF5); // -11
+    call_iat(&mut code, &mut sites); kind.push(1); // GetStdHandle
+    code.push(0x50); // push eax (handle)
+    call_iat(&mut code, &mut sites); kind.push(2); // WriteFile
+    // ExitProcess(0)
+    push(&mut code, 0); call_iat(&mut code, &mut sites); kind.push(3);
+
+    // ---- data blob ----
+    let mut msg = Vec::new();
+    let mut offs: Vec<(&'static str, usize)> = Vec::new();
+    fn put(msg: &mut Vec<u8>, offs: &mut Vec<(&'static str, usize)>, label: &'static str, bytes: &[u8]) {
+        offs.push((label, msg.len()));
+        msg.extend_from_slice(bytes);
+    }
+    fn guid_bytes(d1: u32) -> Vec<u8> { let mut v = d1.to_le_bytes().to_vec(); v.extend_from_slice(&[0u8; 12]); v }
+    let mut wfx = vec![0u8; 18];
+    wfx[0..2].copy_from_slice(&1u16.to_le_bytes());
+    wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
+    wfx[4..8].copy_from_slice(&44100u32.to_le_bytes());
+    wfx[8..12].copy_from_slice(&(44100u32 * 4).to_le_bytes());
+    wfx[12..14].copy_from_slice(&4u16.to_le_bytes());
+    wfx[14..16].copy_from_slice(&16u16.to_le_bytes());
+    put(&mut msg, &mut offs, "wfx", &wfx);
+    put(&mut msg, &mut offs, "clsid", &guid_bytes(0xBCDE_0395));
+    put(&mut msg, &mut offs, "iid_enum", &guid_bytes(0xA956_64D2));
+    put(&mut msg, &mut offs, "iid_acl", &guid_bytes(0x1CB9_AD4C));
+    put(&mut msg, &mut offs, "iid_render", &guid_bytes(0xF294_ACFC));
+    put(&mut msg, &mut offs, "enum_ptr", &[0u8; 4]);
+    put(&mut msg, &mut offs, "dev_ptr", &[0u8; 4]);
+    put(&mut msg, &mut offs, "client_ptr", &[0u8; 4]);
+    put(&mut msg, &mut offs, "render_ptr", &[0u8; 4]);
+    put(&mut msg, &mut offs, "data_ptr", &[0u8; 4]);
+    put(&mut msg, &mut offs, "bufsz", &[0u8; 4]);
+    put(&mut msg, &mut offs, "written", &[0u8; 4]);
+    // 441 frames of 440 Hz sine, stereo 16-bit
+    let mut sine = Vec::new();
+    for i in 0..441u32 {
+        let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 44100.0).sin() * 12000.0) as i16;
+        let u = s as u16 as u32;
+        sine.extend_from_slice(&(u | (u << 16)).to_le_bytes());
+    }
+    put(&mut msg, &mut offs, "sine", &sine);
+    put(&mut msg, &mut offs, "msg", b"WASAPI OK\n");
+
+    // ---- patch ----
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = crate::pe::PeFile::parse(raw0).unwrap();
+    let iat: Vec<u64> = pe0.imports.iter().map(|i| pe0.image_base + i.iat_rva as u64).collect();
+    for i in 0..sites.len() {
+        let v = match kind[i] { 0 => iat[0], 1 => iat[1], 2 => iat[1] + 4, _ => iat[1] + 8 };
+        code[sites[i]..sites[i] + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    let addr = |label: &str| -> u32 {
+        let o = offs.iter().find(|(l, _)| *l == label).unwrap().1;
+        base + o as u32
+    };
+    for (off, label) in &patch {
+        code[*off..*off + 4].copy_from_slice(&addr(label).to_le_bytes());
+    }
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    raw
+}
+
 // ---- test 15: x64 SEH + resources + TLS + delay-load end-to-end ----
 fn seh_rsrc() -> (bool, String) {
     let (raw, tlsval, cbreason, tick) = seh_rsrc_fixture();
@@ -1169,6 +1337,39 @@ fn dll_dynamic_load() -> (bool, String) {
     }
 }
 
+// ---- test 16: WASAPI render path end-to-end (stage 11) ----
+fn wasapi() -> (bool, String) {
+    let raw = wasapi_fixture();
+    let pe = match crate::pe::PeFile::parse(raw) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 32;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = "wasapidemo.exe".into();
+    cpu.register_exe_module("wasapidemo.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(crate::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = crate::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 5_000_000;
+    cpu.init_process(pe.image_base);
+    if let Err(e) = cpu.run() {
+        return (false, format!("{} rip={:#x} steps={} out={:?}", e, cpu.rip, cpu.steps,
+            String::from_utf8_lossy(&cpu.output)));
+    }
+    let out = String::from_utf8_lossy(&cpu.output).to_string();
+    let written: u64 = cpu.audio.wasapi.values().map(|s| s.written).sum();
+    let segs: usize = cpu.audio.voices.values().map(|v| v.segs.len()).sum();
+    let ok = cpu.exit_code == Some(0) && unres.is_empty()
+        && out.contains("WASAPI OK") && written >= 441 && segs >= 1;
+    if ok {
+        (true, format!("WASAPI MMDeviceEnumerator->IAudioClient->IAudioRenderClient, {} frames released", written))
+    } else {
+        (false, format!("exit={:?} out={:?} written={} segs={} unres={:?}", cpu.exit_code, out, written, segs, unres))
+    }
+}
+
 pub fn run_all() -> Vec<TestResult> {
     let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
         ("arith", arith),
@@ -1186,6 +1387,7 @@ pub fn run_all() -> Vec<TestResult> {
         ("window_loop", window_loop),
         ("dll_dynamic_load", dll_dynamic_load),
         ("seh_rsrc", seh_rsrc),
+        ("wasapi", wasapi),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();
@@ -1202,5 +1404,12 @@ mod tests {
         let (ok, detail) = super::seh_rsrc();
         if !ok { eprintln!("SEH_RSRC_DETAIL: {}", detail); }
         assert!(ok, "seh_rsrc failed");
+    }
+
+    #[test]
+    fn wasapi_acceptance() {
+        let (ok, detail) = super::wasapi();
+        if !ok { eprintln!("WASAPI_DETAIL: {}", detail); }
+        assert!(ok, "wasapi selftest failed");
     }
 }

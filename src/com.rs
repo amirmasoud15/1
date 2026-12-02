@@ -37,6 +37,7 @@ const CLSID_DIRECTSOUND: u32 = 0x47D4_D946;
 const CLSID_DIRECTSOUND8: u32 = 0x3901_CC3F;
 const CLSID_DIRECTINPUT8: u32 = 0x25E6_09E4;
 const CLSID_DIRECT3D9: u32 = 0x81BD_CBCA; // IID_IDirect3D9 reused as a convenience
+const CLSID_MMDEVENUM: u32 = 0xBCDE_0395; // CLSID_MMDeviceEnumerator (WASAPI)
 
 fn method_count_c(kind: u32) -> u32 {
     match kind { K_MALLOC => 9, _ => 3 }
@@ -138,6 +139,7 @@ fn cocreate(cpu: &mut Cpu) -> u64 {
         CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::audio::make_coma(cpu, crate::audio::K_DS8, 0),
         CLSID_DIRECTINPUT8 => crate::input::make_comi(cpu, crate::input::K_DI8, 0),
         CLSID_DIRECT3D9 => crate::d3d9::make_com9(cpu, crate::d3d9::K9_D3D9, 0),
+        CLSID_MMDEVENUM => crate::audio::wasapi_enumerator(cpu),
         _ => { cpu.last_error = 0; return REGDB_E_CLASSNOTREG; }
     };
     wptr(cpu, out, obj);
@@ -206,6 +208,7 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                 "directdraw" | "directdraw.7" => CLSID_DIRECTDRAW,
                 "directsound" | "directsound.8" => CLSID_DIRECTSOUND8,
                 "directinput8" => CLSID_DIRECTINPUT8,
+                "mmdeviceenumerator" | "wasapi" => CLSID_MMDEVENUM,
                 _ => return REGDB_E_CLASSNOTREG,
             };
             if out != 0 {
@@ -222,6 +225,7 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                 CLSID_DIRECTDRAW | CLSID_DIRECTDRAW7 => "DirectDraw",
                 CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => "DirectSound",
                 CLSID_DIRECTINPUT8 => "DirectInput8",
+                CLSID_MMDEVENUM => "MMDeviceEnumerator",
                 _ => return REGDB_E_CLASSNOTREG,
             };
             if out != 0 {

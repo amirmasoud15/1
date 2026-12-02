@@ -1,6 +1,7 @@
-//! Software audio subsystem (stage 6): DirectSound8, XAudio2 (2.7) and winmm
-//! waveOut/PlaySound, all mixed by a host-side software mixer into 16-bit
-//! stereo PCM at 44.1 kHz.
+//! Software audio subsystem (stages 6 + 11): DirectSound8, XAudio2 (2.7), winmm
+//! waveOut/PlaySound and WASAPI (IMMDeviceEnumerator/IAudioClient/render+capture),
+//! all mixed by a host-side software mixer into 16-bit stereo PCM at 44.1 kHz.
+//! The mixer reads 8/16/24/32-bit integer and 32-bit float guest samples.
 //!
 //! Guest PCM lives in guest memory (a DirectSound buffer is a real guest
 //! allocation that `Lock` exposes; XAudio2/waveOut reference guest buffers),
@@ -14,7 +15,9 @@
 //! `dsound.h` / `xaudio2.idl` / `mmsystem.h`.
 //!
 //! Honest limits: XAudio2 effects/submix routing and DirectSound3D are accepted
-//! but not processed (dry mix); ADPCM/WMA codecs are not decoded (PCM only).
+//! but not processed (dry mix); ADPCM/WMA codecs are not decoded (PCM/float only).
+//! WASAPI exclusive mode and event-driven pacing are modeled as shared-mode;
+//! ReleaseBuffer drives the software engine by the released period.
 
 use crate::cpu::Cpu;
 use crate::ddraw::{ComObj, wptr};
@@ -25,6 +28,9 @@ use std::time::Instant;
 
 pub const COMA_BASE: u32 = 5000;
 pub const COMA_STRIDE: u32 = 100;
+/// WASAPI uses a dedicated thunk-id window (kinds 7..13 would overflow the
+/// 700-wide COMA window into the input/COM ranges). Local kind = kind - 7.
+pub const COMW_BASE: u32 = 6400;
 pub const K_DS8: u32 = 0;
 pub const K_DSB: u32 = 1;
 pub const K_NOTIFY: u32 = 2;
@@ -32,6 +38,19 @@ pub const K_XA2: u32 = 3;
 pub const K_XSRC: u32 = 4;
 pub const K_XMASTER: u32 = 5;
 pub const K_XSUBMIX: u32 = 6;
+// WASAPI (stage 11)
+pub const K_MMENUM: u32 = 7;    // IMMDeviceEnumerator
+pub const K_MMDEV: u32 = 8;     // IMMDevice
+pub const K_ACL: u32 = 9;       // IAudioClient
+pub const K_RENDER: u32 = 10;   // IAudioRenderClient
+pub const K_CAPTURE: u32 = 11;  // IAudioCaptureClient
+pub const K_ACLOCK: u32 = 12;   // IAudioClock
+pub const K_MMCOLL: u32 = 13;   // IMMDeviceCollection
+const KindsA: u32 = 14;
+
+/// Map an audio COM kind to a ComObj.kind that never collides with the other
+/// subsystems (DirectDraw 1..5, D3D9 9..15, input 30..31, IMalloc 40).
+fn coma_obj_kind(kind: u32) -> u32 { if kind <= 6 { 20 + kind } else { 50 + (kind - 7) } }
 
 pub const DS_OK: u64 = 0;
 pub const DSERR_INVALIDCALL: u64 = 0x8876_0032;
@@ -39,6 +58,18 @@ pub const DSERR_BADFORMAT: u64 = 0x8876_0064;
 pub const DSERR_OUTOFMEMORY: u64 = 0x8007_000E;
 pub const E_NOTIMPL: u64 = 0x8000_4001;
 pub const XAUDIO2_E_INVALID_CALL: u64 = 0x8896_0001;
+pub const AUDCLNT_E_NOT_INITIALIZED: u64 = 0x8889_0001;
+pub const AUDCLNT_E_ALREADY_INITIALIZED: u64 = 0x8889_0002;
+pub const AUDCLNT_E_DEVICE_INVALIDATED: u64 = 0x8889_0004;
+pub const E_NOINTERFACE: u64 = 0x8000_4002;
+// WASAPI interface GUID Data1 fields (unique across the set we route).
+pub const IID_MMDEVENUM: u32 = 0xA956_64D2;
+pub const IID_MMDEV: u32 = 0xD666_063F;
+pub const IID_AUDIOCLIENT: u32 = 0x1CB9_AD4C;
+pub const IID_RENDERCLIENT: u32 = 0xF294_ACFC;
+pub const IID_CAPTURECLIENT: u32 = 0xC8AD_BD64;
+pub const IID_AUDIOCLOCK: u32 = 0xCD63_314F;
+pub const CLSID_MMDEVENUM: u32 = 0xBCDE_0395;
 
 pub const MASTER_RATE: u32 = 44100;
 const DSBPLAY_LOOPING: u32 = 1;
@@ -70,7 +101,8 @@ pub struct Voice {
     pub ratio: f64,
     pub played: u64,
     pub loops_done: u32,
-    pub kind: u32, // 0 DS, 1 XA, 2 waveOut
+    pub kind: u32, // 0 DS, 1 XA, 2 waveOut, 3 WASAPI
+    pub float: bool, // 32-bit IEEE float samples (WASAPI shared mode)
 }
 
 impl Voice {
@@ -79,7 +111,7 @@ impl Voice {
             segs: vec![Seg { addr, bytes, looping: false, loop_count: 0 }],
             cur: 0, channels: channels.max(1), rate: rate.max(1), bits,
             pos: 0.0, playing: false, vol: 1.0, pan: 0.0, ratio: 1.0,
-            played: 0, loops_done: 0, kind,
+            played: 0, loops_done: 0, kind, float: false,
         }
     }
     fn block_align(&self) -> u64 { (self.channels * (self.bits / 8)) as u64 }
@@ -89,8 +121,26 @@ impl Voice {
     }
 }
 
+/// Per-IAudioClient WASAPI stream state (stage 11).
+#[derive(Clone)]
+pub struct WasapiClient {
+    pub channels: u32,
+    pub rate: u32,
+    pub bits: u32,
+    pub float: bool,
+    pub block_align: u32,
+    pub buffer_frames: u32,
+    pub scratch: u64,
+    pub voice: u64,
+    pub written: u64,
+    pub started: bool,
+    pub capture: bool,
+    pub period_100ns: u64,
+}
+
 pub struct Audio {
     pub voices: HashMap<u64, Voice>,
+    pub wasapi: HashMap<u64, WasapiClient>,
     pub rate: u32,
     pub clock: u64,
     pub last: Option<Instant>,
@@ -106,7 +156,7 @@ impl Audio {
     pub fn new() -> Audio {
         let path = std::env::var("SIMORGH_AUDIO_DUMP").unwrap_or_default();
         Audio {
-            voices: HashMap::new(), rate: MASTER_RATE, clock: 0, last: None,
+            voices: HashMap::new(), wasapi: HashMap::new(), rate: MASTER_RATE, clock: 0, last: None,
             dump: Vec::new(), dump_enabled: !path.is_empty(), dump_path: path,
             engine_started: false, master_vol: 1.0, next_handle: 0x0A00_0001,
         }
@@ -125,18 +175,31 @@ impl Audio {
     }
 }
 
+fn sample_at(mem: &GuestMemory, off: u64, bits: u32, float: bool) -> f32 {
+    match bits {
+        16 => mem.load16(off) as i16 as f32,
+        24 => {
+            let b0 = mem.load8(off) as i32;
+            let b1 = mem.load8(off + 1) as i32;
+            let b2 = mem.load8(off + 2) as i32;
+            let mut x = b0 | (b1 << 8) | (b2 << 16);
+            if x & 0x80_0000 != 0 { x |= !0xFF_FFFF; } // sign-extend 24->32
+            (x >> 8) as f32 // scale to 16-bit range
+        }
+        32 => {
+            if float { f32::from_bits(mem.load32(off)) * 32767.0 }
+            else { (mem.load32(off) as i32 >> 16) as f32 }
+        }
+        _ => (mem.load8(off) as f32 - 128.0) * 256.0,
+    }
+}
+
 fn read_frame(mem: &GuestMemory, seg: &Seg, v: &Voice, frame: u64) -> (f32, f32) {
     let ba = v.block_align();
     let off = seg.addr + frame * ba;
-    if v.bits == 16 {
-        let l = mem.load16(off) as i16 as f32;
-        let r = if v.channels >= 2 { mem.load16(off + 2) as i16 as f32 } else { l };
-        (l, r)
-    } else {
-        let l = (mem.load8(off) as f32 - 128.0) * 256.0;
-        let r = if v.channels >= 2 { (mem.load8(off + 1) as f32 - 128.0) * 256.0 } else { l };
-        (l, r)
-    }
+    let l = sample_at(mem, off, v.bits, v.float);
+    let r = if v.channels >= 2 { sample_at(mem, off + (v.bits / 8) as u64, v.bits, v.float) } else { l };
+    (l, r)
 }
 
 /// Mix `n` master frames from all playing voices into `out` (stereo i16).
@@ -263,7 +326,9 @@ fn parse_wav(mem: &GuestMemory, base: u64) -> Option<(u32, u32, u32, u64, u32)> 
 // ---- COM plumbing ----
 fn method_count_a(kind: u32) -> u32 {
     match kind { K_DS8 => 12, K_DSB => 24, K_NOTIFY => 4, K_XA2 => 16,
-        K_XSRC => 32, K_XMASTER => 22, K_XSUBMIX => 22, _ => 3 }
+        K_XSRC => 32, K_XMASTER => 22, K_XSUBMIX => 22,
+        K_MMENUM => 8, K_MMDEV => 7, K_ACL => 15, K_RENDER => 5,
+        K_CAPTURE => 6, K_ACLOCK => 6, K_MMCOLL => 5, _ => 3 }
 }
 
 pub fn register_coma_thunks(cpu: &mut Cpu) {
@@ -278,20 +343,50 @@ pub fn register_coma_thunks(cpu: &mut Cpu) {
     cpu.gfx.coma_ready = true;
 }
 
+/// Register the WASAPI thunk window (local kinds 0..6 -> audio kinds 7..13).
+pub fn register_comw_thunks(cpu: &mut Cpu) {
+    if cpu.gfx.comw_ready { return; }
+    for lk in 0..7u32 {
+        let kind = 7 + lk;
+        for m in 0..method_count_a(kind) {
+            let id = COMW_BASE + lk * COMA_STRIDE + m;
+            cpu.thunks.insert(crate::win32::THUNK_BASE + id as u64 * crate::win32::THUNK_STRIDE, id);
+            cpu.thunks.insert(crate::win32::THUNK_BASE32 + id as u64 * crate::win32::THUNK_STRIDE, id);
+        }
+    }
+    cpu.gfx.comw_ready = true;
+}
+
+/// Translate a WASAPI thunk id to the equivalent COMA id and reuse dispatch_coma
+/// (QI/AddRef/Release + kind routing). The translated id is never an address.
+pub fn dispatch_comw(cpu: &mut Cpu, id: u32) -> u64 {
+    let lk = (id - COMW_BASE) / COMA_STRIDE;
+    let m = (id - COMW_BASE) % COMA_STRIDE;
+    dispatch_coma(cpu, COMA_BASE + (7 + lk) * COMA_STRIDE + m)
+}
+
+pub fn comw_nargs(id: u32) -> u64 {
+    let lk = (id - COMW_BASE) / COMA_STRIDE;
+    let m = (id - COMW_BASE) % COMA_STRIDE;
+    coma_nargs(COMA_BASE + (7 + lk) * COMA_STRIDE + m)
+}
+
 pub fn make_coma(cpu: &mut Cpu, kind: u32, aux: u64) -> u64 {
     register_coma_thunks(cpu);
+    register_comw_thunks(cpu);
     let ps = if cpu.mode == 32 { 4u64 } else { 8 };
     let n = method_count_a(kind) as u64;
     let vt = galloc(cpu, n * ps);
     let base = if cpu.mode == 32 { crate::win32::THUNK_BASE32 } else { crate::win32::THUNK_BASE };
+    let id_base = if kind <= 6 { COMA_BASE + kind * COMA_STRIDE } else { COMW_BASE + (kind - 7) * COMA_STRIDE };
     for m in 0..n {
-        let id = COMA_BASE + kind * COMA_STRIDE + m as u32;
+        let id = id_base + m as u32;
         let addr = base + id as u64 * crate::win32::THUNK_STRIDE;
         if ps == 4 { cpu.mem.w32(vt + m * 4, addr as u32); } else { cpu.mem.w64(vt + m * 8, addr); }
     }
     let obj = galloc(cpu, ps + 16);
     if ps == 4 { cpu.mem.w32(obj, vt as u32); } else { cpu.mem.w64(obj, vt); }
-    cpu.gfx.com.insert(obj, ComObj { kind: 20 + kind, refs: 1, aux });
+    cpu.gfx.com.insert(obj, ComObj { kind: coma_obj_kind(kind), refs: 1, aux });
     obj
 }
 
@@ -304,6 +399,13 @@ pub fn coma_nargs(id: u32) -> u64 {
     const XA2: [u64; 16] = [2,0,0,1,2,2,1,1,7,7,6,0,0,1,1,2];
     const XSRC: [u64; 32] = [2,0,0,1,1,1,2,2,2,4,4,2,2,3,3,2,1,3,3,4,4,0,2,2,2,0,0,1,2,2,1,1];
     const XVOICE: [u64; 22] = [2,0,0,1,1,1,2,2,2,4,4,2,2,3,3,2,1,3,3,4,4,0];
+    const MMENUM: [u64; 8] = [2,0,0,3,3,2,1,1];
+    const MMDEV: [u64; 7] = [2,0,0,4,2,1,1];
+    const ACL: [u64; 15] = [2,0,0,8,1,1,1,3,1,2,0,0,0,1,2];
+    const RENDER: [u64; 5] = [2,0,0,2,2];
+    const CAPTURE: [u64; 6] = [2,0,0,5,1,1];
+    const ACLOCK: [u64; 6] = [2,0,0,1,2,1];
+    const MMCOLL: [u64; 5] = [2,0,0,1,2];
     let n = match kind {
         K_DS8 => DS8.get(m).copied().unwrap_or(0),
         K_DSB => DSB.get(m).copied().unwrap_or(0),
@@ -311,6 +413,13 @@ pub fn coma_nargs(id: u32) -> u64 {
         K_XA2 => XA2.get(m).copied().unwrap_or(0),
         K_XSRC => XSRC.get(m).copied().unwrap_or(0),
         K_XMASTER | K_XSUBMIX => XVOICE.get(m).copied().unwrap_or(0),
+        K_MMENUM => MMENUM.get(m).copied().unwrap_or(0),
+        K_MMDEV => MMDEV.get(m).copied().unwrap_or(0),
+        K_ACL => ACL.get(m).copied().unwrap_or(0),
+        K_RENDER => RENDER.get(m).copied().unwrap_or(0),
+        K_CAPTURE => CAPTURE.get(m).copied().unwrap_or(0),
+        K_ACLOCK => ACLOCK.get(m).copied().unwrap_or(0),
+        K_MMCOLL => MMCOLL.get(m).copied().unwrap_or(0),
         _ => 0,
     };
     1 + n
@@ -343,12 +452,24 @@ pub fn dispatch_coma(cpu: &mut Cpu, id: u32) -> u64 {
         K_XA2 => xa2_method(cpu, this, m),
         K_XSRC => xsrc_method(cpu, this, m),
         K_XMASTER | K_XSUBMIX => xvoice_method(cpu, this, m),
+        K_MMENUM => mmenum_method(cpu, this, m),
+        K_MMDEV => mmdev_method(cpu, this, m),
+        K_ACL => audioclient_method(cpu, this, m),
+        K_RENDER => render_method(cpu, this, m),
+        K_CAPTURE => capture_method(cpu, this, m),
+        K_ACLOCK => aclock_method(cpu, this, m),
+        K_MMCOLL => mmcoll_method(cpu, this, m),
         _ => DS_OK,
     }
 }
 
 fn release_a(cpu: &mut Cpu, this: u64, kind: u32) {
     if kind == K_DSB || kind == K_XSRC { cpu.audio.voices.remove(&this); }
+    if kind == K_ACL {
+        if let Some(st) = cpu.audio.wasapi.remove(&this) {
+            if st.voice != 0 { cpu.audio.voices.remove(&st.voice); }
+        }
+    }
     cpu.gfx.com.remove(&this);
 }
 
@@ -670,6 +791,292 @@ fn xvoice_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
     }
 }
 
+// ---- WASAPI (stage 11) ----
+fn rptr(cpu: &Cpu, addr: u64) -> u64 {
+    if addr == 0 { return 0; }
+    if cpu.mode == 32 { cpu.mem.load32(addr) as u64 } else { cpu.mem.load64(addr) }
+}
+
+/// Read a WAVEFORMATEX / WAVEFORMATEXTENSIBLE: (tag, ch, rate, bits, align, float).
+fn read_wfx_full(cpu: &Cpu, p: u64) -> (u32, u32, u32, u32, u32, bool) {
+    if p == 0 { return (WAVE_FORMAT_PCM, 2, MASTER_RATE, 16, 4, false); }
+    let tag = cpu.mem.load16(p) as u32;
+    let ch = (cpu.mem.load16(p + 2) as u32).max(1);
+    let rate = (cpu.mem.load32(p + 4)).max(1);
+    let mut bits = cpu.mem.load16(p + 14) as u32;
+    if bits == 0 { bits = 16; }
+    let mut align = cpu.mem.load16(p + 12) as u32;
+    if align == 0 { align = ch * (bits / 8); }
+    let real = if tag == 0xFFFE { cpu.mem.load16(p + 24) as u32 } else { tag };
+    (real, ch, rate, bits, align, real == 3)
+}
+
+/// CoCreateInstance(CLSID_MMDeviceEnumerator) entry point.
+pub fn wasapi_enumerator(cpu: &mut Cpu) -> u64 { make_coma(cpu, K_MMENUM, 0) }
+
+fn mmenum_method(cpu: &mut Cpu, _this: u64, m: u32) -> u64 {
+    match m {
+        3 => { // EnumAudioEndpoints(dataFlow, stateMask, ppDevices)
+            let coll = make_coma(cpu, K_MMCOLL, 0);
+            wptr(cpu, ca(cpu, 2), coll);
+            DS_OK
+        }
+        4 => { // GetDefaultAudioEndpoint(dataFlow, role, ppDevice)
+            let flow = ca(cpu, 0);
+            let dev = make_coma(cpu, K_MMDEV, flow);
+            wptr(cpu, ca(cpu, 2), dev);
+            DS_OK
+        }
+        5 => { // GetDevice(id, ppDevice)
+            let dev = make_coma(cpu, K_MMDEV, 0);
+            wptr(cpu, ca(cpu, 1), dev);
+            DS_OK
+        }
+        6 | 7 => DS_OK, // Register/UnregisterEndpointNotificationCallback
+        _ => DS_OK,
+    }
+}
+
+fn mmdev_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
+    let flow = cpu.gfx.com.get(&this).map(|o| o.aux).unwrap_or(0);
+    match m {
+        3 => { // Activate(riid, clsctx, params, ppv)
+            let riid = ca(cpu, 0);
+            let out = ca(cpu, 3);
+            let data1 = if riid != 0 { cpu.mem.load32(riid) } else { 0 };
+            if data1 == IID_AUDIOCLIENT {
+                let client = make_coma(cpu, K_ACL, 0);
+                let st = WasapiClient {
+                    channels: 2, rate: MASTER_RATE, bits: 16, float: false, block_align: 4,
+                    buffer_frames: 0, scratch: 0, voice: 0, written: 0, started: false,
+                    capture: flow == 1, period_100ns: 100_000,
+                };
+                cpu.audio.wasapi.insert(client, st);
+                wptr(cpu, out, client);
+                DS_OK
+            } else {
+                if out != 0 { wptr(cpu, out, 0); }
+                E_NOINTERFACE
+            }
+        }
+        4 => E_NOTIMPL, // OpenPropertyStore
+        5 => { // GetId(ppstrId) -> CoTaskMemAlloc'd wide string
+            let id = "{0.0.0.00000000}.{simorgh-wasapi}\0";
+            let mut bytes = Vec::new();
+            for u in id.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+            let p = galloc(cpu, bytes.len() as u64);
+            cpu.mem.write(p, &bytes);
+            wptr(cpu, ca(cpu, 0), p);
+            DS_OK
+        }
+        6 => { let p = ca(cpu, 0); if p != 0 { cpu.mem.w32(p, 1); } DS_OK } // GetState ACTIVE
+        _ => DS_OK,
+    }
+}
+
+fn audioclient_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
+    match m {
+        3 => { // Initialize(share, flags, hnsBufferDur, hnsPeriod, pFormat, sessionGuid)
+            let (fmt, duration) = if cpu.mode == 32 {
+                (ca(cpu, 6), ca(cpu, 2) | (ca(cpu, 3) << 32))
+            } else {
+                (ca(cpu, 4), ca(cpu, 2))
+            };
+            let (tag, ch, rate, bits, align, float) = read_wfx_full(cpu, fmt);
+            if tag != WAVE_FORMAT_PCM && tag != 3 { return AUDCLNT_E_DEVICE_INVALIDATED; }
+            let mut frames = ((duration as f64) * (rate as f64) / 1e7) as u32;
+            if frames == 0 { frames = rate / 10; } // default 100 ms
+            if frames < 16 { frames = 16; }
+            let scratch = galloc(cpu, (frames as u64) * (align as u64));
+            let voice = make_coma(cpu, K_XSRC, 0); // reuse a mixer voice object id space
+            let mut v = Voice::new(0, 0, ch, rate, bits, 3);
+            v.segs.clear();
+            v.float = float;
+            cpu.audio.voices.insert(voice, v);
+            // store the voice handle on the client (not a COM ref the guest sees)
+            if let Some(st) = cpu.audio.wasapi.get_mut(&this) {
+                st.channels = ch; st.rate = rate; st.bits = bits; st.float = float;
+                st.block_align = align; st.buffer_frames = frames; st.scratch = scratch;
+                st.voice = voice; st.period_100ns = (frames as u64) * 10_000_000 / (rate as u64);
+            }
+            DS_OK
+        }
+        4 => { // GetBufferSize(pNumFrames)
+            let p = ca(cpu, 0);
+            if p != 0 { let n = cpu.audio.wasapi.get(&this).map(|s| s.buffer_frames).unwrap_or(0); cpu.mem.w32(p, n); }
+            DS_OK
+        }
+        5 => { // GetStreamLatency(phns)
+            let p = ca(cpu, 0);
+            if p != 0 { let t = cpu.audio.wasapi.get(&this).map(|s| s.period_100ns).unwrap_or(100_000); cpu.mem.w64(p, t); }
+            DS_OK
+        }
+        6 => { // GetCurrentPadding(pNumPadding)
+            let p = ca(cpu, 0);
+            if p != 0 {
+                let pad = cpu.audio.wasapi.get(&this).map(|st| {
+                    let queued: u64 = cpu.audio.voices.get(&st.voice).map(|v| {
+                        let mut q = 0u64;
+                        for i in v.cur..v.segs.len() { q += v.segs[i].bytes as u64 / (st.block_align.max(1) as u64); }
+                        q.saturating_sub((v.pos as u64))
+                    }).unwrap_or(0);
+                    (queued as u32).min(st.buffer_frames)
+                }).unwrap_or(0);
+                cpu.mem.w32(p, pad);
+            }
+            DS_OK
+        }
+        7 => { // IsFormatSupported(share, pFormat, ppClosestMatch)
+            let closest = ca(cpu, 2);
+            if closest != 0 { wptr(cpu, closest, 0); }
+            DS_OK
+        }
+        8 => { // GetMixFormat(ppFormat) -> PCM 16-bit stereo 44.1 kHz WAVEFORMATEX
+            let p = galloc(cpu, 18);
+            cpu.mem.w16(p, WAVE_FORMAT_PCM as u16);
+            cpu.mem.w16(p + 2, 2);
+            cpu.mem.w32(p + 4, MASTER_RATE);
+            cpu.mem.w32(p + 8, MASTER_RATE * 4);
+            cpu.mem.w16(p + 12, 4);
+            cpu.mem.w16(p + 14, 16);
+            cpu.mem.w16(p + 16, 0);
+            wptr(cpu, ca(cpu, 0), p);
+            DS_OK
+        }
+        9 => { // GetDevicePeriod(phnsDefault, phnsMin)
+            let d = ca(cpu, 0); let mn = ca(cpu, 1);
+            if d != 0 { cpu.mem.w64(d, 100_000); }
+            if mn != 0 { cpu.mem.w64(mn, 30_000); }
+            DS_OK
+        }
+        10 => { // Start
+            if let Some(st) = cpu.audio.wasapi.get_mut(&this) {
+                st.started = true;
+                if let Some(v) = cpu.audio.voices.get_mut(&st.voice) { v.playing = true; }
+            }
+            if cpu.audio.last.is_none() { cpu.audio.last = Some(Instant::now()); }
+            DS_OK
+        }
+        11 => { // Stop
+            if let Some(st) = cpu.audio.wasapi.get_mut(&this) {
+                st.started = false;
+                if let Some(v) = cpu.audio.voices.get_mut(&st.voice) { v.playing = false; }
+            }
+            DS_OK
+        }
+        12 => { // Reset
+            if let Some(st) = cpu.audio.wasapi.get_mut(&this) {
+                st.written = 0;
+                if let Some(v) = cpu.audio.voices.get_mut(&st.voice) { v.segs.clear(); v.cur = 0; v.pos = 0.0; v.played = 0; }
+            }
+            DS_OK
+        }
+        13 => DS_OK, // SetEventHandle
+        14 => { // GetService(riid, ppv)
+            let riid = ca(cpu, 0); let out = ca(cpu, 1);
+            let data1 = if riid != 0 { cpu.mem.load32(riid) } else { 0 };
+            let (kind, ok) = match data1 {
+                IID_RENDERCLIENT => (K_RENDER, true),
+                IID_CAPTURECLIENT => (K_CAPTURE, true),
+                IID_AUDIOCLOCK => (K_ACLOCK, true),
+                _ => (0, false),
+            };
+            if !ok { if out != 0 { wptr(cpu, out, 0); } return E_NOINTERFACE; }
+            let obj = make_coma(cpu, kind, this); // aux links back to the client
+            wptr(cpu, out, obj);
+            DS_OK
+        }
+        _ => DS_OK,
+    }
+}
+
+fn render_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
+    let client = cpu.gfx.com.get(&this).map(|o| o.aux).unwrap_or(0);
+    match m {
+        3 => { // GetBuffer(numFramesRequested, ppData)
+            let scratch = cpu.audio.wasapi.get(&client).map(|s| s.scratch).unwrap_or(0);
+            wptr(cpu, ca(cpu, 1), scratch);
+            DS_OK
+        }
+        4 => { // ReleaseBuffer(numFramesWritten, flags)
+            let frames = ca(cpu, 0) as u32;
+            let st = match cpu.audio.wasapi.get(&client) { Some(s) => s.clone(), None => return AUDCLNT_E_NOT_INITIALIZED };
+            if frames == 0 { return DS_OK; }
+            let bytes = (frames as u64) * (st.block_align as u64);
+            // Copy the scratch into a stable guest allocation the mixer can read.
+            let copy = galloc(cpu, bytes);
+            let data = cpu.mem.read(st.scratch, bytes as usize);
+            cpu.mem.write(copy, &data);
+            let started = st.started;
+            if let Some(v) = cpu.audio.voices.get_mut(&st.voice) {
+                v.segs.push(Seg { addr: copy, bytes: bytes as u32, looping: false, loop_count: 0 });
+                if started { v.playing = true; }
+            }
+            if let Some(s) = cpu.audio.wasapi.get_mut(&client) { s.written += frames as u64; }
+            // Drive the software engine by the released period. This is faithful to
+            // an event-driven WASAPI client and makes the mix deterministic/offline-
+            // provable (the wall-clock tick is not needed for a fast console run).
+            if started { render(cpu, frames as u64); }
+            DS_OK
+        }
+        _ => DS_OK,
+    }
+}
+
+fn capture_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
+    let client = cpu.gfx.com.get(&this).map(|o| o.aux).unwrap_or(0);
+    match m {
+        3 => { // GetBuffer(ppData, pNumFrames, pdwFlags, pu64DevPos, pu64QPCPos)
+            let (scratch, frames, align) = match cpu.audio.wasapi.get(&client) {
+                Some(s) => (s.scratch, s.buffer_frames.min(s.rate / 100), s.block_align),
+                None => (0, 0, 0),
+            };
+            // Provide silence (zeroed scratch) flagged as silent.
+            if scratch != 0 && frames > 0 {
+                let bytes = (frames as u64) * (align as u64);
+                let z = vec![0u8; bytes as usize];
+                cpu.mem.write(scratch, &z);
+            }
+            wptr(cpu, ca(cpu, 0), scratch);
+            let pn = ca(cpu, 1); if pn != 0 { cpu.mem.w32(pn, frames); }
+            let pf = ca(cpu, 2); if pf != 0 { cpu.mem.w32(pf, 2); } // AUDCLNT_BUFFERFLAGS_SILENT
+            let pd = ca(cpu, 3); if pd != 0 { cpu.mem.w64(pd, 0); }
+            let pq = ca(cpu, 4); if pq != 0 { cpu.mem.w64(pq, 0); }
+            DS_OK
+        }
+        4 => DS_OK, // ReleaseBuffer
+        5 => { // GetNextPacketSize(pNumFrames)
+            let p = ca(cpu, 0);
+            if p != 0 { let n = cpu.audio.wasapi.get(&client).map(|s| s.buffer_frames.min(s.rate / 100)).unwrap_or(0); cpu.mem.w32(p, n); }
+            DS_OK
+        }
+        _ => DS_OK,
+    }
+}
+
+fn aclock_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
+    let client = cpu.gfx.com.get(&this).map(|o| o.aux).unwrap_or(0);
+    match m {
+        3 => { let p = ca(cpu, 0); if p != 0 { let r = cpu.audio.wasapi.get(&client).map(|s| s.rate as u64).unwrap_or(MASTER_RATE as u64); cpu.mem.w64(p, r); } DS_OK }
+        4 => { // GetPosition(pu64Position, pu64QPCPosition)
+            let played = cpu.audio.wasapi.get(&client).and_then(|s| cpu.audio.voices.get(&s.voice)).map(|v| v.played).unwrap_or(0);
+            let p = ca(cpu, 0); if p != 0 { cpu.mem.w64(p, played); }
+            let q = ca(cpu, 1); if q != 0 { cpu.mem.w64(q, 0); }
+            DS_OK
+        }
+        5 => { let p = ca(cpu, 0); if p != 0 { cpu.mem.w32(p, 0); } DS_OK }
+        _ => DS_OK,
+    }
+}
+
+fn mmcoll_method(cpu: &mut Cpu, _this: u64, m: u32) -> u64 {
+    match m {
+        3 => { let p = ca(cpu, 0); if p != 0 { cpu.mem.w32(p, 1); } DS_OK } // GetCount
+        4 => { let dev = make_coma(cpu, K_MMDEV, 0); wptr(cpu, ca(cpu, 1), dev); DS_OK } // Item
+        _ => DS_OK,
+    }
+}
+
 // ---- winmm waveOut ----
 pub fn waveout_open(cpu: &mut Cpu) -> u64 {
     let phwo = crate::win32::arg(cpu, 0);
@@ -791,6 +1198,19 @@ mod tests {
         for (i, a) in args.iter().enumerate() { c.mem.w32(sp + 8 + i as u64 * 4, *a as u32); }
         let id = COMA_BASE + kind * COMA_STRIDE + m;
         dispatch_coma(c, id)
+    }
+    fn comw(c: &mut Cpu, local_kind: u32, m: u32, this: u64, args: &[u64]) -> u64 {
+        let sp = 0x6000;
+        c.mem.map(sp, 0x1000);
+        c.r[crate::cpu::RSP] = sp;
+        c.mem.w32(sp + 4, this as u32);
+        for (i, a) in args.iter().enumerate() { c.mem.w32(sp + 8 + i as u64 * 4, *a as u32); }
+        dispatch_comw(c, COMW_BASE + local_kind * COMA_STRIDE + m)
+    }
+    fn guid(c: &mut Cpu, data1: u32) -> u64 {
+        let p = galloc(c, 16);
+        c.mem.w32(p, data1);
+        p
     }
 
     #[test]
@@ -931,5 +1351,168 @@ mod tests {
         assert_eq!(parsed.1, 44100);
         assert_eq!(parsed.2, 16);
         assert_eq!(parsed.4, 8);
+    }
+
+    #[test]
+    fn wasapi_full_render_path_pcm16() {
+        let mut c = tcpu();
+        let en = wasapi_enumerator(&mut c);
+        assert!(en != 0);
+        // GetDefaultAudioEndpoint(eRender=0, eConsole=0, &dev)
+        let dev_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 0, 4, en, &[0, 0, dev_out]), DS_OK);
+        let dev = c.mem.load32(dev_out) as u64;
+        assert!(dev != 0);
+        // Activate(IID_IAudioClient, CLSCTX=1, 0, &client)
+        let iid_acl = guid(&mut c, IID_AUDIOCLIENT);
+        let cli_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 1, 3, dev, &[iid_acl, 1, 0, cli_out]), DS_OK);
+        let client = c.mem.load32(cli_out) as u64;
+        assert!(client != 0);
+        // WAVEFORMATEX: PCM stereo 44100 16-bit, align 4
+        let fmt = galloc(&mut c, 18);
+        c.mem.w16(fmt, 1); c.mem.w16(fmt + 2, 2); c.mem.w32(fmt + 4, MASTER_RATE);
+        c.mem.w32(fmt + 8, MASTER_RATE * 4); c.mem.w16(fmt + 12, 4); c.mem.w16(fmt + 14, 16);
+        // Initialize(0,0, dur=1_000_000 (100ms), 0, fmt, 0) -> 8 dword args in 32-bit
+        let r = comw(&mut c, 2, 3, client, &[0, 0, 1_000_000, 0, 0, 0, fmt, 0]);
+        assert_eq!(r, DS_OK);
+        // GetBufferSize
+        let n_out = galloc(&mut c, 4);
+        comw(&mut c, 2, 4, client, &[n_out]);
+        let bufsz = c.mem.load32(n_out);
+        assert_eq!(bufsz, 4410);
+        // GetService(IID_IAudioRenderClient, &render)
+        let iid_rc = guid(&mut c, IID_RENDERCLIENT);
+        let rc_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 2, 14, client, &[iid_rc, rc_out]), DS_OK);
+        let render = c.mem.load32(rc_out) as u64;
+        assert!(render != 0);
+        // Start
+        assert_eq!(comw(&mut c, 2, 10, client, &[]), DS_OK);
+        // GetBuffer(441, &data)
+        let data_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 3, 3, render, &[441, data_out]), DS_OK);
+        let data = c.mem.load32(data_out) as u64;
+        assert!(data != 0);
+        // fill a 440 Hz sine, stereo 16-bit
+        let frames = 441u64;
+        for i in 0..frames {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (MASTER_RATE as f64)).sin() * 12000.0) as i16;
+            let u = s as u16 as u32;
+            c.mem.w32(data + i * 4, u | (u << 16));
+        }
+        // ReleaseBuffer(441, 0) drives the engine; capture the mix via the dump.
+        c.audio.dump_enabled = true;
+        assert_eq!(comw(&mut c, 3, 4, render, &[441, 0]), DS_OK);
+        let out = c.audio.dump.clone();
+        assert_eq!(out.len(), (frames * 2) as usize);
+        let nonzero = out.iter().filter(|&&x| x != 0).count();
+        assert!(nonzero > 100, "expected audio, got {} nonzero", nonzero);
+        let pos = out.iter().filter(|&&x| x > 1000).count();
+        let neg = out.iter().filter(|&&x| x < -1000).count();
+        assert!(pos > 10 && neg > 10, "expected AC waveform: pos={} neg={}", pos, neg);
+        // Stop
+        assert_eq!(comw(&mut c, 2, 11, client, &[]), DS_OK);
+        assert!(!c.audio.wasapi.get(&client).unwrap().started);
+    }
+
+    #[test]
+    fn wasapi_getmixformat_and_clock() {
+        let mut c = tcpu();
+        let en = wasapi_enumerator(&mut c);
+        let dev_out = galloc(&mut c, 4);
+        comw(&mut c, 0, 4, en, &[0, 0, dev_out]);
+        let dev = c.mem.load32(dev_out) as u64;
+        let iid_acl = guid(&mut c, IID_AUDIOCLIENT);
+        let cli_out = galloc(&mut c, 4);
+        comw(&mut c, 1, 3, dev, &[iid_acl, 1, 0, cli_out]);
+        let client = c.mem.load32(cli_out) as u64;
+        // GetMixFormat
+        let fmt_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 2, 8, client, &[fmt_out]), DS_OK);
+        let fmt = c.mem.load32(fmt_out) as u64;
+        assert_eq!(c.mem.load16(fmt), 1); // PCM
+        assert_eq!(c.mem.load16(fmt + 2), 2); // stereo
+        assert_eq!(c.mem.load32(fmt + 4), MASTER_RATE);
+        // GetDevicePeriod
+        let d = galloc(&mut c, 8); let mn = galloc(&mut c, 8);
+        comw(&mut c, 2, 9, client, &[d, mn]);
+        assert_eq!(c.mem.load64(d), 100_000);
+        assert_eq!(c.mem.load64(mn), 30_000);
+        // GetService(IAudioClock) + GetFrequency
+        let iid_clk = guid(&mut c, IID_AUDIOCLOCK);
+        let clk_out = galloc(&mut c, 4);
+        assert_eq!(comw(&mut c, 2, 14, client, &[iid_clk, clk_out]), DS_OK);
+        let clk = c.mem.load32(clk_out) as u64;
+        let freq = galloc(&mut c, 8);
+        comw(&mut c, 5, 3, clk, &[freq]);
+        assert_eq!(c.mem.load64(freq), MASTER_RATE as u64);
+    }
+
+    #[test]
+    fn wasapi_float_and_24bit_samples() {
+        let mut c = tcpu();
+        // 32-bit float stereo, 2 frames: +0.5 / -0.5
+        let addr = galloc(&mut c, 16);
+        c.mem.w32(addr, (0.5f32).to_bits());
+        c.mem.w32(addr + 4, (-0.5f32).to_bits());
+        c.mem.w32(addr + 8, (0.25f32).to_bits());
+        c.mem.w32(addr + 12, (-0.25f32).to_bits());
+        let mut v = Voice::new(addr, 16, 2, MASTER_RATE, 32, 3);
+        v.float = true; v.playing = true;
+        c.audio.voices.insert(0xF1, v);
+        let mut out = Vec::new();
+        mix_into(&mut c.audio, &c.mem, 2, &mut out);
+        // +0.5*32767 ~ 16383, -0.5 ~ -16383
+        assert!((out[0] as i32 - 16383).abs() <= 2, "float L: {}", out[0]);
+        assert!((out[1] as i32 + 16383).abs() <= 2, "float R: {}", out[1]);
+        // 24-bit mono, 2 frames: +0x400000 / -0x400000 (sign-extended, >>8)
+        let a24 = galloc(&mut c, 6);
+        c.mem.write(a24, &[0x00, 0x00, 0x40, 0x00, 0x00, 0xC0]);
+        let mut v24 = Voice::new(a24, 6, 1, MASTER_RATE, 24, 3);
+        v24.playing = true;
+        c.audio.voices.insert(0xF2, v24);
+        let mut out24 = Vec::new();
+        mix_into(&mut c.audio, &c.mem, 2, &mut out24);
+        assert_eq!(out24[0], 0x4000); // 0x400000 >> 8
+        assert_eq!(out24[2], -0x4000); // -0x400000 >> 8
+    }
+
+    #[test]
+    fn wasapi_capture_silence_and_enumeration() {
+        let mut c = tcpu();
+        let en = wasapi_enumerator(&mut c);
+        // EnumAudioEndpoints -> collection with GetCount=1, Item -> device
+        let coll_out = galloc(&mut c, 4);
+        comw(&mut c, 0, 3, en, &[0, 1, coll_out]);
+        let coll = c.mem.load32(coll_out) as u64;
+        let cnt = galloc(&mut c, 4);
+        comw(&mut c, 6, 3, coll, &[cnt]);
+        assert_eq!(c.mem.load32(cnt), 1);
+        let item_out = galloc(&mut c, 4);
+        comw(&mut c, 6, 4, coll, &[0, item_out]);
+        assert!(c.mem.load32(item_out) != 0);
+        // capture endpoint: GetDefaultAudioEndpoint(eCapture=1)
+        let dev_out = galloc(&mut c, 4);
+        comw(&mut c, 0, 4, en, &[1, 0, dev_out]);
+        let dev = c.mem.load32(dev_out) as u64;
+        let iid_acl = guid(&mut c, IID_AUDIOCLIENT);
+        let cli_out = galloc(&mut c, 4);
+        comw(&mut c, 1, 3, dev, &[iid_acl, 1, 0, cli_out]);
+        let client = c.mem.load32(cli_out) as u64;
+        assert!(c.audio.wasapi.get(&client).unwrap().capture);
+        let fmt = galloc(&mut c, 18);
+        c.mem.w16(fmt, 1); c.mem.w16(fmt + 2, 1); c.mem.w32(fmt + 4, MASTER_RATE);
+        c.mem.w16(fmt + 12, 2); c.mem.w16(fmt + 14, 16);
+        comw(&mut c, 2, 3, client, &[0, 0, 1_000_000, 0, 0, 0, fmt, 0]);
+        let iid_cap = guid(&mut c, IID_CAPTURECLIENT);
+        let cap_out = galloc(&mut c, 4);
+        comw(&mut c, 2, 14, client, &[iid_cap, cap_out]);
+        let cap = c.mem.load32(cap_out) as u64;
+        let data_out = galloc(&mut c, 4); let n_out = galloc(&mut c, 4); let flags = galloc(&mut c, 4);
+        comw(&mut c, 4, 3, cap, &[data_out, n_out, flags, 0, 0]);
+        assert!(c.mem.load32(data_out) != 0);
+        assert!(c.mem.load32(n_out) > 0);
+        assert_eq!(c.mem.load32(flags), 2); // SILENT
     }
 }

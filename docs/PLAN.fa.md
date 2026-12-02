@@ -405,4 +405,31 @@ GetFileVersionInfo/VerQueryValue). thunkهای ۳۳۹–۳۷۴.
 
 ### نتیجه
 ۲۳۳ تست سبز (۱۹۵ واحد + ۲۳ integration + ۱۵ selftest). نقشهٔ ۱۰ مرحله‌ای کامل؛
-ریسمان‌های مهمان cooperative می‌مانند (قطعی). گام بعدی: Vulkan/WASAPI/C++ EH کامل.
+ریسمان‌های مهمان cooperative می‌مانند (قطعی).
+
+## مرحلهٔ ۲۳ — WASAPI: صدای مدرن ویندوز (v0.17) ✅
+
+### چه چیزی ساخته شد
+- **WASAPI** در `src/audio.rs` روی همان میکسر نرم‌افزاریِ مرحلهٔ ۶:
+  `IMMDeviceEnumerator` (CoCreateInstance با CLSID_MMDeviceEnumerator)،
+  `IMMDevice` (Activate)، `IAudioClient` (Initialize/GetBufferSize/GetMixFormat/
+  GetDevicePeriod/Start/Stop/Reset/GetService)، `IAudioRenderClient`
+  (GetBuffer/ReleaseBuffer)، `IAudioCaptureClient` (سکوت) و `IAudioClock`.
+- پنجرهٔ thunk اختصاصی `COMW_BASE=6400` (کیندهای ۷..۱۳ فضای COMA را به محدودهٔ
+  input/COM سرریز می‌کردند)؛ `ComObj.kind` بدون تداخل (۵۰..۵۶).
+- میکسر حالا نمونه‌های **۸/۱۶/۲۴/۳۲-بیتی صحیح و float32** را می‌خواند
+  (`sample_at`)؛ `Voice.float` برای حالت shared_mode فلوت.
+- `ReleaseBuffer` موتور نرم‌افزاری را به‌اندازهٔ دورهٔ رهاسازی‌شده پیش می‌برد
+  (قطعی و قابل‌اثباتِ آفلاین، faithful به کلاینت event-driven).
+
+### اثبات
+- دموی `examples/wasapidemo.exe` (PE32، ۳۴۲۸ بایت): مسیر کامل رندر WASAPI را
+  اجرا می‌کند، «WASAPI OK» چاپ می‌کند و exit 0؛ تون ۴۴۰ هرتز با
+  `SIMORGH_AUDIO_DUMP` به WAV گرفته شد (۴۴۱ فریم، ۸۸۰ نمونهٔ غیرصفر، ±۱۹۹۹۹).
+- selftest شانزدهم `wasapi` + ۴ تست واحد مسیر COM + ۲ تست integration.
+- **۲۴ تست سبز** (۲۰۰ واحد + ۲۵ integration + ۱۶ selftest).
+
+### صداقت
+WASAPI exclusive و pacing رویدادی به‌صورت shared-mode مدل شده‌اند؛ افکت‌های
+XAudio2 و DirectSound3D همچنان dry mix هستند. گام بعدی: Vulkan/SM2-SM3،
+C++ EH کامل، یا زمان‌بند موازی مهمان.

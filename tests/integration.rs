@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 16);
 }
 
 /// End-to-end: a PE32 whose import table names the new thread/sync APIs
@@ -987,4 +987,31 @@ fn jit_hot_cache_eviction_under_load() {
     assert_eq!(jit.evictions, 0);
     let hot = jit.hot_blocks(4);
     assert!(hot.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Stage 11: WASAPI modern audio render path end-to-end.
+// ---------------------------------------------------------------------------
+#[test]
+fn wasapi_demo_renders_tone() {
+    let raw = std::fs::read("examples/wasapidemo.exe").expect("wasapidemo.exe");
+    let display = simorgh::display::new_shared();
+    let rep = simorgh::run_pe_game_named(raw, "wasapidemo.exe", display.clone(), 5_000_000).expect("run");
+    assert_eq!(rep.exit_code, Some(0));
+    let s = display.lock().unwrap();
+    // The render client released a 440 Hz sine; the mixer pushed it to the display.
+    let nonzero = s.pcm.iter().filter(|&&x| x != 0).count();
+    assert!(nonzero > 200, "expected WASAPI audio in display, got {} nonzero", nonzero);
+    let pos = s.pcm.iter().filter(|&&x| x > 1000).count();
+    let neg = s.pcm.iter().filter(|&&x| x < -1000).count();
+    assert!(pos > 20 && neg > 20, "expected AC tone: pos={} neg={}", pos, neg);
+    assert!(s.audio_rate == 44100);
+}
+
+#[test]
+fn wasapi_selftest_fixture_passes() {
+    let results = simorgh::selftest::run_all();
+    let w = results.iter().find(|r| r.name == "wasapi").expect("wasapi selftest present");
+    assert!(w.passed, "wasapi selftest: {}", w.detail);
+    assert!(results.iter().all(|r| r.passed), "all selftests must pass");
 }

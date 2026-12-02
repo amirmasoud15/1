@@ -1129,6 +1129,7 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         id if id >= crate::com::COMC_BASE && id < crate::com::COMC_BASE + 100 => crate::com::comc_nargs(id),
         id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::comi_nargs(id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::coma_nargs(id),
+        id if id >= crate::audio::COMW_BASE && id < crate::audio::COMW_BASE + 700 => crate::audio::comw_nargs(id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
         _ => 0,
@@ -2629,6 +2630,7 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         id if id >= crate::com::COMC_BASE && id < crate::com::COMC_BASE + 100 => crate::com::dispatch_comc(cpu, id),
         id if id >= crate::input::COMI_BASE && id < crate::input::COMI_BASE + 200 => crate::input::dispatch_comi(cpu, id),
         id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::dispatch_coma(cpu, id),
+        id if id >= crate::audio::COMW_BASE && id < crate::audio::COMW_BASE + 700 => crate::audio::dispatch_comw(cpu, id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),
         _ => {

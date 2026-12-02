@@ -364,3 +364,22 @@ hotspotهای thunk (نام/درصد)، داغ‌ترین بلوک‌ها، زم
 با `render()` یا `to_json()` می‌دهد. **appprofile.rs** فایلِ `<exe>.simorgh`
 (key=value، `#` کامنت) را برای run/game بار می‌کند؛ CLI اولویت دارد.
 **pe.rs** `sniff_format` فرمتِ فایل را برای پیامِ خطای روشن تشخیص می‌دهد.
+
+### WASAPI (`src/audio.rs`) — مرحلهٔ ۱۱
+صدای مدرن ویندوز روی همان میکسر نرم‌افزاریِ مرحلهٔ ۶ ساخته شد. مسیرِ استاندارد:
+`CoCreateInstance(CLSID_MMDeviceEnumerator)` → `IMMDeviceEnumerator::
+GetDefaultAudioEndpoint` → `IMMDevice::Activate(IID_IAudioClient)` →
+`IAudioClient::Initialize` (ساختِ یک voice با فرمتِ WAVEFORMATEX/EXTENSIBLE) →
+`GetService(IID_IAudioRenderClient)` → `Start` → حلقهٔ `GetBuffer`/`ReleaseBuffer`
+→ `Stop`. `GetBuffer` یک scratch مهمان برمی‌گرداند؛ `ReleaseBuffer` بایت‌ها را به
+یک تخصیصِ پایدار کپی کرده به‌عنوان segment به voice می‌افزاید و موتور را به‌اندازهٔ
+همان دوره پیش می‌برد (قطعی، قابل‌اثباتِ آفلاین). `IAudioCaptureClient` سکوت
+(پرچم SILENT) می‌دهد و `IAudioClock` فرکانس/موقعیت را گزارش می‌کند.
+**پنجرهٔ thunk:** کیندهای WASAPI (۷..۱۳) با stride ۱۰۰ از `COMA_BASE=5000` به
+محدودهٔ input/COM سرریز می‌کردند، پس پنجرهٔ اختصاصی `COMW_BASE=6400` گرفتند؛
+`dispatch_comw`/`comw_nargs` شناسه را به COMA معادل ترجمه و از `dispatch_coma`
+بازاستفاده می‌کنند (QI/AddRef/Release + routing). `ComObj.kind=50+(kind-7)` بدون
+تداخل با input (۳۰..۳۱) و IMalloc (۴۰). Initialize در ۳۲-بیتی دو آرگومان i64
+(REFERENCE_TIME) دارد → ۸ اسلات dword (nargs=9 با this).
+**میکسر:** `sample_at` نمونه‌های ۸/۱۶/۲۴/۳۲-بیتی صحیح و float32 را می‌خواند
+(۲۴-بیتی sign-extend و >>8؛ float ×32767)؛ `Voice.float` برای shared-mode فلوت.

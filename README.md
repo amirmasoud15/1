@@ -94,10 +94,14 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   (`std::thread::scope`)، کش JIT با eviction داغ/سرد، `simorgh profile`
   (hotspotهای thunk/بلوک + JSON)، پروفایل هر برنامه `<exe>.simorgh`،
   تشخیص فرمت و عبور exit-code — راه‌اندازی تک‌دستوری
+- ✅ **WASAPI (جدید در ۰.۱۷)**: پناهگاه صدای مدرن ویندوز —
+  `IMMDeviceEnumerator`/`IMMDevice`/`IAudioClient`/`IAudioRenderClient`/
+  `IAudioCaptureClient`/`IAudioClock` روی میکسر نرم‌افزاری؛ خواندن نمونه‌های
+  ۸/۱۶/۲۴/۳۲-بیتی و float32؛ دموی `wasapidemo.exe` (تون ۴۴۰ هرتز)
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
-- ❌ Vulkan/SM2-SM3 کامل و WASAPI (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2 ✅)
+- ❌ Vulkan/SM2-SM3 کامل (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2/WASAPI ✅)
 - ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۷۴ thunk ✅)
 - ❌ catch کامل C++ EH و epilog-scanning (SEH x64/x86 جدولی ✅)، bound import
 - ❌ اجرای ARM64 (فعلاً فقط تشخیص داده می‌شود) و دستورات پیشرفتهٔ AVX/AVX-512
@@ -140,6 +144,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 | `src/jit.rs` | JIT بلوکیِ هم‌معماری (x86-64/x86/SSE): ترجمهٔ پویا + زنجیرهٔ بلوک + کش مقیاس‌پذیر با eviction داغ/سرد |
 | `src/unwind.rs`/`src/ldr.rs`/`src/rsrc.rs` | SEH x64 جدولی، ماژول‌های LDR/PEB، منابع `.rsrc`/رشته/آیکون/version |
 | `src/parallel.rs` | تبدیل موازی فریم‌بافر به RGBA روی ریسمان‌های میزبان (snapshot + باندهای سطری) |
+| `src/audio.rs` | میکسر نرم‌افزاری DirectSound8/XAudio2/winmm/WASAPI (۸/۱۶/۲۴/۳۲-بیتی + float) |
 | `src/profile.rs`/`src/appprofile.rs` | پروفایل hotspot (`simorgh profile`) و پروفایل هر برنامه (`<exe>.simorgh`) |
 | `src/display.rs` | نمایشگر زندهٔ فریم‌بافر نرم‌افزاری + سرور HTTP فقط-std (canvas مرورگر، ورودی) |
 | `src/selftest.rs` | برنامه‌های تست دست‌ساز + سازندهٔ PE مصنوعی (۶۴ و ۳۲ بیتی) |
@@ -272,6 +277,7 @@ simorgh selftest               # اجرای تست‌های درستیِ داخ�
 simorgh run examples/hello.exe     # برنامهٔ ۶۴ بیتی → Hello from Simorgh!
 simorgh run examples/hello32.exe   # برنامهٔ ۳۲ بیتی (stdcall) → Hello from Simorgh x86!
 simorgh game examples/game.exe --port 8080   # بازی Pong روی ۱۲۰ FPS (نمایشگر زنده)
+simorgh run examples/wasapidemo.exe --echo   # صدای WASAPI → WASAPI OK (تون ۴۴۰ هرتز)
 ```
 
 <div dir="rtl">
@@ -303,8 +309,9 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
   [PASS] sse_float        SSE2 (3+2)*2 = 10
   [PASS] pe32_stdcall     PE32 parse->load->IAT->stdcall ExitProcess(77)
   [PASS] seh_rsrc         x64 .pdata SEH (__except) + LoadString + FindResource/LockResource + TLS callback + delay import
+  [PASS] wasapi           WASAPI MMDeviceEnumerator->IAudioClient->IAudioRenderClient, 441 frames released
 
-15/15 tests passed
+16/16 tests passed
 ```
 
 ---
@@ -316,8 +323,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۱۹۵ تست واحد + ۲۳ تست integration (۲۱۸؛ هم‌ارزی JIT، رندر، پروفایل، موازی)
-simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری (مجموع ۲۳۳)
+cargo test          # ۲۰۰ تست واحد + ۲۵ تست integration (۲۲۵؛ هم‌ارزی JIT، رندر، پروفایل، موازی، WASAPI)
+simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مجموع ۲۴۱)
 ```
 
 <div dir="rtl">
@@ -330,7 +337,8 @@ simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری (مج�
 بازیِ ۱۲۰ فریمی) کامل است و از نقشهٔ ۱۰ مرحله‌ای، **هر ۱۰ مرحله انجام شده‌اند**: ۱ بارگذار DLL (۰.۷)، ۲ JIT ۳۲-بیتی (۰.۸)، ۳ SSE بسته‌ای (۰.۹)،
 ۴ GDI/DDraw/D3D7 نرم‌افزاری (۰.۱۰)، ۵ D3D9 نرم‌افزاری (۰.۱۱)، ۶ صدای
 نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵)، ۱۰ کارایی + تجربهٔ کاربری (۰.۱۶).
-**نقشهٔ ۱۰ مرحله‌ای کامل شد (v0.16.0).**
+**نقشهٔ ۱۰ مرحله‌ای کامل شد (v0.16.0).** توسعه پس از نقشه ادامه دارد:
+**مرحلهٔ ۱۱ — WASAPI (v0.17.0)** صدای مدرن ویندوز را افزود (۲۴ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
@@ -338,7 +346,7 @@ simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری (مج�
 ۲. **گسترش پوشش JIT** — REP/STOS و شیفت‌های حافظه‌ای برای fallback صفر (SSE بسته‌ای ✅ در ۰.۹).
 ۳. **اجرای ARM64** روی میزبان ARM64 (مفسر قابل‌حمل + JIT بومیِ ARM64) و AVX/AVX-512.
 ۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰ و D3D9 ✅ در ۰.۱۱؛ گام بعد ترجمهٔ کاملِ SM2/SM3 و نگاشت DXGI/Direct3D به Vulkan میزبان.
-۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد WASAPI و افکت‌ها.
+۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ و **WASAPI ✅ در ۰.۱۷** (IMMDeviceEnumerator/IAudioClient/render+capture) با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد افکت‌های XAudio2 و WASAPI exclusive.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.
 ۸. **SEH x64 + بارگذار کامل** — جدول `.pdata/.xdata`/raise64/DispatchException، LDR/PEB، TLS و callbackها، delay-import و منابع `.rsrc` ✅ در ۰.۱۵؛ گام بعد C++ EH کامل و bound import.
