@@ -71,10 +71,10 @@ pub struct Light {
     pub atten0: u32, pub atten1: u32, pub atten2: u32,
 }
 
-fn fb(x: u32) -> f32 { f32::from_bits(x) }
-fn tb(x: f32) -> u32 { x.to_bits() }
+pub(crate) fn fb(x: u32) -> f32 { f32::from_bits(x) }
+pub(crate) fn tb(x: f32) -> u32 { x.to_bits() }
 
-fn identity() -> [u32; 16] {
+pub(crate) fn identity() -> [u32; 16] {
     let mut m = [0u32; 16];
     m[0] = ONE; m[5] = ONE; m[10] = ONE; m[15] = ONE;
     m
@@ -258,13 +258,13 @@ pub fn device_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
     }
 }
 
-fn default_light() -> Light {
+pub(crate) fn default_light() -> Light {
     Light { kind: 3, diffuse: [ONE, ONE, ONE, ONE], ambient: [0, 0, 0, ONE],
         pos: [0, 0, 0], dir: [0, 0, ONE], atten0: ONE, atten1: 0, atten2: 0 }
 }
 
 // ---- matrix math (row-vector: v' = v * M) ----
-fn matmul(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
+pub(crate) fn matmul(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
     let mut c = [0u32; 16];
     for i in 0..4 {
         for j in 0..4 {
@@ -276,10 +276,10 @@ fn matmul(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
     c
 }
 
-struct TV { x: f32, y: f32, z: f32, rhw: f32, r: f32, g: f32, b: f32, a: f32, u: f32, v: f32 }
+pub(crate) struct TV { pub(crate) x: f32, pub(crate) y: f32, pub(crate) z: f32, pub(crate) rhw: f32, pub(crate) r: f32, pub(crate) g: f32, pub(crate) b: f32, pub(crate) a: f32, pub(crate) u: f32, pub(crate) v: f32 }
 
 /// FVF layout: (stride, has_normal, has_diffuse, has_specular, texcount, rhw).
-fn fvf_layout(fvf: u32) -> (u32, bool, bool, bool, u32, bool) {
+pub(crate) fn fvf_layout(fvf: u32) -> (u32, bool, bool, bool, u32, bool) {
     let rhw = fvf & 0x4 != 0;
     let normal = fvf & 0x10 != 0;
     let diffuse = fvf & 0x40 != 0;
@@ -294,7 +294,7 @@ fn fvf_layout(fvf: u32) -> (u32, bool, bool, bool, u32, bool) {
 }
 
 /// Read + transform one vertex into screen space with shading.
-fn fetch_vertex(cpu: &Cpu, dev: &Device, base: u64, fvf: u32) -> TV {
+pub(crate) fn fetch_vertex(cpu: &Cpu, dev: &Device, base: u64, fvf: u32) -> TV {
     let (stride, normal, diffuse, _spec, texcount, rhw) = fvf_layout(fvf);
     let _ = stride;
     let mut off = base;
@@ -341,7 +341,7 @@ fn fetch_vertex(cpu: &Cpu, dev: &Device, base: u64, fvf: u32) -> TV {
     TV { x: sx, y: sy, z: sz, rhw: srhw, r, g, b, a, u, v }
 }
 
-fn light_vertex(dev: &Device, nx: f32, ny: f32, nz: f32, px: f32, py: f32, pz: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn light_vertex(dev: &Device, nx: f32, ny: f32, nz: f32, px: f32, py: f32, pz: f32) -> (f32, f32, f32, f32) {
     // transform normal by world rotation
     let w = &dev.world;
     let tx = nx * fb(w[0]) + ny * fb(w[4]) + nz * fb(w[8]);
@@ -377,7 +377,7 @@ fn light_vertex(dev: &Device, nx: f32, ny: f32, nz: f32, px: f32, py: f32, pz: f
     (r.min(255.0), g.min(255.0), b.min(255.0), fb(dev.mat_diffuse[3]) * 255.0)
 }
 
-fn clear(cpu: &mut Cpu, dev: &mut Device, count: u32, rects: u64, flags: u32, color: u32, z: f32) {
+pub(crate) fn clear(cpu: &mut Cpu, dev: &mut Device, count: u32, rects: u64, flags: u32, color: u32, z: f32) {
     let s = match cpu.gfx.surfaces.get(&dev.target) { Some(v) => v.clone(), None => return };
     let argb = 0xFF00_0000 | (color & 0x00FF_FFFF);
     let do_target = flags & 1 != 0;
@@ -414,14 +414,14 @@ fn clear(cpu: &mut Cpu, dev: &mut Device, count: u32, rects: u64, flags: u32, co
     }
 }
 
-fn draw_primitive(cpu: &mut Cpu, dev: &mut Device, pt: u32, fvf: u32, verts: u64, count: u32) {
+pub(crate) fn draw_primitive(cpu: &mut Cpu, dev: &mut Device, pt: u32, fvf: u32, verts: u64, count: u32) {
     let (stride, _, _, _, _, _) = fvf_layout(fvf);
     let mut tvs: Vec<TV> = Vec::new();
     for i in 0..count as u64 { tvs.push(fetch_vertex(cpu, dev, verts + i * stride as u64, fvf)); }
     emit_primitives(cpu, dev, pt, &tvs);
 }
 
-fn draw_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, fvf: u32, verts: u64, indices: u64, ic: u32) {
+pub(crate) fn draw_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, fvf: u32, verts: u64, indices: u64, ic: u32) {
     let (stride, _, _, _, _, _) = fvf_layout(fvf);
     // transform the referenced vertices lazily via a cache
     let mut cache: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
@@ -439,7 +439,7 @@ fn draw_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, fvf: u32, verts: u64, 
     emit_indexed(cpu, dev, pt, &tvs, &idxs);
 }
 
-fn emit_primitives(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV]) {
+pub(crate) fn emit_primitives(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV]) {
     match pt {
         4 => { let mut i = 0; while i + 2 < v.len() { tri(cpu, dev, &v[i], &v[i + 1], &v[i + 2]); i += 3; } }
         5 => { let mut i = 0; while i + 2 < v.len() {
@@ -451,7 +451,7 @@ fn emit_primitives(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV]) {
     }
 }
 
-fn emit_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV], idx: &[usize]) {
+pub(crate) fn emit_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV], idx: &[usize]) {
     match pt {
         4 => { let mut i = 0; while i + 2 < idx.len() { tri(cpu, dev, &v[idx[i]], &v[idx[i + 1]], &v[idx[i + 2]]); i += 3; } }
         5 => { let mut i = 0; while i + 2 < idx.len() {
@@ -463,11 +463,11 @@ fn emit_indexed(cpu: &mut Cpu, dev: &mut Device, pt: u32, v: &[TV], idx: &[usize
     }
 }
 
-fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+pub(crate) fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
 
-fn tri(cpu: &mut Cpu, dev: &mut Device, a: &TV, b: &TV, c: &TV) {
+pub(crate) fn tri(cpu: &mut Cpu, dev: &mut Device, a: &TV, b: &TV, c: &TV) {
     let s = match cpu.gfx.surfaces.get(&dev.target) { Some(v) => v.clone(), None => return };
     let area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
     if area.abs() < 1e-7 { return; }
@@ -554,14 +554,14 @@ fn tri(cpu: &mut Cpu, dev: &mut Device, a: &TV, b: &TV, c: &TV) {
     }
 }
 
-fn depth_pass(func: u32, z: f32, refz: f32) -> bool {
+pub(crate) fn depth_pass(func: u32, z: f32, refz: f32) -> bool {
     match func {
         1 => false, 2 => z < refz, 3 => z == refz, 4 => z <= refz,
         5 => z > refz, 6 => z != refz, 7 => z >= refz, 8 => true, _ => true,
     }
 }
 
-fn blend_factor(dev: &Device, mode: u32, src: u32, dst: u32, which: bool) -> (f32, f32, f32, f32) {
+pub(crate) fn blend_factor(dev: &Device, mode: u32, src: u32, dst: u32, which: bool) -> (f32, f32, f32, f32) {
     let sa = ((src >> 24) & 0xFF) as f32 / 255.0;
     let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
     let sc = |sh: u32| ((src >> sh) & 0xFF) as f32 / 255.0;
@@ -582,7 +582,7 @@ fn blend_factor(dev: &Device, mode: u32, src: u32, dst: u32, which: bool) -> (f3
     }
 }
 
-fn blend(dev: &Device, src: u32, dst: u32) -> u32 {
+pub(crate) fn blend(dev: &Device, src: u32, dst: u32) -> u32 {
     let (sr, sg, sb, sa) = blend_factor(dev, dev.rs[RS_SRCBLEND], src, dst, true);
     let (dr, dg, db, da) = blend_factor(dev, dev.rs[RS_DESTBLEND], src, dst, false);
     let f = |sh: u32, s: f32, d: f32| -> u32 {
@@ -595,7 +595,7 @@ fn blend(dev: &Device, src: u32, dst: u32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
-fn sample_tex(cpu: &Cpu, dev: &Device, t: &Surface, u: f32, v: f32) -> u32 {
+pub(crate) fn sample_tex(cpu: &Cpu, dev: &Device, t: &Surface, u: f32, v: f32) -> u32 {
     let tw = t.w as f32; let th = t.h as f32;
     let addr_u = dev.tss[0][TSS_ADDRESSU];
     let addr_v = dev.tss[0][TSS_ADDRESSV];

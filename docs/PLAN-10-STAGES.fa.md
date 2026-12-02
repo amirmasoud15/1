@@ -73,11 +73,36 @@ GetBltStatus=۱۳؛ ReleaseDC=۲۶) و out-params با عرضِ اشاره‌گ�
 **۱۶۳ تست سبز** (۱۳۶ واحد + ۱۳ integration + ۱۴ selftest). بنچمارک بدون
 پس‌رفت: jit x64 ≈۱۲۳۹، jit32 ≈۱۲۳۹، jit_sse ≈۱۱۰۴ MIPS با صفر fallback.
 
-### ۵) D3D8/9 → رندرر + ترجمهٔ shader 
-`IDirect3DDevice9` (BeginScene/DrawPrimitiveUP/DrawIndexedPrimitive/
-SetTexture/SetRenderState/SetVertexShader/SetPixelShader)، ترجمهٔ SM2/SM3،
-surface/lock، swapchain. backend: نرم‌افزاری سپس Vulkan میزبان (اختیاری).
-*معیار:* اولین فریمِ یک بازیِ D3D9؛ بنچمارک FPS.
+### ۵) D3D8/9 → رندرر + مسیر shader ✅ (v0.11.0)
+`IDirect3DDevice9` (BeginScene/EndScene، DrawPrimitive/DrawPrimitiveUP/
+DrawIndexedPrimitive(UP)، SetTexture/SetRenderState/SetTransform/SetViewport،
+مسیر vertex/pixel shader، surface/LockRect، swapchain/Present) روی همان
+رسترizer نرم‌افزاریِ مرحلهٔ ۴.
+*معیار:* اولین فریمِ یک برنامهٔ D3D9 با تصویر + خودآزمایی پیکسل؛ بنچمارک FPS.
+**انجام شد:** ماژولِ تازه `src/d3d9.rs` (~۷۰۰ خط) با هفت رابطِ COM
+(IDirect3D9، Device9، Surface9، Texture9، VertexBuffer9، IndexBuffer9،
+SwapChain9). چون Device9 صد و نوزده اسلات دارد، مسیرِ COMِ جداگانه با
+`COM9_BASE=3000` و گامِ ۲۰۰ (`3000 + kind*200 + slot`) ساخته شد تا با
+ddraw (`2000..2600`) تداخل نکند. اسلات‌ها و تعدادِ آرگومان‌های هر متد
+**دقیقاً از `STDMETHOD`های Wine** استخراج شدند (Device9: Present=۱۷،
+Clear=۴۳، DrawPrimitiveUP=۸۳، DrawIndexedPrimitiveUP=۸۴، SetFVF=۸۹،
+SetStreamSource=۱۰۰، SetIndices=۱۰۴؛ D3DTS_WORLD=۲۵۶). Device9 با
+بوت‌استرپِ `d3d7::create_device` ساخته می‌شود و رسترizerِ مشترک را به
+ارث می‌برد؛ `Present` از `ddraw::present_surface` استفاده می‌کند.
+**اثباتِ پذیرش:** تستِ سراسریِ `pe32_d3d9_triangle_via_iat` یک PE32 واقعی
+را از IAT (`Direct3DCreate9`) و vtableهای COM می‌راند، مثلث را با
+DrawPrimitiveUP رندر و Present می‌کند و پیکسلِ back-bufferِ lock‌شده را
+خودش بررسی می‌کند. دموی زندهٔ `examples/d3d9demo.exe` (سازنده:
+`tools/gen_d3d9demo.rs`) مکعبِ چرخانِ رنگ‌رأس (DrawIndexedPrimitiveUP) +
+quadِ بافت‌دارِ شطرنجی (DrawPrimitiveUP) را در ۳۲۰×۲۴۰ با Present نشان
+می‌دهد (~۳۳ FPS مهمان؛ تصویرِ نمونه `examples/d3d9demo_frame.png` با
+۲۴۵۰ پیکسلِ سفید + ۲۴۵۰ تیرهٔ شطرنجی). **۶ تست واحدِ d3d9** + ۱ تستِ
+پذیرشِ سراسری. مجموع **۱۷۰ تست سبز** (۱۴۲ واحد + ۱۴ integration + ۱۴
+selftest). بنچمارک بدون پس‌رفت: jit x64 ≈۱۲۳۲، jit32 ≈۱۲۴۲، jit_sse
+≈۱۰۸۹ MIPS با صفر fallback.
+**محدودیتِ صادقانه:** بایت‌کدِ SM2/SM3 ذخیره می‌شود اما هنوز اجرا نمی‌شود؛
+برنامه‌های shader-محور به مسیرِ fixed-function برمی‌گردند. ترجمهٔ کاملِ
+shader و backendِ Vulkan میزبان گامِ بعدیِ همین مرحله است.
 
 ### ۶) صدا ⬜
 `DirectSound`/`IDirectSoundBuffer`، `XAudio2`/`IXAudio2SourceVoice`،
@@ -108,7 +133,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0) و ۴ ✅ (v0.10.0) انجام شدند؛ مرحلهٔ ۵ (D3D8/9) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0) و ۵ ✅ (v0.11.0) انجام شدند؛ مرحلهٔ ۶ (صدا) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

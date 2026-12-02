@@ -391,3 +391,113 @@ fn pe32_d3d7_triangle_via_iat() {
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(0), "guest pixel check failed (exit 99) — D3D7 render path broken");
 }
+
+// ---- Stage 5: a real PE32 guest drives D3D9 through its IAT + COM vtables,
+// renders a triangle with DrawPrimitiveUP, Presents, locks the back buffer and
+// verifies the pixel — hand-encoded x86, no host-side rendering shortcuts. ----
+#[test]
+fn pe32_d3d9_triangle_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("d3d9.dll", &["Direct3DCreate9"]),
+        ("kernel32.dll", &["ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    // Direct3DCreate9(SDKVersion=0x20) -> [0x7000]
+    d3d_push(&mut code, 0x20);
+    d3d_call_iat(&mut code, &mut sites);            // site 0 = d3d9
+    code.push(0xA3); code.extend_from_slice(&0x7000u32.to_le_bytes()); // mov [0x7000],eax
+    // CreateDevice(adapter=0, HAL=1, hwnd=0, behavior=0x20, params, out=0x7004)
+    d3d_push(&mut code, 0x7004);
+    d3d_push(&mut code, 0); let params_push = code.len() - 4;
+    d3d_push(&mut code, 0x20);
+    d3d_push(&mut code, 0);
+    d3d_push(&mut code, 1);
+    d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7000, 16);
+    // BeginScene
+    d3d_com_call(&mut code, 0x7004, 41);
+    // Clear(count=0, rects=0, flags=TARGET=1, color=0, z=1, stencil=0)
+    d3d_push(&mut code, 0);
+    d3d_push(&mut code, 0x3F80_0000);
+    d3d_push(&mut code, 0);
+    d3d_push(&mut code, 1);
+    d3d_push(&mut code, 0);
+    d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 43);
+    // SetRenderState(CULLMODE=22, NONE=1); SetRenderState(LIGHTING=137, 0)
+    d3d_push(&mut code, 1); d3d_push(&mut code, 22); d3d_com_call(&mut code, 0x7004, 57);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 137); d3d_com_call(&mut code, 0x7004, 57);
+    // SetFVF(XYZRHW|DIFFUSE = 0x44)
+    d3d_push(&mut code, 0x44); d3d_com_call(&mut code, 0x7004, 89);
+    // DrawPrimitiveUP(TRIANGLELIST=4, primcount=1, data, stride=20)
+    d3d_push(&mut code, 20);
+    d3d_push(&mut code, 0); let verts_push = code.len() - 4;
+    d3d_push(&mut code, 1);
+    d3d_push(&mut code, 4);
+    d3d_com_call(&mut code, 0x7004, 83);
+    // EndScene; Present(0,0,0,0)
+    d3d_com_call(&mut code, 0x7004, 42);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 17);
+    // GetBackBuffer(0,0,0,out=0x7008)
+    d3d_push(&mut code, 0x7008); d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 18);
+    // surface->LockRect(rect=0, out=0x6300, flags=0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x6300); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7008, 13);
+    // pixel(20,20): eax = pBits + 20*pitch + 80
+    code.push(0xA1); code.extend_from_slice(&0x6304u32.to_le_bytes()); // mov eax,[0x6304] pBits
+    code.extend_from_slice(&[0x8B, 0x0D]); code.extend_from_slice(&0x6300u32.to_le_bytes()); // mov ecx,[0x6300] pitch
+    code.extend_from_slice(&[0x6B, 0xC9, 20]);        // imul ecx,ecx,20
+    code.extend_from_slice(&[0x01, 0xC8]);            // add eax,ecx
+    code.extend_from_slice(&[0x83, 0xC0, 80]);        // add eax,80
+    code.extend_from_slice(&[0x8B, 0x00]);            // mov eax,[eax]
+    code.extend_from_slice(&[0x25, 0xFF, 0xFF, 0xFF, 0x00]); // and eax,0x00FFFFFF
+    code.extend_from_slice(&[0x3D, 0xFF, 0xFF, 0xFF, 0x00]); // cmp eax,0x00FFFFFF
+    let jz = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz ok
+    d3d_push(&mut code, 99); d3d_call_iat(&mut code, &mut sites); // site 1 = ExitProcess(99)
+    let ok_off = code.len();
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites);  // site 2 = ExitProcess(0)
+
+    // data blob: present params (56 bytes) + 3 vertices (60 bytes)
+    let mut msg = vec![0u8; 56 + 60];
+    msg[0..4].copy_from_slice(&64u32.to_le_bytes());   // BackBufferWidth
+    msg[4..8].copy_from_slice(&64u32.to_le_bytes());   // BackBufferHeight
+    msg[8..12].copy_from_slice(&22u32.to_le_bytes());  // X8R8G8B8
+    msg[12..16].copy_from_slice(&1u32.to_le_bytes());  // BackBufferCount
+    msg[24..28].copy_from_slice(&1u32.to_le_bytes());  // SwapEffect DISCARD
+    msg[32..36].copy_from_slice(&1u32.to_le_bytes());  // Windowed
+    msg[36..40].copy_from_slice(&1u32.to_le_bytes());  // EnableAutoDepthStencil
+    msg[40..44].copy_from_slice(&80u32.to_le_bytes()); // D16
+    let pts = [0x4120_0000u32, 0x4120_0000, 0x4248_0000, 0x4120_0000, 0x4120_0000, 0x4248_0000];
+    for i in 0..3 {
+        let b = 56 + i * 20;
+        msg[b..b+4].copy_from_slice(&pts[i*2].to_le_bytes());
+        msg[b+4..b+8].copy_from_slice(&pts[i*2+1].to_le_bytes());
+        msg[b+8..b+12].copy_from_slice(&0u32.to_le_bytes());          // z
+        msg[b+12..b+16].copy_from_slice(&0x3F80_0000u32.to_le_bytes()); // rhw=1
+        msg[b+16..b+20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // white
+    }
+
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat_d3d9 = pe0.image_base + pe0.imports[0].iat_rva as u64;
+    let iat_k = pe0.image_base + pe0.imports[1].iat_rva as u64;
+    code[sites[0]..sites[0]+4].copy_from_slice(&(iat_d3d9 as u32).to_le_bytes());
+    code[sites[1]..sites[1]+4].copy_from_slice(&(iat_k as u32).to_le_bytes());
+    code[sites[2]..sites[2]+4].copy_from_slice(&(iat_k as u32).to_le_bytes());
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    code[params_push..params_push+4].copy_from_slice(&base.to_le_bytes());
+    code[verts_push..verts_push+4].copy_from_slice(&(base + 56).to_le_bytes());
+    let next = 0x40_1000 + jz as u32 + 4;
+    let target = 0x40_1000 + ok_off as u32;
+    code[jz..jz+4].copy_from_slice(&target.wrapping_sub(next).to_le_bytes());
+
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 2_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0), "D3D9 guest self-check failed (exit {:?})", rep.exit_code);
+}

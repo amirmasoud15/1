@@ -127,17 +127,19 @@ Win32 هیچ «مرزِ فرآیندی» یا RPC ندارند — همه در �
   فاکتوریل با CALL/RET/IMUL، پل syscall، دستورات توسعه‌یافته، SBB/ADC،
   PE سرتاسری، hello از طریق جدول import واقعی، **REP MOVSB**، **SSE2 اسکالر**،
   و **PE32 با stdcall**.
-- **۱۳۶ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit/gdi/ddraw/d3d7 — شامل
+- **۱۴۲ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit/gdi/ddraw/d3d7/d3d9 — شامل
   چرخش‌ها، رشته‌ای، بیتی، x87 (۱۴)، relocation (۳)، فایل I/O (۵)،
   ریسمان/همگام‌سازی (۹)، SEH (۴)، پنجره (۲)، بارگذار DLL (۴)، حالت ۳۲ بیتی، صحتِ کش،
   **۱۷ تست SSE بسته‌ای**، **۳۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86+SSE،
-  و **۱۳ تست گرافیک**: gdi (۴: BitBlt/StretchBlt/TextOut/brush)، ddraw (۳: QI/refcount،
-  surface/lock/blt/flip، palette)، d3d7 (۵: clear، مثلث RHW، z-buffer، quadِ بافت‌دار، تبدیل‌ها))
-  + **۱۳ تست integration** (اجرای
+  و **۱۹ تست گرافیک**: gdi (۵: BitBlt/StretchBlt/TextOut/brush)، ddraw (۳: QI/refcount،
+  surface/lock/blt/flip، palette)، d3d7 (۵: clear، مثلث RHW، z-buffer، quadِ بافت‌دار، تبدیل‌ها)،
+  d3d9 (۶: create/QI، clear+present، مثلث RHW، vertex-buffer، بافت+sampler، تبدیل WORLD))
+  + **۱۴ تست integration** (اجرای
   نمونه‌های همراه، رندر بازی، هم‌ارزی JIT روی PE واقعی، ریسمان با IAT واقعی،
   EXE ← IAT ← DLL واقعیِ روی دیسک، و **پذیرشِ D3D7: یک PE32 که DD7+D3D7 را
-  از IAT/COM می‌راند و پیکسلِ flip‌شده را خودآزمایی می‌کند**).
-- مجموعاً **۱۶۳ تست، همگی پاس**.
+  از IAT/COM می‌راند و پیکسلِ flip‌شده را خودآزمایی می‌کند**، و **پذیرشِ D3D9:
+  یک PE32 که D3D9 را از IAT/COM می‌راند و پیکسلِ Present‌شده را خودآزمایی می‌کند**).
+- مجموعاً **۱۷۰ تست، همگی پاس**.
 
 ## ۷.۵. JIT بلوکی و نمایشگر زنده (نسخهٔ 0.4)
 
@@ -198,6 +200,25 @@ vtableهای COM می‌راند و پیکسلِ رندرشده را بررسی 
 `examples/d3d7demo.exe` (سازنده `tools/gen_d3d7demo.rs`) مکعبِ چرخانِ رنگ‌رأس +
 quadِ بافت‌دارِ شطرنجی را در ۳۲۰×۲۴۰ با Flip به نمایشگر می‌دهد؛ endpoint تازهٔ
 `/png` اسکرین‌شاتِ قابل‌راستی‌آزمایی می‌دهد (`examples/d3d7demo_frame.png`).
+
+## ۷.۷. گرافیک D3D9 نرم‌افزاری (نسخهٔ 0.11)
+
+ماژولِ `src/d3d9.rs` هفت رابطِ COMِ D3D9 را روی رسترizerِ مشترکِ مرحلهٔ ۴
+پیاده می‌کند: IDirect3D9، IDirect3DDevice9، IDirect3DSurface9،
+IDirect3DTexture9، IDirect3DVertexBuffer9، IDirect3DIndexBuffer9 و
+IDirect3DSwapChain9. چون Device9 صد و نوزده اسلات دارد، مسیرِ COMِ جداگانه
+`COM9_BASE=3000` با گامِ ۲۰۰ (`3000 + kind*200 + slot`) ساخته شد تا با
+ddraw (`2000..2600`) تداخل نکند؛ اسلات‌ها و تعدادِ آرگومان‌ها دقیقاً از
+`STDMETHOD`های Wine استخراج شدند. Device9 با بوت‌استرپِ `d3d7::create_device`
+ساخته می‌شود و `Present` از `ddraw::present_surface` بهره می‌برد.
+پوشش: BeginScene/EndScene، Clear، DrawPrimitive(UP)/DrawIndexedPrimitive(UP)،
+SetTransform/SetViewport/SetRenderState/SetTexture/SetSamplerState،
+SetStreamSource/SetIndices/SetFVF، CreateTexture/CreateVertexBuffer/
+CreateIndexBuffer، surface/LockRect و swapchain/Present. بایت‌کدِ SM2/SM3
+ذخیره می‌شود ولی هنوز اجرا نمی‌شود (fallback به fixed-function).
+**اثبات:** `pe32_d3d9_triangle_via_iat` + دموی `examples/d3d9demo.exe`
+(سازنده `tools/gen_d3d9demo.rs`، مکعبِ چرخان + quadِ بافت‌دار، ~۳۳ FPS،
+تصویر `examples/d3d9demo_frame.png`).
 
 ## ۸. نقشهٔ راه (صادقانه)
 

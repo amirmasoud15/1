@@ -28,6 +28,7 @@ pub mod sse;
 pub mod gdi;
 pub mod ddraw;
 pub mod d3d7;
+pub mod d3d9;
 pub mod cpu;
 pub mod pe;
 pub mod loader;

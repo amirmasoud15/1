@@ -196,6 +196,7 @@ pub const TH_DDRAWCREATE: u32 = 160;
 pub const TH_DDRAWCREATEEX: u32 = 161;
 pub const TH_DDRAWENUMERATEA: u32 = 162;
 pub const TH_DDRAWENUMERATEEXA: u32 = 163;
+pub const TH_DIRECT3DCREATE9: u32 = 164;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -363,6 +364,7 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_DDRAWCREATEEX, "ddraw!DirectDrawCreateEx"),
     (TH_DDRAWENUMERATEA, "ddraw!DirectDrawEnumerateA"),
     (TH_DDRAWENUMERATEEXA, "ddraw!DirectDrawEnumerateExA"),
+    (TH_DIRECT3DCREATE9, "d3d9!Direct3DCreate9"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -515,7 +517,9 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_DDRAWCREATEEX => 4,
         TH_DDRAWENUMERATEA => 2,
         TH_DDRAWENUMERATEEXA => 3,
+        TH_DIRECT3DCREATE9 => 1,
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
+        id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
         _ => 0,
     }
 }
@@ -1261,7 +1265,9 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_DDRAWCREATE => crate::ddraw::ddraw_create(cpu, false),
         TH_DDRAWCREATEEX => crate::ddraw::ddraw_create(cpu, true),
         TH_DDRAWENUMERATEA | TH_DDRAWENUMERATEEXA => crate::ddraw::ddraw_enumerate(cpu),
+        TH_DIRECT3DCREATE9 => crate::d3d9::create_d3d9(cpu),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
+        id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).
             let label = cpu.thunk_labels.get(&id).cloned()

@@ -527,8 +527,14 @@ fn surf_flip(cpu: &mut Cpu, this: u64, s: &Surface) {
 /// Push the primary surface's pixels to the live display (if attached).
 pub fn present_primary(cpu: &mut Cpu) {
     let prim = cpu.gfx.primary;
-    if prim == 0 { return; }
-    let s = match cpu.gfx.surfaces.get(&prim) { Some(v) => v.clone(), None => return };
+    present_surface(cpu, prim);
+}
+
+/// Present any guest surface (by COM object addr) to the live display. Shared
+/// by DirectDraw Flip and D3D9 Present.
+pub fn present_surface(cpu: &mut Cpu, surf: u64) {
+    if surf == 0 { return; }
+    let s = match cpu.gfx.surfaces.get(&surf) { Some(v) => v.clone(), None => return };
     let disp = match &cpu.display { Some(d) => d.clone(), None => return };
     let n = (s.w as usize) * (s.h as usize);
     let mut rgba = vec![0u8; n * 4];

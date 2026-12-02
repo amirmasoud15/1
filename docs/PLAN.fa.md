@@ -277,5 +277,22 @@ PE32 واقعی را از IAT/COM می‌راند و پیکسلِ flip‌شده 
 زندهٔ `examples/d3d7demo.exe` مکعبِ چرخانِ رنگ‌رأس + quadِ بافت‌دارِ شطرنجی را
 در ۳۲۰×۲۴۰ با Flip به نمایشگر می‌دهد (~۲۸ FPS مهمان). **نتیجه:** ۱۳ تست واحدِ
 گرافیک + ۱ تستِ پذیرشِ سراسری؛ مجموع ۱۶۳/۱۶۳ سبز. بنچمارک بدون پس‌رفت
-(jit x64 ≈۱۲۳۹، jit32 ≈۱۲۳۹، jit_sse ≈۱۱۰ MIPS، صفر fallback). گام بعد:
+(jit x64 ≈۱۲۳۹، jit32 ≈۱۲۳۹، jit_sse ≈۱۱۰۴ MIPS، صفر fallback). گام بعد:
 **D3D8/9** (مرحلهٔ ۵).
+
+## مرحلهٔ ۱۷ — D3D9 نرم‌افزاری (v0.11) ✅
+ماژولِ `src/d3d9.rs` هفت رابطِ COMِ D3D9 را پیاده می‌کند (IDirect3D9،
+Device9، Surface9، Texture9، VertexBuffer9، IndexBuffer9، SwapChain9) روی
+رسترizerِ مشترکِ مرحلهٔ ۴. مسیرِ COMِ جداگانه `COM9_BASE=3000` با گامِ ۲۰۰
+چون Device9 صد و نوزده اسلات دارد؛ اسلات‌ها و nargs دقیقاً از Wine.
+BeginScene/EndScene، Clear، DrawPrimitive(UP)/DrawIndexedPrimitive(UP)،
+SetTransform/SetViewport/SetRenderState/SetTexture/SetSamplerState،
+SetStreamSource/SetIndices/SetFVF، surface/LockRect و swapchain/Present.
+بایت‌کدِ SM2/SM3 ذخیره می‌شود ولی هنوز اجرا نمی‌شود (fallback به
+fixed-function) — ترجمهٔ کاملِ shader گامِ بعدیِ همین مرحله است.
+**اثبات:** تستِ `pe32_d3d9_triangle_via_iat` (مثلثِ DrawPrimitiveUP +
+Present + خودآزمایی پیکسل) و دموی زندهٔ `examples/d3d9demo.exe` (مکعبِ
+چرخان + quadِ بافت‌دار، ~۳۳ FPS، تصویر `examples/d3d9demo_frame.png`).
+**۱۷۰ تست سبز** (۱۴۲ واحد + ۱۴ integration + ۱۴ selftest)؛ بنچمارک بدون
+پس‌رفت (jit x64 ≈۱۲۳۲، jit32 ≈۱۲۴۲، jit_sse ≈۱۰۸۹ MIPS، صفر fallback).
+گام بعد: **صدا** (مرحلهٔ ۶).

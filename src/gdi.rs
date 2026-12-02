@@ -51,6 +51,12 @@ pub struct Gfx {
     pub coop_hwnd: u64,
     pub coop_flags: u32,
     pub com_ready: bool,
+    // Direct3D 9
+    pub devices9: HashMap<u64, crate::d3d9::Device9>,
+    pub vb9: HashMap<u64, crate::d3d9::Buffer9>,
+    pub ib9: HashMap<u64, crate::d3d9::Buffer9>,
+    pub shaders9: HashMap<u64, Vec<u32>>,
+    pub com9_ready: bool,
 }
 
 impl Gfx {
@@ -61,6 +67,8 @@ impl Gfx {
             devices: HashMap::new(), primary: 0,
             mode_w: 640, mode_h: 480, mode_bpp: 32,
             coop_hwnd: 0, coop_flags: 0, com_ready: false,
+            devices9: HashMap::new(), vb9: HashMap::new(), ib9: HashMap::new(),
+            shaders9: HashMap::new(), com9_ready: false,
         }
     }
 }

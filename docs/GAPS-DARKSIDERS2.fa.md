@@ -200,15 +200,17 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 
 ### ه) گرافیک Direct3D 9 — 🔴 بحرانی (بزرگ‌ترین شکاف)
 
-> پایهٔ گرافیکِ نرم‌افزاری (GDI/DDraw7/D3D7) در **v0.10** پیاده و تست شد؛
-> کارِ D3D9 می‌تواند روی همان رسترizer/مسیر COM ساخته شود (هنوز 🔴).
+> پایهٔ گرافیکِ نرم‌افزاری (GDI/DDraw7/D3D7) در **v0.10** و **D3D9** در
+> **v0.11** پیاده و تست شد (fixed-function؛ بایت‌کدِ SM2/SM3 هنوز اجرا
+> نمی‌شود). مسیرِ COM و رسترizerِ مشترک آماده است؛ ترجمهٔ کاملِ shader و
+> backendِ Vulkan میزبان هنوز 🔴.
 
 بازی تماماً روی D3D9 رندر می‌کند. این یک زیرسیستم کامل است، نه چند thunk.
 
-- [ ] 🔴 **`Direct3DCreate9` + `IDirect3D9`**: `GetAdapterCount/GetDeviceCaps/
+- [x] 🟢 **`Direct3DCreate9` + `IDirect3D9`** (v0.11): `GetAdapterCount/GetDeviceCaps/
   CheckDeviceType/CheckDeviceFormat/GetAdapterDisplayMode/CreateDevice`.
   تلاش: زیاد.
-- [ ] 🔴 **`IDirect3DDevice9`**: `BeginScene/EndScene/Present/Clear/
+- [x] 🟢 **`IDirect3DDevice9`** (v0.11، fixed-function): `BeginScene/EndScene/Present/Clear/
   SetRenderState/SetSamplerState/SetTexture/SetStreamSource/SetIndices/
   SetVertexDeclaration/SetFVF/DrawPrimitive(DP)/DrawIndexedPrimitive(IP)/
   SetVertexShader/SetPixelShader/SetVertexShaderConstantF/SetPixelShaderConstantF/
