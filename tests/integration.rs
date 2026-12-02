@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 16);
+    assert_eq!(results.len(), 17);
 }
 
 /// End-to-end: a PE32 whose import table names the new thread/sync APIs
@@ -1024,7 +1024,7 @@ fn wasapi_selftest_fixture_passes() {
 // ---------------------------------------------------------------------------
 #[test]
 fn portable_interpreter_matches_jit_on_all_demos() {
-    let demos = ["hello.exe", "hello32.exe", "sehdemo.exe", "wasapidemo.exe"];
+    let demos = ["hello.exe", "hello32.exe", "sehdemo.exe", "wasapidemo.exe", "cxxehdemo.exe"];
     for name in demos {
         let path = format!("examples/{name}");
         let raw = std::fs::read(&path).unwrap_or_else(|_| panic!("missing {path}"));
@@ -1052,4 +1052,46 @@ fn filesystem_apis_via_guest_pe() {
     assert_eq!(names, vec!["one.dat", "two.dat"]);
     assert_eq!(entries[0].size, 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 13 acceptance: a PE32+ that throws a C++ `Derived` object and catches it
+// by `Base&` through a real __CxxFrameHandler3 FuncInfo, exercising the full
+// loader + JIT path (run_pe_bytes) and the interpreter marker path.
+// ---------------------------------------------------------------------------
+#[test]
+fn cxxeh_throw_catch_via_guest_pe() {
+    let (raw, _caught) = simorgh::selftest::cxxeh_fixture();
+    let rep = simorgh::run_pe_bytes(raw, false, 2_000_000).expect("run");
+    assert_eq!(rep.exit_code, Some(0), "warnings: {:?}", rep.warnings);
+    assert!(rep.unresolved_imports.is_empty(), "{:?}", rep.unresolved_imports);
+    let out = String::from_utf8_lossy(&rep.output);
+    assert!(out.contains("CXX EH OK"), "catch body output missing: {:?}", out);
+}
+
+/// The same C++ EH image through the interpreter, asserting the caught Base
+/// subobject value (PMD displacement + by-reference placement) landed in the
+/// guest's marker slot.
+#[test]
+fn cxxeh_catch_object_marker_interpreter() {
+    let (raw, caught) = simorgh::selftest::cxxeh_fixture();
+    let pe = simorgh::pe::PeFile::parse(raw).unwrap();
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = "cxxehdemo.exe".into();
+    cpu.register_exe_module("cxxehdemo.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(simorgh::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = simorgh::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 2_000_000;
+    cpu.init_process(pe.image_base);
+    cpu.init_tls_module(&pe, pe.image_base);
+    cpu.run().unwrap();
+    assert_eq!(cpu.exit_code, Some(0));
+    assert!(unres.is_empty());
+    assert_eq!(cpu.mem.r32(caught), 0x00C0_FFEE, "caught Base.value via PMD subobject + by-ref");
 }

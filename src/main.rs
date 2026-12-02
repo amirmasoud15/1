@@ -254,15 +254,15 @@ fn cmd_doctor() -> ExitCode {
         println!("  kernel:         {}", v.trim());
     }
     println!("  host cores:     {} (rasterizer workers; SIMORGH_THREADS overrides)", simorgh::parallel::workers());
-    println!("  Win32 thunks:   392 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version)");
+    println!("  Win32 thunks:   393 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version/msvcrt)");
     println!("  subsystems:     GDI · DirectDraw/D3D7 · D3D9 (software) · DirectSound/XAudio2/winmm/WASAPI");
-    println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH");
+    println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH · x64 C++ EH");
     println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay/bound-import · .rsrc resources");
     println!("  filesystem:     CreateFile/read/write · FindFirst/Next · dirs · 64-bit size/pointer");
     println!("  acceleration:   block JIT (x64+x86+SSE) with hot-block cache eviction");
     println!("  parallelism:    host-worker framebuffer conversion (std::thread::scope)");
     println!();
-    println!("  status: stages 1-10 of the roadmap complete — run `simorgh selftest` to verify.");
-    println!("  scope:  not full Windows parity yet (Vulkan/WASAPI/full C++ EH are roadmap).");
+    println!("  status: stages 1-13 complete (17 selftests) — run `simorgh selftest` to verify.");
+    println!("  scope:  not full Windows parity yet (Vulkan/D3D11 · .NET/CLR · C++ EH destructor replay are roadmap).");
     ExitCode::SUCCESS
 }

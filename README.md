@@ -101,14 +101,18 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 - ✅ **فایل‌سیستم کامل + bound import (جدید در ۰.۱۸)**: `FindFirstFile/FindNextFile/
   FindClose` (glob)، `CreateDirectory/RemoveDirectory/DeleteFile/MoveFile/CopyFile`،
   `GetFileSizeEx/SetFilePointerEx/SetEndOfFile`؛ بارگذاری bound import (دایرکتوری ۱۱)
+- ✅ **C++ EH کاملِ catch (جدید در ۰.۱۹)**: پرتاب `۰xE۰۶D۷۳۶۳` با `_CxxThrowException`،
+  تجزیهٔ `ThrowInfo`/`CatchableTypeArray` و تطبیق نوع از روی RTTI (نام آراسته)،
+  catch کلاس پایه با جابه‌جایی PMD، catch(...) و const، گرفتن by-value/by-reference؛
+  دیسپچ `__CxxFrameHandler3/4` از روی `FuncInfo` در `.pdata/.xdata` — دموی `cxxehdemo.exe`
 - ✅ **حمل‌پذیری سه‌معماری**: مفسر قابل‌حمل روی Linux **x86 / x64 / ARM64** با
   معناشناسی یکسان (اثبات‌شده با تستِ هم‌ارزی مفسر/JIT)؛ JIT روی میزبان x86-64
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
 - ❌ Vulkan/SM2-SM3 کامل (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2/WASAPI ✅)
-- ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۹۲ thunk ✅)
-- ❌ catch کامل C++ EH و epilog-scanning (SEH x64/x86 جدولی ✅؛ bound import ✅)
+- ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۹۳ thunk ✅)
+- ❌ بازپخش destructor/unwind-map در C++ EH و epilog-scanning (catch کاملِ C++ EH ✅ در ۰.۱۹؛ SEH x64/x86 ✅)
 - ❌ اجرای ARM64 (فعلاً فقط تشخیص داده می‌شود) و دستورات پیشرفتهٔ AVX/AVX-512
 - ❌ پوشش کامل ISA در JIT (برخی دستورهای نادر مثل REP/STOS به مفسر برمی‌گردند)
 
@@ -147,7 +151,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 | `src/pe.rs` | تحلیل و بارگذاری PE32/PE32+، تشخیص معماری، import و IAT |
 | `src/win32.rs` | لایهٔ Win32 به‌صورت thunk (x64 و stdcall) + پل syscall؛ بدون DLL واقعی ویندوز |
 | `src/jit.rs` | JIT بلوکیِ هم‌معماری (x86-64/x86/SSE): ترجمهٔ پویا + زنجیرهٔ بلوک + کش مقیاس‌پذیر با eviction داغ/سرد |
-| `src/unwind.rs`/`src/ldr.rs`/`src/rsrc.rs` | SEH x64 جدولی، ماژول‌های LDR/PEB، منابع `.rsrc`/رشته/آیکون/version |
+| `src/unwind.rs`/`src/cxxeh.rs`/`src/ldr.rs`/`src/rsrc.rs` | SEH x64 جدولی + C++ EH (تطبیق catch)، ماژول‌های LDR/PEB، منابع `.rsrc`/رشته/آیکون/version |
 | `src/parallel.rs` | تبدیل موازی فریم‌بافر به RGBA روی ریسمان‌های میزبان (snapshot + باندهای سطری) |
 | `src/audio.rs` | میکسر نرم‌افزاری DirectSound8/XAudio2/winmm/WASAPI (۸/۱۶/۲۴/۳۲-بیتی + float) |
 | `src/profile.rs`/`src/appprofile.rs` | پروفایل hotspot (`simorgh profile`) و پروفایل هر برنامه (`<exe>.simorgh`) |
@@ -283,6 +287,7 @@ simorgh run examples/hello.exe     # برنامهٔ ۶۴ بیتی → Hello from
 simorgh run examples/hello32.exe   # برنامهٔ ۳۲ بیتی (stdcall) → Hello from Simorgh x86!
 simorgh game examples/game.exe --port 8080   # بازی Pong روی ۱۲۰ FPS (نمایشگر زنده)
 simorgh run examples/wasapidemo.exe --echo   # صدای WASAPI → WASAPI OK (تون ۴۴۰ هرتز)
+simorgh run examples/cxxehdemo.exe --echo    # پرتاب/گرفتن C++ → CXX EH OK (catch کلاس پایه)
 ```
 
 <div dir="rtl">
@@ -315,8 +320,9 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
   [PASS] pe32_stdcall     PE32 parse->load->IAT->stdcall ExitProcess(77)
   [PASS] seh_rsrc         x64 .pdata SEH (__except) + LoadString + FindResource/LockResource + TLS callback + delay import
   [PASS] wasapi           WASAPI MMDeviceEnumerator->IAudioClient->IAudioRenderClient, 441 frames released
+  [PASS] cxxeh            x64 C++ EH: throw Derived -> catch(Base&) via FuncInfo, PMD subobject + by-ref placement
 
-16/16 tests passed
+17/17 tests passed
 ```
 
 ---
@@ -346,8 +352,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۲۰۷ تست واحد + ۲۷ تست integration (۲۳۴؛ هم‌ارزی JIT/مفسر، رندر، پروفایل، موازی، WASAPI، فایل‌سیستم)
-simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مجموع ۲۵۰)
+cargo test          # ۲۱۳ تست واحد + ۲۹ تست integration (۲۴۲؛ هم‌ارزی JIT/مفسر، رندر، پروفایل، موازی، WASAPI، فایل‌سیستم، C++ EH)
+simorgh selftest    # ۱۷ تست end-to-end داخل خود باینری (مجموع ۲۵۹)
 ```
 
 <div dir="rtl">
@@ -362,8 +368,8 @@ simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مج�
 نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵)، ۱۰ کارایی + تجربهٔ کاربری (۰.۱۶).
 **نقشهٔ ۱۰ مرحله‌ای کامل شد (v0.16.0).** توسعه پس از نقشه ادامه دارد:
 **مرحلهٔ ۱۱ — WASAPI (v0.17.0)** صدای مدرن ویندوز را افزود و **مرحلهٔ ۱۲ —
-فایل‌سیستم کامل + bound import + اثبات حمل‌پذیری x86/x64/ARM64 (v0.18.0)**
-(۲۵۰ تست سبز).
+فایل‌سیستم کامل + bound import + اثبات حمل‌پذیری x86/x64/ARM64 (v0.18.0)** و
+**مرحلهٔ ۱۳ — C++ EH کاملِ catch (v0.19.0)** (مجموع ۲۵۹ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
@@ -374,7 +380,7 @@ simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مج�
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ و **WASAPI ✅ در ۰.۱۷** (IMMDeviceEnumerator/IAudioClient/render+capture) با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد افکت‌های XAudio2 و WASAPI exclusive.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.
-۸. **SEH x64 + بارگذار کامل** — جدول `.pdata/.xdata`/raise64/DispatchException، LDR/PEB، TLS و callbackها، delay-import و منابع `.rsrc` ✅ در ۰.۱۵؛ گام بعد C++ EH کامل و bound import.
+۸. **SEH x64 + بارگذار کامل** — جدول `.pdata/.xdata`/raise64/DispatchException، LDR/PEB، TLS و callbackها، delay-import و منابع `.rsrc` ✅ در ۰.۱۵؛ C++ EH کاملِ catch ✅ در ۰.۱۹ و bound import ✅ در ۰.۱۸؛ گام بعد بازپخش destructor و epilog-scanning.
 ۹. **کارایی + تجربهٔ کاربری** — رسترizer موازی میزبان، کش JIT با eviction داغ/سرد، `simorgh profile`، پروفایل هر برنامه و UX تک‌دستوری ✅ در ۰.۱۶؛ گام بعد زمان‌بند موازی مهمان و Vulkan.
 ۱۰. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
 

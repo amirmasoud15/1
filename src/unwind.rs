@@ -341,11 +341,68 @@ fn ctx_load(cpu: &mut Cpu, ctx: u64, words: &[u64]) {
 }
 
 /// Two-pass table dispatch. `rec`/`ctx` are guest addresses (EXCEPTION_RECORD64
+/// C++ exception dispatch (stage 13): walk frames, match the thrown type against
+/// each frame's FuncInfo catch handlers, place the catch object, and transfer to
+/// the catch body. Catch-object placement uses the matching frame's RSP as the
+/// base (dispCatchObj is relative to it).
+fn dispatch_cxx(cpu: &mut Cpu, rec: u64, ctx: u64) -> bool {
+    let code = cpu.mem.r32(rec);
+    let obj = cpu.mem.r64(rec + 0x28);        // ExceptionInformation[1]
+    let throw_info = cpu.mem.r64(rec + 0x30); // [2]
+    let img_base = cpu.mem.r64(rec + 0x38);   // [3]
+    let thrown = crate::cxxeh::parse_thrown(cpu, throw_info, img_base);
+    let mut guard = 0;
+    while guard < 512 {
+        guard += 1;
+        let pc = cpu.mem.r64(ctx + CTX_RIP);
+        if pc == 0 { break; }
+        if let Some((base, b, _e, u)) = lookup(cpu, pc) {
+            let ui = decode_unwind(cpu, base, u);
+            // For __CxxFrameHandler3/4 the UNWIND_INFO HandlerData DWORD is the
+            // *RVA* of the FuncInfo (not inline data as with __C_specific_handler).
+            if ui.handler != 0 {
+                let fi_rva = cpu.mem.r32(ui.handler_data);
+                let func_info = base.wrapping_add(fi_rva as u64);
+                if crate::cxxeh::is_funcinfo(cpu, func_info) {
+                    if let Some(m) = crate::cxxeh::find_handler(cpu, base, func_info, &thrown) {
+                        // Establisher frame: FP-based if SET_FPREG is active in the
+                        // body, else the current (post-prolog) RSP. dispCatchObj is
+                        // measured from it.
+                        let off_in_fn = (pc - (base + b as u64)) as u8;
+                        let fp_active = ui.frame_reg != 0
+                            && (off_in_fn >= ui.prolog_size
+                                || ui.codes.iter().any(|c| c.1 == 3 && c.0 <= off_in_fn));
+                        let frame_base = if fp_active {
+                            cpu.mem.r64(ctx + REG_OFF[ui.frame_reg as usize]).wrapping_sub(ui.frame_off)
+                        } else {
+                            cpu.mem.r64(ctx + CTX_RSP)
+                        };
+                        let slot = (frame_base as i64 + m.disp as i64) as u64;
+                        crate::cxxeh::place_object(cpu, &m, &thrown, obj, slot);
+                        let body = base + m.handler_rva as u64;
+                        cpu.mem.w64(ctx + CTX_RIP, body);
+                        cpu.mem.w64(ctx + CTX_RSP, frame_base & !15u64);
+                        cpu.mem.w32(rec + 4, cpu.mem.r32(rec + 4) | EXCEPTION_TARGET_UNWIND);
+                        restore_context64(cpu, ctx);
+                        return true;
+                    }
+                }
+            }
+        }
+        if virtual_unwind(cpu, pc, ctx).is_none() { break; }
+    }
+    unhandled64(cpu, rec, ctx, code);
+    true
+}
+
 /// + CONTEXT). Returns true when the exception was handled (CPU redirected or
 /// process terminated by the unhandled filter).
 pub fn dispatch(cpu: &mut Cpu, rec: u64, ctx: u64) -> bool {
     cpu.ensure_main_thread();
     let code = cpu.mem.r32(rec);
+    if code == crate::cxxeh::CXX_EXCEPTION_CODE {
+        return dispatch_cxx(cpu, rec, ctx);
+    }
     // Preserve the fault context at ctx + CTX_SIZE for pass 2.
     for k in 0..CTX_SIZE / 8 {
         cpu.mem.w64(ctx + CTX_SIZE + k * 8, cpu.mem.r64(ctx + k * 8));

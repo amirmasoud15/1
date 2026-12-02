@@ -459,3 +459,43 @@ C++ EH کامل، یا زمان‌بند موازی مهمان.
 ۲۵۰ تست سبز (۲۰۷ واحد + ۲۷ integration + ۱۶ selftest). ۳۹۲ thunk.
 گام بعدی: C++ EH کامل (catch matching نوع RTTI)، JITِ AArch64 برای شتاب بومی روی
 ARM64، یا Vulkan/SM2-SM3.
+
+## مرحلهٔ ۲۵ — C++ EH کاملِ catch: تطبیق نوع RTTI (v۰.۱۹) ✅
+
+### موتور C++ EH (`src/cxxeh.rs`)
+- پرتاب C++ کد ویندوزی `۰xE۰۶D۷۳۶۳` ("msc") دارد با `ExceptionInformation =
+  {EH_MAGIC ۰x۱۹۹۳۰۵۲۰, pObject, pThrowInfo, imageBase}`. thunkِ `_CxxThrowException`
+  (id ۳۹۳) این رکورد را می‌سازد و `RaiseException` می‌کند (x64 چهار آرگومان، x86 سه).
+- `parse_thrown`: تجزیهٔ `ThrowInfo` → `CatchableTypeArray` → `CatchableType[]`؛ هر
+  نوعِ catchable نامِ آراستهٔ `TypeDescriptor` (مثل `.?AVBase@@`)، جابه‌جایی PMD
+  (`mdisp`)، اندازه و copy-ctor دارد. آرایه از پیش شامل کلاس‌های پایه است، پس تطبیق
+  فقط مقایسهٔ نام است — بدون پیمایش سلسله‌مراتب در زمان اجرا.
+- `find_handler`: تجزیهٔ `FuncInfo3` (magic، `nTryBlocks`، `pTryBlockMap`) →
+  `TryBlockMapEntry` (stride ۲۰) → `HandlerType` (stride ۲۰): `adjectives`
+  (bit۰ const، bit۳ by-reference)، `pType` (۰ = catch(...))، `dispCatchObj`،
+  `dispOfHandler`. شیء const به handlerِ ارجاعِ غیر-const بسته نمی‌شود.
+- `place_object`: by-reference اشاره‌گر به زیرشیء (`obj + mdisp`) را می‌نویسد؛
+  by-value به‌اندازهٔ `size` کپی می‌کند یا copy-ctor را صدا می‌زند.
+
+### دیسپچ (`src/unwind.rs`)
+- `dispatch` برای کد `۰xE۰۶D۷۳۶۳` به `dispatch_cxx` می‌رود: پیمایش فریم‌ها،
+  خواندن `FuncInfo` از `HandlerData` (که در `__CxxFrameHandler3/4` یک **RVA** است نه
+  دادهٔ inline)، تطبیق، قراردادن شیء در `establisher + dispCatchObj` (با پشتیبانی
+  FP-frame)، و انتقال `RIP = base + handler_rva`، `RSP = establisher`.
+- thunkهای `__CxxFrameHandler3/4` (۳۴۹/۳۵۰) برای resolve شدن import هستند؛
+  دیسپچ واقعی داخل unwind انجام می‌شود (مثل `__C_specific_handler`).
+
+### اثبات
+- دموی `examples/cxxehdemo.exe` (PE32+، ۴۱۶۰ بایت): شیء `Derived` (زیرشیء
+  `Base` در offset ۸) پرتاب می‌شود و با `catch(Base& e)` از روی `FuncInfo` واقعی
+  گرفته می‌شود؛ مقدار `Base.value` (۰xC۰FFEE) از زیرشیء PMD خوانده و در نشانگر
+  مهمان نوشته می‌شود، «CXX EH OK» چاپ و exit ۰ (JIT ۲۰ گام، مفسر ۱۷ گام).
+- selftest هفدهم `cxxeh` + ۵ تست واحد موتور + ۲ تست integration (مسیر کامل
+  loader+JIT و نشانگر مفسر)؛ به فهرستِ تستِ حمل‌پذیری افزوده شد.
+- **۲۵۹ تست سبز** (۲۱۳ واحد + ۲۹ integration + ۱۷ selftest). ۳۹۳ thunk.
+
+### صداقت
+حالت try فعال ردیابی نمی‌شود (همهٔ tryهای یک تابع در نظر گرفته می‌شوند) و
+بازپخش destructor/unwind-map بهترین-تلاش است؛ epilog-scanning (`UWOP_EPILOG`)
+هنوز اثری ندارد. گام بعدی: بازپخش destructor + epilog-scanning، JITِ AArch64،
+یا Vulkan/D3D11.

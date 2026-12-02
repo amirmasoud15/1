@@ -1370,6 +1370,169 @@ fn wasapi() -> (bool, String) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage-13 acceptance fixture: a PE32+ guest that throws a C++ object of type
+// `Derived` (whose `Base` subobject lives at offset 8) via _CxxThrowException,
+// and catches it by `Base&` through a real __CxxFrameHandler3 FuncInfo table.
+// Proves: ThrowInfo/CatchableTypeArray parsing, base-class matching with PMD
+// displacement, by-reference catch-object placement on the stack, the FuncInfo
+// RVA indirection in UNWIND_INFO, and the internal C++ dispatch frame walk.
+// ---------------------------------------------------------------------------
+pub fn cxxeh_fixture() -> (Vec<u8>, u64) {
+    let imports: &[(&str, &[&str])] = &[
+        ("kernel32.dll", &["WriteFile", "ExitProcess"]),
+        ("msvcrt.dll", &["_CxxThrowException", "__CxxFrameHandler3"]),
+    ];
+    // IAT slots: kernel32 {0,1} + NULL(2), msvcrt {3,4} + NULL(5).
+    let i_write = 0usize; let i_exit = 1; let i_throw = 3;
+    // Data zone (inside the RWX section, after the code).
+    let obj_off = 0x800usize; let caught_off = 0x820; let written_off = 0x830;
+    let msg_off = 0x840; let ti_off = 0x880; let cta_off = 0x8A0;
+    let ctd_off = 0x8C0; let ctb_off = 0x900; let tdd_off = 0x940; let tdb_off = 0x980;
+    let fi_off = 0x9C0; let tbm_off = 0xA00; let ha_off = 0xA40;
+    let msg = b"CXX EH OK\n";
+
+    // Pass 1: learn the layout.
+    let f0 = build_pe64_full(&vec![0u8; 0xB00], b"", imports, &[], &vec![0u8; 16],
+                             &[(0, 0, 0)], &[], &[], 0);
+    let base = f0.base; let sr = f0.sec_rva as u64;
+    let va = |off: usize| base + sr + off as u64;
+    let rva = |off: usize| (sr as u32) + off as u32;
+    let iat = base + f0.iat_rva as u64;
+
+    let mut code = vec![0u8; 0xB00];
+    let mut pos = 0usize;
+    let rip_disp = |target: u64, end: usize| -> [u8; 4] {
+        (((target as i64) - (va(end) as i64)) as i32 as u32).to_le_bytes()
+    };
+    macro_rules! emit { ($b:expr) => {{ code[pos..pos + $b.len()].copy_from_slice(&$b); pos += $b.len(); }}; }
+    // main @0: sub rsp,0x40 ; throw Derived ; (unreached) ExitProcess(91)
+    emit!([0x48, 0x83, 0xEC, 0x40]);                 // sub rsp,0x40
+    let p = pos; emit!([0x48, 0x8D, 0x0D, 0, 0, 0, 0]); // lea rcx,[obj]
+    let d = rip_disp(va(obj_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    let p = pos; emit!([0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx,[throwinfo]
+    let d = rip_disp(va(ti_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);     // call [_CxxThrowException]
+    let d = rip_disp(iat + i_throw as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0xB9, 91, 0, 0, 0]);                      // mov ecx,91
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);     // call [ExitProcess]
+    let d = rip_disp(iat + i_exit as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    let main_end = pos;
+    // catch(Base& e) body @0x200: RSP = establisher; e at [rsp+0x28].
+    pos = 0x200;
+    emit!([0x48, 0x8B, 0x44, 0x24, 0x28]);           // mov rax,[rsp+0x28] (e)
+    emit!([0x8B, 0x00]);                             // mov eax,[rax] (*e = Base.value)
+    let p = pos; emit!([0x89, 0x05, 0, 0, 0, 0]);     // mov [caught],eax
+    let d = rip_disp(va(caught_off), pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x3D, 0xEE, 0xFF, 0xC0, 0x00]);           // cmp eax,0xC0FFEE
+    let jne = pos; emit!([0x75, 0x00]);              // jne fail
+    emit!([0x48, 0xC7, 0xC1, 0xF5, 0xFF, 0xFF, 0xFF]); // mov rcx,-11
+    let p = pos; emit!([0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx,[msg]
+    let d = rip_disp(va(msg_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0x41, 0xB8, msg.len() as u8, 0, 0, 0]);   // mov r8d,len
+    let p = pos; emit!([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]); // lea r9,[written]
+    let d = rip_disp(va(written_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // mov qword [rsp+0x20],0
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);     // call [WriteFile]
+    let d = rip_disp(iat + i_write as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x31, 0xC9]);                             // xor ecx,ecx
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);     // call [ExitProcess(0)]
+    let d = rip_disp(iat + i_exit as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    let fail = pos;
+    code[jne + 1] = (fail - (jne + 2)) as u8;
+    emit!([0xB9, 92, 0, 0, 0]);                      // mov ecx,92
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);     // call [ExitProcess(92)]
+    let d = rip_disp(iat + i_exit as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // handler stub @0x300 (referenced by UNWIND_INFO; never actually called).
+    pos = 0x300;
+    emit!([0x31, 0xC0, 0xC3]);                       // xor eax,eax ; ret
+
+    // --- data tables (all pointers are image-relative RVAs) ---
+    let w32 = |c: &mut Vec<u8>, o: usize, v: u32| c[o..o+4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |c: &mut Vec<u8>, o: usize, v: u64| c[o..o+8].copy_from_slice(&v.to_le_bytes());
+    w64(&mut code, obj_off, 0xAAAA_AAAA);            // Derived.field @0
+    w64(&mut code, obj_off + 8, 0x00C0_FFEE);        // Base.value @8
+    code[msg_off..msg_off + msg.len()].copy_from_slice(msg);
+    // ThrowInfo
+    w32(&mut code, ti_off, 0);                       // attributes (non-const)
+    w32(&mut code, ti_off + 12, rva(cta_off));
+    // CatchableTypeArray: [Derived, Base]
+    w32(&mut code, cta_off, 2);
+    w32(&mut code, cta_off + 4, rva(ctd_off));
+    w32(&mut code, cta_off + 8, rva(ctb_off));
+    // CatchableType Derived (mdisp 0, size 16)
+    w32(&mut code, ctd_off, 1);                      // CT_IS_SIMPLE_TYPE
+    w32(&mut code, ctd_off + 4, rva(tdd_off));
+    w32(&mut code, ctd_off + 8, 0);                  // mdisp
+    w32(&mut code, ctd_off + 20, 16);                // size
+    // CatchableType Base (mdisp 8, size 8)
+    w32(&mut code, ctb_off, 1);
+    w32(&mut code, ctb_off + 4, rva(tdb_off));
+    w32(&mut code, ctb_off + 8, 8);                  // mdisp -> Base subobject
+    w32(&mut code, ctb_off + 20, 8);
+    // TypeDescriptors (x64: 16-byte header then decorated name)
+    let nd = b".?AVDerived@@\0"; let nb = b".?AVBase@@\0";
+    code[tdd_off + 16..tdd_off + 16 + nd.len()].copy_from_slice(nd);
+    code[tdb_off + 16..tdb_off + 16 + nb.len()].copy_from_slice(nb);
+    // FuncInfo3
+    w32(&mut code, fi_off, crate::cxxeh::EH_MAGIC);
+    w32(&mut code, fi_off + 12, 1);                  // nTryBlocks
+    w32(&mut code, fi_off + 16, rva(tbm_off));
+    // TryBlockMapEntry
+    w32(&mut code, tbm_off + 12, 1);                 // nCatches
+    w32(&mut code, tbm_off + 16, rva(ha_off));
+    // HandlerType: catch(Base& e)
+    w32(&mut code, ha_off, crate::cxxeh::HT_IS_REFERENCE);
+    w32(&mut code, ha_off + 4, rva(tdb_off));        // pType = Base
+    w32(&mut code, ha_off + 8, 0x28);                // dispCatchObj
+    w32(&mut code, ha_off + 12, rva(0x200));         // catch body RVA
+
+    // --- UNWIND_INFO for main: ALLOC_SMALL 0x40, EHANDLER, FuncInfo RVA ---
+    let mut xd = vec![0u8; 16];
+    xd[0] = 1 | (1 << 3);                            // version 1, UNW_FLAG_EHANDLER
+    xd[1] = 4;                                       // SizeOfProlog
+    xd[2] = 1;                                       // CountOfCodes
+    xd[4..6].copy_from_slice(&(4u16 | (2 << 8) | (7 << 12)).to_le_bytes()); // ALLOC_SMALL 0x40 @4
+    xd[8..12].copy_from_slice(&rva(0x300).to_le_bytes());   // handler RVA (stub)
+    xd[12..16].copy_from_slice(&rva(fi_off).to_le_bytes()); // HandlerData = FuncInfo RVA
+    let pdata = [(sr as u32, sr as u32 + main_end as u32, sr as u32 + f0.xdata_off as u32)];
+
+    let f = build_pe64_full(&code, b"", imports, &[], &xd, &pdata, &[], &[], 0);
+    (f.raw, va(caught_off))
+}
+
+fn cxxeh() -> (bool, String) {
+    let (raw, caught) = cxxeh_fixture();
+    let pe = match crate::pe::PeFile::parse(raw) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = "cxxehdemo.exe".into();
+    cpu.register_exe_module("cxxehdemo.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(crate::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = crate::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 2_000_000;
+    cpu.init_process(pe.image_base);
+    cpu.init_tls_module(&pe, pe.image_base);
+    if let Err(e) = cpu.run() {
+        return (false, format!("{} rip={:#x} steps={} out={:?} halted={}", e, cpu.rip, cpu.steps,
+            String::from_utf8_lossy(&cpu.output), cpu.halted));
+    }
+    let out = String::from_utf8_lossy(&cpu.output).to_string();
+    let got = cpu.mem.r32(caught);
+    let ok = cpu.exit_code == Some(0) && unres.is_empty()
+        && out.contains("CXX EH OK") && got == 0x00C0_FFEE;
+    if ok {
+        (true, "x64 C++ EH: throw Derived -> catch(Base&) via FuncInfo, PMD subobject + by-ref placement".into())
+    } else {
+        (false, format!("exit={:?} out={:?} caught={:#x} unres={:?}", cpu.exit_code, out, got, unres))
+    }
+}
+
 pub fn run_all() -> Vec<TestResult> {
     let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
         ("arith", arith),
@@ -1388,6 +1551,7 @@ pub fn run_all() -> Vec<TestResult> {
         ("dll_dynamic_load", dll_dynamic_load),
         ("seh_rsrc", seh_rsrc),
         ("wasapi", wasapi),
+        ("cxxeh", cxxeh),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();
@@ -1411,5 +1575,12 @@ mod tests {
         let (ok, detail) = super::wasapi();
         if !ok { eprintln!("WASAPI_DETAIL: {}", detail); }
         assert!(ok, "wasapi selftest failed");
+    }
+
+    #[test]
+    fn cxxeh_acceptance() {
+        let (ok, detail) = super::cxxeh();
+        if !ok { eprintln!("CXXEH_DETAIL: {}", detail); }
+        assert!(ok, "cxxeh selftest failed");
     }
 }

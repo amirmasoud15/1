@@ -435,6 +435,7 @@ pub const TH_MOVEFILEA: u32 = 389;
 pub const TH_MOVEFILEW: u32 = 390;
 pub const TH_COPYFILEA: u32 = 391;
 pub const TH_COPYFILEW: u32 = 392;
+pub const TH_CXXTHROWEXCEPTION: u32 = 393;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -853,6 +854,9 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_MOVEFILEW, "kernel32!MoveFileW"),
     (TH_COPYFILEA, "kernel32!CopyFileA"),
     (TH_COPYFILEW, "kernel32!CopyFileW"),
+    (TH_CXXTHROWEXCEPTION, "msvcrt!_CxxThrowException"),
+    (TH_CXXTHROWEXCEPTION, "vcruntime140!_CxxThrowException"),
+    (TH_CXXTHROWEXCEPTION, "msvcr120!_CxxThrowException"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -918,6 +922,7 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_SETENDOFFILE => 1,
         TH_MOVEFILEA | TH_MOVEFILEW => 2,
         TH_COPYFILEA | TH_COPYFILEW => 3,
+        TH_CXXTHROWEXCEPTION => 2,
         TH_FLUSHFILEBUFFERS => 1,
         TH_GETSYSTEMINFO => 1,
         TH_GETVERSIONEXA => 1,
@@ -1250,6 +1255,7 @@ pub(crate) fn builtin_id(func: &str) -> Option<u32> {
         "MoveFileW" => TH_MOVEFILEW,
         "CopyFileA" => TH_COPYFILEA,
         "CopyFileW" => TH_COPYFILEW,
+        "_CxxThrowException" => TH_CXXTHROWEXCEPTION,
         "FlushFileBuffers" => TH_FLUSHFILEBUFFERS,
         "GetSystemInfo" => TH_GETSYSTEMINFO,
         "GetVersionExA" => TH_GETVERSIONEXA,
@@ -2504,6 +2510,26 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             }
         }
         // ---- SEH (x86 FS:[0] chain) ----
+        TH_CXXTHROWEXCEPTION => {
+            let obj = arg(cpu, 0);
+            let ti = arg(cpu, 1);
+            let s = cpu.alloc_brk;
+            cpu.mem.map(s, 0x1000);
+            cpu.alloc_brk = s + 0x1000;
+            if cpu.mode == 32 {
+                cpu.mem.w32(s, crate::cxxeh::EH_MAGIC);
+                cpu.mem.w32(s + 4, obj as u32);
+                cpu.mem.w32(s + 8, ti as u32);
+                crate::seh::raise(cpu, crate::cxxeh::CXX_EXCEPTION_CODE, 0, 3, s);
+            } else {
+                cpu.mem.w64(s, crate::cxxeh::EH_MAGIC as u64);
+                cpu.mem.w64(s + 8, obj);
+                cpu.mem.w64(s + 16, ti);
+                cpu.mem.w64(s + 24, cpu.image_base);
+                crate::seh::raise(cpu, crate::cxxeh::CXX_EXCEPTION_CODE, 0, 4, s);
+            }
+            0
+        }
         TH_RAISEEXCEPTION => {
             let code = arg(cpu, 0) as u32;
             let flags = arg(cpu, 1) as u32;

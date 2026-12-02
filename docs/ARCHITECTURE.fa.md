@@ -400,3 +400,26 @@ descriptorها پیوسته‌اند و رشته‌ها بعدشان می‌آی
 mmap می‌کند (قابل‌حمل) ولی CPUID stub و اجرای کد بومی پشت `cfg!(target_arch="x86_64")`
 است؛ روی ARM64/x86 `enabled=false` و `run_jit` به `cpu.run()` برمی‌گردد. تستِ
 هم‌ارزی مفسر/JIT این را اثبات می‌کند.
+
+### C++ EH (`src/cxxeh.rs` + `src/unwind.rs`) — مرحلهٔ ۱۳
+**cxxeh.rs** موتورِ تطبیق catch است. پرتاب C++ کد `۰xE۰۶D۷۳۶۳` دارد؛
+`ExceptionInformation` چهارتاییِ {magic، pObject، pThrowInfo، imageBase} است.
+`parse_thrown` از `ThrowInfo` (attributes@۰، pCatchableTypeArray RVA@۱۲)
+به `CatchableTypeArray` (count سپس RVA[]) و `CatchableType` (properties@۰،
+pType RVA@۴، PMD mdisp@۸، size@۲۰، copyctor RVA@۲۴) می‌رسد. نامِ
+`TypeDescriptor` در x64 بعد از هدرِ ۱۶ بایتی است. چون آرایهٔ catchable از پیش
+کلاس‌های پایه را با mdisp دارد، تطبیق = مقایسهٔ نامِ آراسته، بدون پیمایش runtime.
+`find_handler` روی `FuncInfo3` (magic@۰، nTryBlocks@۱۲، pTryBlockMap@۱۶)،
+`TryBlockMapEntry` (nCatches@۱۲، pHandlerArray@۱۶، stride ۲۰) و
+`HandlerType` (adjectives@۰، pType@۴، disp@۸، handler@۱۲، stride ۲۰)
+راه می‌رود؛ `pType==۰` یعنی catch(...)، bit۳ adjectives یعنی by-reference، و
+شیء const به ارجاعِ غیر-const بسته نمی‌شود. `place_object` برای by-ref اشاره‌گرِ
+`obj+mdisp` و برای by-value کپیِ `size` بایت (یا copy-ctor) می‌نویسد.
+**unwind.rs:** `dispatch` کد C++ را به `dispatch_cxx` می‌فرستد. نکتهٔ کلیدی: در
+`__CxxFrameHandler3/4` فیلد `HandlerData` در `UNWIND_INFO` یک **RVA به FuncInfo**
+است (برخلاف `__C_specific_handler` که SCOPE_TABLE inline دارد)، پس ابتدا RVA خوانده
+و به VA تبدیل می‌شود. establisher frame برای تابعِ بدون FP همان RSPِ پس از prolog
+و برای FP-frame برابر `FP - frame_off` است؛ شیء در `establisher + dispCatchObj`
+قرار می‌گیرد و `RIP=base+handler_rva`، `RSP=establisher` تنظیم می‌شود. thunkهای
+۳۴۹/۳۵۰ فقط برای resolve import هستند. صداقت: try-state فعال ردیابی نمی‌شود و
+بازپخش destructor/unwind-map و epilog-scanning هنوز کامل نیست.
