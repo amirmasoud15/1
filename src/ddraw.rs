@@ -533,6 +533,7 @@ pub fn present_primary(cpu: &mut Cpu) {
 /// Present any guest surface (by COM object addr) to the live display. Shared
 /// by DirectDraw Flip and D3D9 Present.
 pub fn present_surface(cpu: &mut Cpu, surf: u64) {
+    crate::audio::tick(cpu);
     if surf == 0 { return; }
     let s = match cpu.gfx.surfaces.get(&surf) { Some(v) => v.clone(), None => return };
     let disp = match &cpu.display { Some(d) => d.clone(), None => return };

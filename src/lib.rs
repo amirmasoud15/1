@@ -29,6 +29,7 @@ pub mod gdi;
 pub mod ddraw;
 pub mod d3d7;
 pub mod d3d9;
+pub mod audio;
 pub mod cpu;
 pub mod pe;
 pub mod loader;
@@ -160,17 +161,19 @@ fn execute(
     display: Option<display::Shared>,
 ) -> Result<Report> {
     cpu.display = display.clone();
-    let (steps, jit_stats) = if use_jit {
+    let run_result = if use_jit {
         let mut jit = Jit::new();
-        let s = jit::run_jit(&mut cpu, &mut jit)?;
-        (s, Some((jit.compiles, jit.hits, jit.fallbacks)))
+        jit::run_jit(&mut cpu, &mut jit).map(|s| (s, Some((jit.compiles, jit.hits, jit.fallbacks))))
     } else {
-        (cpu.run()?, None)
+        cpu.run().map(|s| (s, None))
     };
+    // Flush the audio mix to WAV even if the guest hit the step limit / faulted.
+    cpu.audio.finish();
     if let Some(d) = &display {
         let mut s = d.lock().unwrap();
         s.running = false;
     }
+    let (steps, jit_stats) = run_result?;
     Ok(Report {
         exit_code: cpu.exit_code,
         output: cpu.output,

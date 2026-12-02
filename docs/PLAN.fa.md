@@ -296,3 +296,23 @@ Present + خودآزمایی پیکسل) و دموی زندهٔ `examples/d3d9de
 **۱۷۰ تست سبز** (۱۴۲ واحد + ۱۴ integration + ۱۴ selftest)؛ بنچمارک بدون
 پس‌رفت (jit x64 ≈۱۲۳۲، jit32 ≈۱۲۴۲، jit_sse ≈۱۰۸۹ MIPS، صفر fallback).
 گام بعد: **صدا** (مرحلهٔ ۶).
+
+## مرحلهٔ ۱۸ — صدای نرم‌افزاری (v0.12) ✅
+ماژولِ `src/audio.rs` سه خانواده API را پیاده می‌کند: **DirectSound8**
+(IDirectSound8/IDirectSoundBuffer8: CreateSoundBuffer/Lock/Unlock/Play/Stop/
+SetVolume/SetPan/SetFrequency/GetCurrentPosition/GetStatus)، **XAudio2 2.7**
+(IXAudio2/SourceVoice/MasteringVoice: CreateSourceVoice/SubmitSourceBuffer/
+Start/Stop/GetState/SetVolume/SetFrequencyRatio) و **winmm** (waveOutOpen/
+Write/Close/Reset/GetPosition، PlaySound، timeGetTime). همه به یک **میکسر
+نرم‌افزاری** می‌رسند که PCM مهمان را با resampling خطی، volume/pan و loop به
+۱۶-بیت استریو ۴۴۱۰۰Hz mix می‌کند. مسیرِ COMِ جداگانه `COMA_BASE=5000`
+گامِ ۱۰۰؛ اسلات‌ها/nargs دقیقاً از Wine. خروجی: `/audio` و `/audio.wav`
++ پخش Web Audio در مرورگر، و `SIMORGH_AUDIO_DUMP` برای فایل WAV.
+**اثبات:** تستِ `pe32_dsound_buffer_via_iat` (CreateSoundBuffer/Lock/Play/
+GetStatus/GetCurrentPosition/readback) و دموی زندهٔ `examples/dsounddemo.exe`
+(ملودیِ ۸ نتی + نمایشگرِ نوارهای نت، ~۵۴ FPS)؛ artifact صوتی
+`examples/dsounddemo.wav` (۵.۲۶ ثانیه، peak=۱۱۹۹۹).
+**۱۷۷ تست سبز** (۱۴۸ واحد + ۱۵ integration + ۱۴ selftest)؛ بنچمارک بدون
+پس‌رفت (jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۷۹ MIPS، صفر fallback).
+محدودیت: افکت‌های XAudio2/DirectSound3D و کدک‌های ADPCM/WMA هنوز پردازش
+نمی‌شوند؛ WASAPI پیاده نیست. گام بعد: **ورودی** (مرحلهٔ ۷).

@@ -104,10 +104,32 @@ selftest). بنچمارک بدون پس‌رفت: jit x64 ≈۱۲۳۲، jit32 �
 برنامه‌های shader-محور به مسیرِ fixed-function برمی‌گردند. ترجمهٔ کاملِ
 shader و backendِ Vulkan میزبان گامِ بعدیِ همین مرحله است.
 
-### ۶) صدا ⬜
-`DirectSound`/`IDirectSoundBuffer`، `XAudio2`/`IXAudio2SourceVoice`،
-`WASAPI`/`IAudioClient` → بک‌اند صوتی میزبان (یا بافر بی‌صدا برای شروع).
-Wwise روی همین‌ها سوار است. *معیار:* پخش یک بافر PCM با زمان‌بندی درست.
+### ۶) صدا ✅ (v0.12.0)
+`DirectSound8`/`IDirectSoundBuffer8`، `XAudio2` (2.7)/`IXAudio2SourceVoice`،
+`winmm` (waveOut/PlaySound/timeGetTime) → **میکسر نرم‌افزاری میزبان** که PCM
+را به ۱۶-بیت استریو ۴۴.۱kHz.mix می‌کند. Wwise روی همین‌ها سوار است.
+*معیار:* پخش یک بافر PCM با زمان‌بندی درست + اثبات شنیداری/فایلی.
+**انجام شد:** ماژولِ تازه `src/audio.rs` (~۸۰۰ خط). میکسرِ نرم‌افزاری با
+resampling خطی، volume/pan (تبدیل dB)، loop و صفِ سگمنت؛ PCM مهمان در حافظهٔ
+مهمان است (بافر DirectSound یک allocation واقعی که `Lock` نمایان می‌کند) پس
+میکسر دقیقاً همان را می‌خواند که مهمان نوشت. مسیرِ COMِ جداگانه `COMA_BASE=5000`
+گامِ ۱۰۰ (`ComObj.kind=20+kind`)؛ اسلات‌ها و nargs دقیقاً از `dsound.h`/
+`xaudio2.idl`/`mmsystem.h` Wine. خروجی: endpointهای `/audio` (PCM جریانی با
+هدر X-Audio-Total) و `/audio.wav` + پخش Web Audio در مرورگر (دکمهٔ 🔊)، و
+dump فایل WAV با `SIMORGH_AUDIO_DUMP=path.wav` برای اثبات آفلاین.
+**اثباتِ پذیرش:** تستِ سراسریِ `pe32_dsound_buffer_via_iat` یک PE32 واقعی را
+از IAT (`DirectSoundCreate8`) و vtableهای COM می‌راند: CreateSoundBuffer/Lock/
+نوشتن PCM/Play(LOOPING)/GetStatus/GetCurrentPosition و readback پیکسلِ صوتی.
+دموی زندهٔ `examples/dsounddemo.exe` (سازنده `tools/gen_dsounddemo.rs`) یک
+ملودیِ ۸ نتیِ لوپ‌شونده را با DirectSound پخش می‌کند و نمایشگرِ نوارهای نت
+(نوارِ روشن = نتِ فعال) را نشان می‌دهد (~۵۴ FPS مهمان). artifact صوتی
+`examples/dsounddemo.wav` (۵.۲۶ ثانیه، peak=۱۱۹۹۹، ساختار ۸ نتیِ تأییدشده با
+RMS/zero-crossing). **۶ تست واحدِ audio** + ۱ تستِ پذیرشِ سراسری. مجموع
+**۱۷۷ تست سبز** (۱۴۸ واحد + ۱۵ integration + ۱۴ selftest). بنچمارک بدون
+پس‌رفت: jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۸، jit_sse ≈۱۰۷۹ MIPS با صفر fallback.
+**محدودیتِ صادقانه:** افکت‌های XAudio2/submix و DirectSound3D پذیرفته ولی
+پردازش نمی‌شوند (mix خشک)؛ کدک‌های ADPCM/WMA دیکد نمی‌شوند (فقط PCM).
+WASAPI/IAudioClient هنوز پیاده نیست.
 
 ### ۷) ورودی ⬜
 `DirectInput8`/`IDirectInputDevice8`، `XInputGetState/SetState`،
@@ -133,7 +155,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0) و ۵ ✅ (v0.11.0) انجام شدند؛ مرحلهٔ ۶ (صدا) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0) و ۶ ✅ (v0.12.0) انجام شدند؛ مرحلهٔ ۷ (ورودی) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

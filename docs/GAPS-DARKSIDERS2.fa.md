@@ -239,8 +239,9 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 - [ ] 🟠 **`AkSoundEngine.dll`**: یا DLL واقعی بارگذاری شود (نیاز به بارگذار DLL)
   یا سطح API آن thunk شود. Wwise بانک‌های صوتی (`.bnk`) و stream دارد.
   تلاش: زیاد.
-- [ ] 🟡 **DirectSound3D/XAudio2**: `IDirectSound8/CreateSoundBuffer/Play/Stop/
-  SetCurrentPosition`, `IXAudio2/CreateSourceVoice/SubmitSourceBuffer`. تلاش: زیاد.
+- [x] 🟢 **DirectSound/XAudio2** (v0.12، mix خشک): `IDirectSound8/CreateSoundBuffer/Play/Stop/
+  SetCurrentPosition/Lock`، `IXAudio2/CreateSourceVoice/SubmitSourceBuffer/Start/GetState`.
+  افکت‌ها و DirectSound3D هنوز پردازش نمی‌شوند. تلاشِ باقی‌مانده: متوسط.
 
 ### ز) ورودی — 🟠 مهم
 

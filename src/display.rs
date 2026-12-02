@@ -32,6 +32,11 @@ pub struct DisplayShared {
     pub first_present: Option<Instant>,
     pub last_present: Instant,
     pub started: Instant,
+    pub pcm: Vec<i16>,        // stereo interleaved mixed audio (bounded)
+    pub audio_rate: u32,
+    pub audio_clock: u64,     // total master frames produced
+    pub audio_base: u64,      // clock value of pcm[0] (ring trim)
+    pub audio_voices: u32,
 }
 
 impl DisplayShared {
@@ -40,6 +45,7 @@ impl DisplayShared {
             width: 0, height: 0, fb: Vec::new(), frames: 0, keys: 0,
             running: true, first_present: None, last_present: Instant::now(),
             started: Instant::now(),
+            pcm: Vec::new(), audio_rate: 44100, audio_clock: 0, audio_base: 0, audio_voices: 0,
         }
     }
     pub fn init(&mut self, w: u32, h: u32) {
@@ -84,6 +90,7 @@ const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
 <canvas id="c" width="320" height="240"></canvas>
 <div id="hud">connecting…</div>
 <div class="hint">Arrow keys / WASD to move · Space · Esc</div>
+<button id="snd" style="font-size:14px;padding:6px 14px;background:#313244;color:#cdd6f4;border:1px solid #45475a;border-radius:6px;cursor:pointer">🔊 enable sound</button>
 <script>
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
 let W=320,H=240;
@@ -107,6 +114,32 @@ const KEYMAP={ArrowLeft:1,ArrowRight:2,ArrowUp:4,ArrowDown:8,a:1,d:2,w:4,s:8,' '
 function send(code,down){fetch('/key',{method:'POST',body:code+','+(down?1:0)});}
 addEventListener('keydown',e=>{const c=KEYMAP[e.key];if(c){send(c,1);e.preventDefault();}});
 addEventListener('keyup',e=>{const c=KEYMAP[e.key];if(c){send(c,0);e.preventDefault();}});
+let AC=null,sndCursor=0,nextT=0,sndOn=false;
+document.getElementById('snd').addEventListener('click',async function(){
+ if(sndOn)return; sndOn=true; this.textContent='🔊 sound on';
+ AC=new (window.AudioContext||window.webkitAudioContext)();
+ const st=await (await fetch('/stats')).json(); sndCursor=st.audio_clock||0; nextT=AC.currentTime+0.1;
+ pollAudio();
+});
+async function pollAudio(){
+ if(!sndOn)return;
+ try{
+  const r=await fetch('/audio?since='+sndCursor);
+  const total=parseInt(r.headers.get('X-Audio-Total')||'0');
+  const rate=parseInt(r.headers.get('X-Audio-Rate')||'44100');
+  const buf=await r.arrayBuffer();
+  if(buf.byteLength>=4){
+   const i16=new Int16Array(buf); const frames=i16.length/2;
+   const ab=AC.createBuffer(2,frames,rate);
+   const L=ab.getChannelData(0),R=ab.getChannelData(1);
+   for(let i=0;i<frames;i++){L[i]=i16[i*2]/32768;R[i]=i16[i*2+1]/32768;}
+   const src=AC.createBufferSource(); src.buffer=ab; src.connect(AC.destination);
+   const t=Math.max(nextT,AC.currentTime+0.02); src.start(t); nextT=t+ab.duration;
+   sndCursor=total;
+  }
+ }catch(e){}
+ setTimeout(pollAudio,120);
+}
 frame();stats();
 </script></body></html>"#;
 
@@ -189,9 +222,30 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
         ("GET", "/stats") => {
             let s = shared.lock().unwrap();
             let json = format!(
-                "{{\"frames\":{},\"fps\":{:.2},\"width\":{},\"height\":{},\"running\":{}}}",
-                s.frames, s.fps(), s.width, s.height, s.running);
+                "{{\"frames\":{},\"fps\":{:.2},\"width\":{},\"height\":{},\"running\":{},\"audio_clock\":{},\"audio_voices\":{},\"audio_rate\":{}}}",
+                s.frames, s.fps(), s.width, s.height, s.running, s.audio_clock, s.audio_voices, s.audio_rate);
             ("200 OK", "application/json", json.into_bytes())
+        }
+        ("GET", p) if p.starts_with("/audio.wav") => {
+            let s = shared.lock().unwrap();
+            ("200 OK", "audio/wav", crate::audio::encode_wav(&s.pcm, s.audio_rate))
+        }
+        ("GET", p) if p.starts_with("/audio") => {
+            // /audio?since=N -> raw PCM16 stereo from master-frame N onward
+            let since: u64 = p.split("?since=").nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let s = shared.lock().unwrap();
+            let start_frame = since.max(s.audio_base);
+            let idx = ((start_frame - s.audio_base) as usize) * 2;
+            let body: Vec<u8> = if idx < s.pcm.len() {
+                s.pcm[idx..].iter().flat_map(|v| v.to_le_bytes().to_vec()).collect()
+            } else { Vec::new() };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Audio-Total: {}\r\nX-Audio-Base: {}\r\nX-Audio-Rate: {}\r\nConnection: close\r\n\r\n",
+                body.len(), s.audio_clock, s.audio_base, s.audio_rate);
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            return;
         }
         ("POST", "/key") => {
             // body: "code,down"

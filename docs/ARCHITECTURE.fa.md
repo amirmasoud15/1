@@ -127,19 +127,21 @@ Win32 هیچ «مرزِ فرآیندی» یا RPC ندارند — همه در �
   فاکتوریل با CALL/RET/IMUL، پل syscall، دستورات توسعه‌یافته، SBB/ADC،
   PE سرتاسری، hello از طریق جدول import واقعی، **REP MOVSB**، **SSE2 اسکالر**،
   و **PE32 با stdcall**.
-- **۱۴۲ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit/gdi/ddraw/d3d7/d3d9 — شامل
+- **۱۴۸ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit/gdi/ddraw/d3d7/d3d9/audio — شامل
   چرخش‌ها، رشته‌ای، بیتی، x87 (۱۴)، relocation (۳)، فایل I/O (۵)،
   ریسمان/همگام‌سازی (۹)، SEH (۴)، پنجره (۲)، بارگذار DLL (۴)، حالت ۳۲ بیتی، صحتِ کش،
   **۱۷ تست SSE بسته‌ای**، **۳۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86+SSE،
   و **۱۹ تست گرافیک**: gdi (۵: BitBlt/StretchBlt/TextOut/brush)، ddraw (۳: QI/refcount،
   surface/lock/blt/flip، palette)، d3d7 (۵: clear، مثلث RHW، z-buffer، quadِ بافت‌دار، تبدیل‌ها)،
-  d3d9 (۶: create/QI، clear+present، مثلث RHW، vertex-buffer، بافت+sampler، تبدیل WORLD))
-  + **۱۴ تست integration** (اجرای
+  d3d9 (۶: create/QI، clear+present، مثلث RHW، vertex-buffer، بافت+sampler، تبدیل WORLD)،
+  و **۶ تست صدا**: create/QI، میکسر سینوسی دقیق، Lock/Play/position، volume/pan، XAudio2 submit/state، WAV roundtrip)
+  + **۱۵ تست integration** (اجرای
   نمونه‌های همراه، رندر بازی، هم‌ارزی JIT روی PE واقعی، ریسمان با IAT واقعی،
   EXE ← IAT ← DLL واقعیِ روی دیسک، و **پذیرشِ D3D7: یک PE32 که DD7+D3D7 را
   از IAT/COM می‌راند و پیکسلِ flip‌شده را خودآزمایی می‌کند**، و **پذیرشِ D3D9:
-  یک PE32 که D3D9 را از IAT/COM می‌راند و پیکسلِ Present‌شده را خودآزمایی می‌کند**).
-- مجموعاً **۱۷۰ تست، همگی پاس**.
+  یک PE32 که D3D9 را از IAT/COM می‌راند و پیکسلِ Present‌شده را خودآزمایی می‌کند**، و **پذیرشِ DirectSound:
+  یک PE32 که DirectSound8 را از IAT/COM می‌راند و بافرِ PCM را Lock/Play/position/readback می‌کند**).
+- مجموعاً **۱۷۷ تست، همگی پاس**.
 
 ## ۷.۵. JIT بلوکی و نمایشگر زنده (نسخهٔ 0.4)
 
@@ -219,6 +221,24 @@ CreateIndexBuffer، surface/LockRect و swapchain/Present. بایت‌کدِ SM2
 **اثبات:** `pe32_d3d9_triangle_via_iat` + دموی `examples/d3d9demo.exe`
 (سازنده `tools/gen_d3d9demo.rs`، مکعبِ چرخان + quadِ بافت‌دار، ~۳۳ FPS،
 تصویر `examples/d3d9demo_frame.png`).
+
+## ۷.۸. صدای نرم‌افزاری: DirectSound + XAudio2 + winmm (نسخهٔ 0.12)
+
+ماژولِ `src/audio.rs` سه خانواده API را روی یک **میکسر نرم‌افزاری مشترک**
+پیاده می‌کند: DirectSound8 (IDirectSound8/IDirectSoundBuffer8)، XAudio2 2.7
+(IXAudio2/SourceVoice/MasteringVoice) و winmm (waveOut/PlaySound/timeGetTime).
+میکسر PCM مهمان را با resampling خطی، volume/pan (تبدیل dB)، loop و صفِ
+سگمنت به ۱۶-بیت استریو ۴۴۱۰۰Hz mix می‌کند. بافر DirectSound یک
+allocation واقعی در حافظهٔ مهمان است که `Lock` نمایان می‌کند، پس میکسر دقیقاً
+همان را می‌خواند که مهمان نوشت. مسیرِ COMِ جداگانه `COMA_BASE=5000` گامِ ۱۰۰
+(`ComObj.kind=20+kind`)؛ اسلات‌ها و nargs دقیقاً از `dsound.h`/`xaudio2.idl`/
+`mmsystem.h` Wine. ساعتِ میکسر دیواری است و از مسیرهای present و APIهای صوتی
+tick می‌شود. خروجی: endpointهای `/audio` (PCM جریانی با هدر X-Audio-Total/
+Base/Rate) و `/audio.wav` + پخش Web Audio در مرورگر، و dump فایل WAV با
+`SIMORGH_AUDIO_DUMP`. **اثبات:** `pe32_dsound_buffer_via_iat` + دموی
+`examples/dsounddemo.exe` (ملودیِ ۸ نتی + نمایشگرِ نوارهای نت، ~۵۴ FPS؛
+artifact `examples/dsounddemo.wav` و تصویر `examples/dsounddemo_frame.png`).
+محدودیت: افکت‌های XAudio2/DirectSound3D و کدک‌های ADPCM/WMA پردازش نمی‌شوند.
 
 ## ۸. نقشهٔ راه (صادقانه)
 

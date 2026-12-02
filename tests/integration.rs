@@ -501,3 +501,100 @@ fn pe32_d3d9_triangle_via_iat() {
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(0), "D3D9 guest self-check failed (exit {:?})", rep.exit_code);
 }
+
+// ---- Stage 6: a real PE32 guest drives DirectSound8 through its IAT + COM
+// vtables: CreateSoundBuffer, Lock, write PCM, Play(LOOPING), GetStatus,
+// GetCurrentPosition, then Lock again and verify the sample readback. ----
+#[test]
+fn pe32_dsound_buffer_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("dsound.dll", &["DirectSoundCreate8"]),
+        ("kernel32.dll", &["ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    // DirectSoundCreate8(guid=0, out=0x7000, unk=0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x7000); d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites);                 // site 0 = dsound
+    code.push(0xA3); code.extend_from_slice(&0x7000u32.to_le_bytes());
+    // SetCooperativeLevel(hwnd=0, NORMAL=1)
+    d3d_push(&mut code, 1); d3d_push(&mut code, 0); d3d_com_call(&mut code, 0x7000, 6);
+    // CreateSoundBuffer(desc, out=0x7004, unk=0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x7004);
+    d3d_push(&mut code, 0); let desc_push = code.len() - 4;
+    d3d_com_call(&mut code, 0x7000, 3);
+    // Lock(0, 8, ptr1=0x6300, len1=0x6304, ptr2=0x6308, len2=0x630C, 0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x630C); d3d_push(&mut code, 0x6308);
+    d3d_push(&mut code, 0x6304); d3d_push(&mut code, 0x6300); d3d_push(&mut code, 8); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 11);
+    // write samples: [p1]=100|(200<<16), [p1+4]=300|(400<<16)
+    code.push(0xA1); code.extend_from_slice(&0x6300u32.to_le_bytes());   // mov eax,[0x6300]
+    code.extend_from_slice(&[0xC7, 0x00]); code.extend_from_slice(&(100u32 | (200 << 16)).to_le_bytes());
+    code.extend_from_slice(&[0xC7, 0x40, 0x04]); code.extend_from_slice(&(300u32 | (400 << 16)).to_le_bytes());
+    // Unlock(p1, 8, 0, 0)
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 8); d3d_pushmem(&mut code, 0x6300);
+    d3d_com_call(&mut code, 0x7004, 19);
+    // Play(0, 0, LOOPING=1)
+    d3d_push(&mut code, 1); d3d_push(&mut code, 0); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 12);
+    // GetStatus(0x6400); require PLAYING|LOOPING (5)
+    d3d_push(&mut code, 0x6400); d3d_com_call(&mut code, 0x7004, 9);
+    code.push(0xA1); code.extend_from_slice(&0x6400u32.to_le_bytes());
+    code.extend_from_slice(&[0x83, 0xE0, 0x05]);         // and eax,5
+    code.extend_from_slice(&[0x83, 0xF8, 0x05]);         // cmp eax,5
+    let jnz1 = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);   // jnz fail
+    // GetCurrentPosition(0x6404, 0x6408)
+    d3d_push(&mut code, 0x6408); d3d_push(&mut code, 0x6404); d3d_com_call(&mut code, 0x7004, 4);
+    // Lock again for readback
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x630C); d3d_push(&mut code, 0x6308);
+    d3d_push(&mut code, 0x6304); d3d_push(&mut code, 0x6300); d3d_push(&mut code, 8); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 11);
+    code.push(0xA1); code.extend_from_slice(&0x6300u32.to_le_bytes());   // mov eax,[0x6300]
+    code.extend_from_slice(&[0x8B, 0x00]);               // mov eax,[eax]
+    code.extend_from_slice(&[0x25, 0xFF, 0xFF, 0x00, 0x00]); // and eax,0xFFFF
+    code.extend_from_slice(&[0x3D, 0x64, 0x00, 0x00, 0x00]); // cmp eax,100
+    let jnz2 = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);   // jnz fail
+    // success: ExitProcess(0)
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites);  // site 1 = exit ok
+    let fail_off = code.len();
+    d3d_push(&mut code, 99); d3d_call_iat(&mut code, &mut sites); // site 2 = exit fail
+
+    // data: WAVEFORMATEX (20 bytes) + DSBUFFERDESC (36 bytes)
+    let mut msg = vec![0u8; 20 + 36];
+    msg[0..4].copy_from_slice(&(1u32 | (1 << 16)).to_le_bytes()); // PCM mono
+    msg[4..8].copy_from_slice(&44100u32.to_le_bytes());
+    msg[12..16].copy_from_slice(&((16u32 << 16) | 2).to_le_bytes()); // bits=16, align=2
+    msg[20 + 4..20 + 8].copy_from_slice(&0xE0u32.to_le_bytes());     // flags
+    msg[20 + 8..20 + 12].copy_from_slice(&8u32.to_le_bytes());       // bytes
+
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat_ds = pe0.image_base + pe0.imports[0].iat_rva as u64;
+    let iat_k = pe0.image_base + pe0.imports[1].iat_rva as u64;
+    code[sites[0]..sites[0]+4].copy_from_slice(&(iat_ds as u32).to_le_bytes());
+    code[sites[1]..sites[1]+4].copy_from_slice(&(iat_k as u32).to_le_bytes());
+    code[sites[2]..sites[2]+4].copy_from_slice(&(iat_k as u32).to_le_bytes());
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    let wfx_addr = base;
+    let desc_addr = base + 20;
+    code[desc_push..desc_push+4].copy_from_slice(&desc_addr.to_le_bytes());
+    // patch desc.lpwfxFormat at desc+16
+    let (raw1, _, msg_off1) = build_pe32(&code, &msg, imports);
+    let _ = raw1; let _ = msg_off1;
+    // write wfx pointer into msg blob (desc+16)
+    msg[20 + 16..20 + 20].copy_from_slice(&wfx_addr.to_le_bytes());
+    // patch jnz targets -> fail_off
+    let fail_abs = 0x40_1000 + fail_off as u32;
+    let n1 = 0x40_1000 + jnz1 as u32 + 4;
+    code[jnz1..jnz1+4].copy_from_slice(&fail_abs.wrapping_sub(n1).to_le_bytes());
+    let n2 = 0x40_1000 + jnz2 as u32 + 4;
+    code[jnz2..jnz2+4].copy_from_slice(&fail_abs.wrapping_sub(n2).to_le_bytes());
+
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 2_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0), "DirectSound guest self-check failed (exit {:?})", rep.exit_code);
+}

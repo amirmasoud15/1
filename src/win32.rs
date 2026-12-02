@@ -197,6 +197,20 @@ pub const TH_DDRAWCREATEEX: u32 = 161;
 pub const TH_DDRAWENUMERATEA: u32 = 162;
 pub const TH_DDRAWENUMERATEEXA: u32 = 163;
 pub const TH_DIRECT3DCREATE9: u32 = 164;
+pub const TH_DIRECTSOUNDCREATE8: u32 = 165;
+pub const TH_DIRECTSOUNDENUMERATEA: u32 = 166;
+pub const TH_XAUDIO2CREATE: u32 = 167;
+pub const TH_WAVEOUTOPEN: u32 = 168;
+pub const TH_WAVEOUTCLOSE: u32 = 169;
+pub const TH_WAVEOUTPREPARE: u32 = 170;
+pub const TH_WAVEOUTUNPREPARE: u32 = 171;
+pub const TH_WAVEOUTWRITE: u32 = 172;
+pub const TH_WAVEOUTRESET: u32 = 173;
+pub const TH_WAVEOUTGETPOSITION: u32 = 174;
+pub const TH_WAVEOUTGETNUMDEVS: u32 = 175;
+pub const TH_PLAYSOUNDA: u32 = 176;
+pub const TH_TIMEGETTIME: u32 = 177;
+pub const TH_WAVEOUTSETVOLUME: u32 = 178;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -365,6 +379,25 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_DDRAWENUMERATEA, "ddraw!DirectDrawEnumerateA"),
     (TH_DDRAWENUMERATEEXA, "ddraw!DirectDrawEnumerateExA"),
     (TH_DIRECT3DCREATE9, "d3d9!Direct3DCreate9"),
+    (TH_DIRECTSOUNDCREATE8, "dsound!DirectSoundCreate8"),
+    (TH_DIRECTSOUNDCREATE8, "dsound!DirectSoundCreate"),
+    (TH_DIRECTSOUNDENUMERATEA, "dsound!DirectSoundEnumerateA"),
+    (TH_DIRECTSOUNDENUMERATEA, "dsound!DirectSoundEnumerateW"),
+    (TH_XAUDIO2CREATE, "xaudio2_7!XAudio2Create"),
+    (TH_XAUDIO2CREATE, "xaudio2_8!XAudio2Create"),
+    (TH_XAUDIO2CREATE, "xaudio2_9!XAudio2Create"),
+    (TH_WAVEOUTOPEN, "winmm!waveOutOpen"),
+    (TH_WAVEOUTCLOSE, "winmm!waveOutClose"),
+    (TH_WAVEOUTPREPARE, "winmm!waveOutPrepareHeader"),
+    (TH_WAVEOUTUNPREPARE, "winmm!waveOutUnprepareHeader"),
+    (TH_WAVEOUTWRITE, "winmm!waveOutWrite"),
+    (TH_WAVEOUTRESET, "winmm!waveOutReset"),
+    (TH_WAVEOUTGETPOSITION, "winmm!waveOutGetPosition"),
+    (TH_WAVEOUTGETNUMDEVS, "winmm!waveOutGetNumDevs"),
+    (TH_PLAYSOUNDA, "winmm!PlaySoundA"),
+    (TH_PLAYSOUNDA, "winmm!PlaySoundW"),
+    (TH_TIMEGETTIME, "winmm!timeGetTime"),
+    (TH_WAVEOUTSETVOLUME, "winmm!waveOutSetVolume"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -518,6 +551,19 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_DDRAWENUMERATEA => 2,
         TH_DDRAWENUMERATEEXA => 3,
         TH_DIRECT3DCREATE9 => 1,
+        TH_DIRECTSOUNDCREATE8 => 3,
+        TH_DIRECTSOUNDENUMERATEA => 2,
+        TH_XAUDIO2CREATE => 3,
+        TH_WAVEOUTOPEN => 6,
+        TH_WAVEOUTCLOSE => 1,
+        TH_WAVEOUTPREPARE | TH_WAVEOUTUNPREPARE | TH_WAVEOUTWRITE => 3,
+        TH_WAVEOUTRESET => 1,
+        TH_WAVEOUTGETPOSITION => 3,
+        TH_WAVEOUTGETNUMDEVS => 0,
+        TH_PLAYSOUNDA => 3,
+        TH_TIMEGETTIME => 0,
+        TH_WAVEOUTSETVOLUME => 2,
+        id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::coma_nargs(id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
         _ => 0,
@@ -859,6 +905,7 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             0
         }
         TH_DISP_PRESENT => {
+            crate::audio::tick(cpu);
             let ptr = arg(cpu, 0);
             if let Some(d) = &cpu.display {
                 let (w, h) = { let s = d.lock().unwrap(); (s.width, s.height) };
@@ -1266,6 +1313,21 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_DDRAWCREATEEX => crate::ddraw::ddraw_create(cpu, true),
         TH_DDRAWENUMERATEA | TH_DDRAWENUMERATEEXA => crate::ddraw::ddraw_enumerate(cpu),
         TH_DIRECT3DCREATE9 => crate::d3d9::create_d3d9(cpu),
+        TH_DIRECTSOUNDCREATE8 => crate::audio::create_dsound8(cpu),
+        TH_DIRECTSOUNDENUMERATEA => crate::audio::create_dsound8(cpu),
+        TH_XAUDIO2CREATE => crate::audio::xaudio2_create(cpu),
+        TH_WAVEOUTOPEN => crate::audio::waveout_open(cpu),
+        TH_WAVEOUTCLOSE => crate::audio::waveout_close(cpu),
+        TH_WAVEOUTPREPARE => crate::audio::waveout_prepare(cpu),
+        TH_WAVEOUTUNPREPARE => crate::audio::waveout_unprepare(cpu),
+        TH_WAVEOUTWRITE => crate::audio::waveout_write(cpu),
+        TH_WAVEOUTRESET => crate::audio::waveout_reset(cpu),
+        TH_WAVEOUTGETPOSITION => crate::audio::waveout_getposition(cpu),
+        TH_WAVEOUTGETNUMDEVS => crate::audio::waveout_getnumdevs(cpu),
+        TH_PLAYSOUNDA => crate::audio::playsound(cpu),
+        TH_TIMEGETTIME => crate::audio::timegettime(cpu),
+        TH_WAVEOUTSETVOLUME => crate::audio::waveout_setvolume(cpu),
+        id if id >= crate::audio::COMA_BASE && id < crate::audio::COMA_BASE + 700 => crate::audio::dispatch_coma(cpu, id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),
         _ => {
