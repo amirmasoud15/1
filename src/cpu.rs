@@ -124,6 +124,8 @@ pub struct Cpu {
     pub builtin_modules: std::collections::HashMap<String, u64>,
     /// Next free stub-thunk id for unresolved imports.
     pub next_stub: u32,
+    /// Graphics subsystem (GDI / DirectDraw / D3D7) — stage 4.
+    pub gfx: crate::gdi::Gfx,
     /// Host-side name of the main executable (GetModuleFileName).
     pub exe_path: String,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
@@ -148,6 +150,7 @@ impl Cpu {
             msgq: Vec::new(), next_hwnd: 0x1_0001, next_atom: 0xC001,
             screen_w: 1024, screen_h: 768, last_keys: 0, seh_scratch: 0,
             modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
+            gfx: crate::gdi::Gfx::new(),
             next_stub: win32::STUB_BASE, exe_path: String::from("app.exe"), cur_rex: 0,
         }
     }

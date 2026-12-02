@@ -110,6 +110,63 @@ addEventListener('keyup',e=>{const c=KEYMAP[e.key];if(c){send(c,0);e.preventDefa
 frame();stats();
 </script></body></html>"#;
 
+/// Minimal PNG encoder (uncompressed deflate "stored" blocks) for RGBA8 frames.
+/// Used by the `/png` endpoint to grab a verifiable screenshot of the display.
+pub fn rgba_to_png(fb: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let stride = (w as usize) * 4;
+    for y in 0..h as usize {
+        raw.push(0u8); // filter: none
+        let o = y * stride;
+        if o + stride <= fb.len() { raw.extend_from_slice(&fb[o..o + stride]); }
+        else { raw.extend_from_slice(&vec![0u8; stride]); }
+    }
+    let mut z = vec![0x78u8, 0x01];
+    let n = raw.len();
+    let mut i = 0;
+    while i < n {
+        let left = n - i;
+        let block = if left > 65535 { 65535 } else { left };
+        let last = i + block >= n;
+        z.push(if last { 1 } else { 0 });
+        z.extend_from_slice(&(block as u16).to_le_bytes());
+        z.extend_from_slice(&(!(block as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[i..i + block]);
+        i += block;
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &z);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut c = Vec::new();
+    c.extend_from_slice(kind);
+    c.extend_from_slice(data);
+    out.extend_from_slice(&c);
+    out.extend_from_slice(&crc32(&c).to_be_bytes());
+}
+fn adler32(d: &[u8]) -> u32 {
+    let mut a = 1u32; let mut b = 0u32;
+    for i in 0..d.len() { a = (a + d[i] as u32) % 65521; b = (b + a) % 65521; }
+    (b << 16) | a
+}
+fn crc32(d: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for i in 0..d.len() {
+        crc ^= d[i] as u32;
+        for _ in 0..8 { crc = (crc >> 1) ^ (0xEDB8_8320u32 & (((crc & 1) as u32).wrapping_neg())); }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
 fn handle(mut stream: TcpStream, shared: &Shared) {
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) { Ok(n) => n, Err(_) => return };
@@ -124,6 +181,10 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
         ("GET", "/fb") => {
             let s = shared.lock().unwrap();
             ("200 OK", "application/octet-stream", s.fb.clone())
+        }
+        ("GET", "/png") => {
+            let s = shared.lock().unwrap();
+            ("200 OK", "image/png", rgba_to_png(&s.fb, s.width, s.height))
         }
         ("GET", "/stats") => {
             let s = shared.lock().unwrap();

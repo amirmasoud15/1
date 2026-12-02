@@ -18,7 +18,8 @@
 | بازی واقعی | Pong با رندر نرم‌افزاری ۳۲۰×۲۴۰ |
 | نرخ فریم اندازه‌گیری‌شده | **۱۲۰٫۰ FPS** (۳۶۰۰ فریم در ۳۰٫۰۰ ثانیه) |
 | fallback مفسر در بازی | **۰** (همهٔ دستورهای بازی JIT-پشتیبانی) |
-| تست‌ها | ۱۴۹ سبز (۱۲۳ واحد + ۱۴ selftest + ۱۲ integration) |
+| تست‌ها | ۱۶۳ سبز (۱۳۶ واحد + ۱۴ selftest + ۱۳ integration) |
+| گرافیک نرم‌افزاری (v0.10) | GDI + DirectDraw7 + D3D7؛ مکعب چرخان + quad بافت‌دار در ۳۲۰×۲۴۰ |
 
 ---
 
@@ -261,3 +262,20 @@ CPUID میزبان برای SSSE3/SSE4.1. **نتیجه:** ۱۷ تست واحد �
 (~۹۵× مفسر). مجموع ۱۴۹/۱۴۹ سبز؛ x64/x86 بدون پس‌رفت. سه باگ واقعی با
 تست‌ها گرفته و رفع شد (گاردِ !op16 برای CVT، اشباعِ PADD در برابر PSUB،
 نیمهٔ دست‌نخوردهٔ SHUFPS).
+
+## مرحلهٔ ۱۶ — GDI + DirectDraw + D3D7 نرم‌افزاری (v0.10) ✅
+
+گام چهارم نقشهٔ ۱۰ مرحله‌ای: اولین پیکسل‌های واقعیِ بازی. سه ماژولِ تازه
+`src/gdi.rs` (BitBlt/StretchBlt/CreateDIBSection/TextOut/brush)، `src/ddraw.rs`
+(IDirectDraw7/Surface7/Palette: surface/lock/blt/flip/palette) و `src/d3d7.rs`
+(IDirect3DDevice7: رسترizer نرم‌افزاری با تبدیل‌ها، z-buffer، رنگ رأس، بافت،
+نورپردازی). مسیر COM با thunkهای `2000 + kind*100 + slot` و vtable مهمان؛
+اسلات‌ها **دقیقاً طبق ABI واقعی Wine** (SetTexture=۳۵، SetTextureStageState=۳۷،
+GetDisplayMode=۱۲، GetBltStatus=۱۳، ReleaseDC=۲۶) و out-params با عرضِ
+اشاره‌گرِ درست در x64. **اثباتِ پذیرش:** تستِ `pe32_d3d7_triangle_via_iat` یک
+PE32 واقعی را از IAT/COM می‌راند و پیکسلِ flip‌شده را خودآزمایی می‌کند؛ دموی
+زندهٔ `examples/d3d7demo.exe` مکعبِ چرخانِ رنگ‌رأس + quadِ بافت‌دارِ شطرنجی را
+در ۳۲۰×۲۴۰ با Flip به نمایشگر می‌دهد (~۲۸ FPS مهمان). **نتیجه:** ۱۳ تست واحدِ
+گرافیک + ۱ تستِ پذیرشِ سراسری؛ مجموع ۱۶۳/۱۶۳ سبز. بنچمارک بدون پس‌رفت
+(jit x64 ≈۱۲۳۹، jit32 ≈۱۲۳۹، jit_sse ≈۱۱۰ MIPS، صفر fallback). گام بعد:
+**D3D8/9** (مرحلهٔ ۵).

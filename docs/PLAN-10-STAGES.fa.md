@@ -51,11 +51,27 @@ pack/shift، PSHUFB/PTEST/ROUND/BLEND/DPP). حلقهٔ داغ SSE: **~۱۱۰۰ M
 صفر fallback** (~۹۵× مفسر). مجموع **۱۴۹ تست سبز** (۱۲۳ واحد + ۱۴ selftest +
 ۱۲ integration). x64/x86 بدون پس‌رفت.
 
-### ۴) GDI + DirectDraw + D3D7 نرم‌افزاری 🔄
+### ۴) GDI + DirectDraw + D3D7 نرم‌افزاری ✅ (v0.10.0)
 `gdi32` (BitBlt/StretchBlt/CreateDIBSection/TextOut)، `IDirectDraw7`
 (surface/flip/palette)، `IDirect3DDevice7` (DrawPrimitive/state/texture/light)
 با **رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده**. اولین پیکسلِ واقعیِ بازی.
 *معیار:* یک صحنهٔ D3D7 مثلث/بافت را روی نمایشگر رندر کند (تست تصویری).
+**انجام شد:** سه ماژولِ تازه `src/gdi.rs`، `src/ddraw.rs`، `src/d3d7.rs` +
+رسترizer نرم‌افزاری (تبدیل world/view/proj، z-buffer، رنگ رأس، بافت با
+MODULATE/SELECT/ADD، نورپردازی). مسیر COM با thunkهای `2000 + kind*100 + slot`
+و vtableهای مهمان؛ اسلات‌ها **دقیقاً طبق ABI واقعی Wine** (GetTexture=۳۴،
+SetTexture=۳۵، Get/SetTextureStageState=۳۶/۳۷؛ GetDisplayMode=۱۲؛
+GetBltStatus=۱۳؛ ReleaseDC=۲۶) و out-params با عرضِ اشاره‌گرِ درست در x64.
+**اثباتِ پذیرش:** یک PE32 واقعی در `tests/integration.rs`
+(`pe32_d3d7_triangle_via_iat`) کلِ مسیر DD7+D3D7 را از IAT و vtableهای COM
+می‌راند و پیکسلِ flip‌شده را خودش بررسی می‌کند. دموی زندهٔ
+`examples/d3d7demo.exe` (سازنده: `tools/gen_d3d7demo.rs`) یک مکعبِ چرخانِ
+رنگ‌رأس + quadِ بافت‌دارِ شطرنجی را در ۳۲۰×۲۴۰ با Flip به نمایشگر می‌دهد
+(~۲۸ FPS مهمان؛ تصویرِ نمونه `examples/d3d7demo_frame.png`). endpoint تازهٔ
+`/png` برای گرفتنِ اسکرین‌شاتِ قابل‌راستی‌آزمایی. **۱۳ تست واحدِ گرافیک**
+(۴ gdi + ۳ ddraw + ۵ d3d7 + ۱ brush) + ۱ تستِ پذیرشِ سراسری. مجموع
+**۱۶۳ تست سبز** (۱۳۶ واحد + ۱۳ integration + ۱۴ selftest). بنچمارک بدون
+پس‌رفت: jit x64 ≈۱۲۳۹، jit32 ≈۱۲۳۹، jit_sse ≈۱۱۰۴ MIPS با صفر fallback.
 
 ### ۵) D3D8/9 → رندرر + ترجمهٔ shader 
 `IDirect3DDevice9` (BeginScene/DrawPrimitiveUP/DrawIndexedPrimitive/
@@ -92,7 +108,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0) و ۳ ✅ (v0.9.0) انجام شدند؛ مرحلهٔ ۴ (GDI/DDraw/D3D7) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0) و ۴ ✅ (v0.10.0) انجام شدند؛ مرحلهٔ ۵ (D3D8/9) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

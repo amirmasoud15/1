@@ -123,17 +123,21 @@ Win32 هیچ «مرزِ فرآیندی» یا RPC ندارند — همه در �
 هستهٔ الگوریتمی ابتدا با یک هارنسِ مرجعِ Python راستی‌آزمایی شد و سپس
 به‌طور وفادار به Rust پورت شد. خودِ Rust نیز کامپایل و اجرا شد:
 
-- **۱۱ تست end-to-end** (`selftest`): حلقه/پرچم، hello از طریق thunk،
+- **۱۴ تست end-to-end** (`selftest`): حلقه/پرچم، hello از طریق thunk،
   فاکتوریل با CALL/RET/IMUL، پل syscall، دستورات توسعه‌یافته، SBB/ADC،
   PE سرتاسری، hello از طریق جدول import واقعی، **REP MOVSB**، **SSE2 اسکالر**،
   و **PE32 با stdcall**.
-- **۱۲۳ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit — شامل
+- **۱۳۶ تست واحد** (memory/pe/win32/cpu/x87/sse/sched/seh/window/loader/jit/gdi/ddraw/d3d7 — شامل
   چرخش‌ها، رشته‌ای، بیتی، x87 (۱۴)، relocation (۳)، فایل I/O (۵)،
   ریسمان/همگام‌سازی (۹)، SEH (۴)، پنجره (۲)، بارگذار DLL (۴)، حالت ۳۲ بیتی، صحتِ کش،
-  **۱۷ تست SSE بسته‌ای** و **۳۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86+SSE) + **۱۲ تست integration** (اجرای
+  **۱۷ تست SSE بسته‌ای**، **۳۰ تست هم‌ارزی تفاضلی JIT↔مفسر** x64+x86+SSE،
+  و **۱۳ تست گرافیک**: gdi (۴: BitBlt/StretchBlt/TextOut/brush)، ddraw (۳: QI/refcount،
+  surface/lock/blt/flip، palette)، d3d7 (۵: clear، مثلث RHW، z-buffer، quadِ بافت‌دار، تبدیل‌ها))
+  + **۱۳ تست integration** (اجرای
   نمونه‌های همراه، رندر بازی، هم‌ارزی JIT روی PE واقعی، ریسمان با IAT واقعی،
-  و EXE ← IAT ← DLL واقعیِ روی دیسک).
-- مجموعاً **۱۴۹ تست، همگی پاس**.
+  EXE ← IAT ← DLL واقعیِ روی دیسک، و **پذیرشِ D3D7: یک PE32 که DD7+D3D7 را
+  از IAT/COM می‌راند و پیکسلِ flip‌شده را خودآزمایی می‌کند**).
+- مجموعاً **۱۶۳ تست، همگی پاس**.
 
 ## ۷.۵. JIT بلوکی و نمایشگر زنده (نسخهٔ 0.4)
 
@@ -172,6 +176,29 @@ spill slot پشته نگاشت می‌گردند. چهار گونه: load/store/
 زمان‌بندی (`QueryPerformanceCounter`/`Sleep`) و ورودی (`GetAsyncKeyState`/
 `SimorghGetKeys`) ضربان‌سازی ۱۲۰ FPS و تعامل را ممکن می‌کنند.
 
+## ۷.۶. گرافیک نرم‌افزاری: GDI + DirectDraw + D3D7 (نسخهٔ 0.10)
+
+سه ماژولِ تازه اولین پیکسل‌های واقعیِ بازی را ممکن می‌کنند:
+
+- **`src/gdi.rs`** — `gdi32`: CreateCompatibleDC/CreateDIBSection/SelectObject/
+  BitBlt/StretchBlt/PatBlt/SetPixel/GetPixel/TextOutA (فونت ۵×۷)/CreateSolidBrush/
+  GetStockObject/GetDeviceCaps. ROPهای رایج، brushِ سالید با رنگِ درست، و
+  DIBهای ۱۵/۱/۳۲ بیتی با ماسک‌های XRGB/ARGB/565/555.
+- **`src/ddraw.rs`** — `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`:
+  CreateSurface (primary+backbuffer)، Lock/pitch، Blt (COLORFILL/SRCCOPY)، Flip،
+  palette، GetDC. مسیر COM با thunkهای `2000 + kind*100 + slot` و vtable مهمان؛
+  اسلات‌ها طبق ABI واقعی Wine و out-params با عرضِ اشاره‌گرِ درست (x86/x64).
+- **`src/d3d7.rs`** — `IDirect3D7`/`IDirect3DDevice7`: رسترizer نرم‌افزاری با
+  تبدیل world/view/proj، viewport، z-buffer، رنگ رأس، بافت (MODULATE/SELECT/ADD/
+  BLEND)، نورپردازی، cull، alpha-test/blend. DrawPrimitive/DrawIndexedPrimitive،
+  SetTransform/SetViewport/SetRenderState/SetTexture/SetTextureStageState/SetLight.
+
+**اثبات:** تستِ پذیرشِ `pe32_d3d7_triangle_via_iat` یک PE32 واقعی را از IAT و
+vtableهای COM می‌راند و پیکسلِ رندرشده را بررسی می‌کند. دموی زندهٔ
+`examples/d3d7demo.exe` (سازنده `tools/gen_d3d7demo.rs`) مکعبِ چرخانِ رنگ‌رأس +
+quadِ بافت‌دارِ شطرنجی را در ۳۲۰×۲۴۰ با Flip به نمایشگر می‌دهد؛ endpoint تازهٔ
+`/png` اسکرین‌شاتِ قابل‌راستی‌آزمایی می‌دهد (`examples/d3d7demo_frame.png`).
+
 ## ۸. نقشهٔ راه (صادقانه)
 
 رسیدن به «اجرای هر نرم‌افزار ویندوز» کاری در مقیاسِ Wine (میلیون‌ها خط کد،
@@ -180,6 +207,7 @@ spill slot پشته نگاشت می‌گردند. چهار گونه: load/store/
 
 ۱. گسترش سطح Win32 (فایل/حافظه/رجیستری/پردازش) به‌صورت بومی.
 ۲. گسترش پوشش JIT (REP/STOS، شیفت حافظه‌ای) برای fallback صفر — SSE بسته‌ای ✅ در v0.9.
+۲.۵. لایهٔ گرافیک: GDI/DDraw/D3D7 نرم‌افزاری ✅ در v0.10؛ گام بعد D3D8/9 (مرحلهٔ ۵).
 ۳. اجرای ARM64 روی میزبان ARM64 (مفسر قابل‌حمل + JIT بومی) و AVX/AVX-512.
 ۴. لایهٔ گرافیکیِ کامل: نگاشت DXGI/Direct3D به Vulkan میزبان.
 ۵. سطح کامل NT syscall و سازگاری با برنامه‌های پیچیده.

@@ -53,11 +53,11 @@ integration با IAT واقعی این را ثابت می‌کنند).
 | # | شکاف | شدت | توضیح |
 |---|---|---|---|
 | ۱ | **بارگذاری DLL** | ✅ v0.7 | `loader.rs`: PEهای DLL بار می‌شوند، exportها (نام/ordinal) resolve می‌شوند، reloc اعمال می‌شود، `DllMain` صدا زده می‌شود. تست end-to-end با DLL واقعی پاس. |
-| ۲ | **DirectDraw + Direct3D 7** | 🔴 | `DirectDrawCreateEx`/`IDirectDraw7` (surfaceها، flip، palette) و `IDirect3D7`/`IDirect3DDevice7` (DrawPrimitive، stateها، texture، light). نگاشت به گرافیک میزبان. |
-| ۳ | **گرافیک میزبان** | 🔴 | ترجمهٔ D3D7 → یک backend. گزینه‌ها: (الف) رندر نرم‌افزاری روی همان فریم‌بافرِ نمایشگر زنده (ساده‌ترین، بدون وابستگی)، (ب) OpenGL/Vulkan میزبان (سریع‌تر، نیاز به پل). برای شروع (الف) کافی است. |
+| ۲ | **DirectDraw + Direct3D 7** | ✅ v0.10 | `DirectDrawCreateEx`/`IDirectDraw7` (surface/flip/palette) و `IDirect3D7`/`IDirect3DDevice7` (DrawPrimitive/state/texture/light) در `src/ddraw.rs`/`src/d3d7.rs`؛ اسلات‌های COM طبق ABI واقعی Wine. تستِ پذیرشِ PE32 از IAT/COM پاس. |
+| ۳ | **گرافیک میزبان** | ✅ v0.10 | رندر نرم‌افزاری روی فریم‌بافرِ نمایشگر زنده (گزینهٔ الف): تبدیل‌ها، z-buffer، رنگ رأس، بافت، نورپردازی. دموی `examples/d3d7demo.exe` مکعب چرخان + quad بافت‌دار را در ۳۲۰×۲۴۰ نشان می‌دهد. backend سریع‌تر (Vulkan) اختیاری/آینده. |
 | ۴ | **DirectSound** | 🟠 | `DirectSoundCreate`/`IDirectSoundBuffer` (Play/Stop/Lock). نگاشت به بک‌اند صوتی میزبان یا stubِ بی‌صدا برای رسیدن به gameplay. |
 | ۵ | **DirectInput** | 🟠 | `DirectInputCreate`/`IDirectInputDevice` برای ماوس/صفحه‌کلید/جوی‌استیک. نگاشت به ورودی نمایشگر زنده (همان مسیر user32). |
-| ۶ | **JIT ۳۲-بیتی** | 🟠 | برای FPS قابل بازی؛ مفسر ۱۹ MIPS برای یک بازیِ ۳بعدی کم است. |
+| ۶ | **JIT ۳۲-بیتی** | ✅ v0.8 | jit32 ≈۱۲۳۹ MIPS (~۶۴× مفسر)؛ x87/SSE در JIT و کش مقیاس‌پذیر هنوز جای رشد دارد. |
 | ۷ | **CRT/MSVCRT** | 🟡 | `msvcrt.dll`/`msvcr70.dll` — توابع CRT (malloc/printf/…) یا به‌صورت DLL مهمان یا thunk. |
 
 ## ۴. فازبندی پیشنهادی تا IGI
@@ -70,9 +70,10 @@ resolve export (نام/ordinal) + reloc + `LoadLibrary/GetProcAddress/FreeLibrar
 + `DllMain`. importهای IGI حالا به DLLهای واقعیِ روی دیسک یا thunkهای
 شبیه‌سازی‌شده وصل می‌شوند (تست end-to-end با DLL واقعی پاس).
 
-**فاز C — اولین تصویر (D3D7 نرم‌افزاری):** پیاده‌سازی IDirectDraw7 +
-IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده.
-*هدف:* اولین فریمِ واقعیِ منو یا صحنه (حتی با FPS پایین).
+**فاز C — اولین تصویر (D3D7 نرم‌افزاری) (انجام شد ✅ در v0.10):** IDirectDraw7 +
+IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده پیاده شد؛
+تستِ پذیرشِ PE32 از IAT/COM و دموی زندهٔ مکعب/بافت پاس.
+*هدف:* اولین فریمِ واقعیِ منو یا صحنه — **محقق شد** (دموی ۳۲۰×۲۴۰).
 
 **فاز D — صدا/ورودی:** DirectSound (یا stub)، DirectInput → ورودی میزبان.
 *هدف:* منو + gameplay با ورودی.
@@ -91,6 +92,9 @@ IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر 
 - هر فاز یک آزمونِ end-to-end دارد (مثل selftestهای فعلی) تا پیشرفت
   **اندازه‌گیری‌شده** بماند، نه ادعا.
 
-**وضعیت فعلی:** فاز A و B و هستهٔ فاز E کامل و تست‌شده (۱۴۹ تست سبز،
-v0.9). **SSE بسته‌ای ✅** (مرحلهٔ ۳). گام بعدیِ کدنویسی: **GDI/DDraw/D3D7
-نرم‌افزاری** (مرحلهٔ ۴ / فاز C) — اولین تصویرِ واقعیِ IGI.
+**وضعیت فعلی:** فاز A، B، C و هستهٔ فاز E کامل و تست‌شده (**۱۶۳ تست سبز،
+v0.10**). **GDI/DDraw/D3D7 نرم‌افزاری ✅** (مرحلهٔ ۴ / فاز C) — اولین تصویرِ
+واقعیِ IGI محقق شد (دموی مکعب چرخان + quad بافت‌دار). گام بعدیِ اختصاصیِ IGI:
+**صدا/ورودی** (فاز D: DirectSound/DirectInput)؛ و در نقشهٔ عمومیِ ۱۰ مرحله‌ای
+گام بعد **D3D8/9** (مرحلهٔ ۵) است. برای اجرای خودِ IGI هنوز به **exe قانونیِ
+بدون DRM** که کاربر فراهم کند نیاز است.

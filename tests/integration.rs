@@ -269,3 +269,125 @@ fn pe32_hello_runs_on_jit() {
     assert!(compiles > 0, "PE32 must actually be JITed, not interpreted");
     assert_eq!(fallbacks, 0);
 }
+
+// ---- Stage 4: a real PE32 guest drives DirectDraw7 + D3D7 through its IAT,
+// renders a triangle with the software rasterizer, flips, locks the primary
+// surface and verifies the pixel — all in hand-encoded x86 via COM vtables. ----
+fn d3d_push(code: &mut Vec<u8>, v: u32) { code.push(0x68); code.extend_from_slice(&v.to_le_bytes()); }
+fn d3d_pushmem(code: &mut Vec<u8>, a: u32) { code.push(0xFF); code.push(0x35); code.extend_from_slice(&a.to_le_bytes()); }
+fn d3d_call_iat(code: &mut Vec<u8>, sites: &mut Vec<usize>) {
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); sites.push(code.len() - 4);
+}
+fn d3d_com_call(code: &mut Vec<u8>, obj: u32, method: u32) {
+    d3d_pushmem(code, obj);                          // push [obj] = this
+    code.push(0xA1); code.extend_from_slice(&obj.to_le_bytes()); // mov eax,[obj]
+    code.extend_from_slice(&[0x8B, 0x00]);           // mov eax,[eax] (vtable)
+    let off = method * 4;
+    if off < 128 { code.extend_from_slice(&[0xFF, 0x50, off as u8]); }
+    else { code.extend_from_slice(&[0xFF, 0x90]); code.extend_from_slice(&off.to_le_bytes()); } // call [eax+off]
+}
+
+#[test]
+fn pe32_d3d7_triangle_via_iat() {
+    use simorgh::selftest::build_pe32;
+    let imports: &[(&str, &[&str])] = &[
+        ("ddraw.dll", &["DirectDrawCreateEx"]),
+        ("kernel32.dll", &["ExitProcess"]),
+    ];
+    let mut code = Vec::new();
+    let mut sites = Vec::new();
+    // DirectDrawCreateEx(guid=0, out=0x7000, riid=IID_DD7, unk=0)
+    d3d_push(&mut code, 0);
+    d3d_push(&mut code, 0); let riid_push = code.len() - 4;
+    d3d_push(&mut code, 0x7000);
+    d3d_push(&mut code, 0);
+    d3d_call_iat(&mut code, &mut sites);             // [0] CreateEx
+    d3d_push(&mut code, 0x4); d3d_push(&mut code, 0); d3d_com_call(&mut code, 0x7000, 20);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 32);
+    d3d_push(&mut code, 48); d3d_push(&mut code, 64); d3d_com_call(&mut code, 0x7000, 21);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x7004);
+    d3d_push(&mut code, 0); let desc_push = code.len() - 4;
+    d3d_com_call(&mut code, 0x7000, 6);
+    d3d_push(&mut code, 0x7008);
+    d3d_push(&mut code, 0); let caps_push = code.len() - 4;
+    d3d_com_call(&mut code, 0x7004, 12);
+    d3d_push(&mut code, 0x700C);
+    d3d_push(&mut code, 0); let d3driid_push = code.len() - 4;
+    d3d_com_call(&mut code, 0x7000, 0);   // QI IDirect3D7 from the DD object
+    d3d_push(&mut code, 0x7010); d3d_pushmem(&mut code, 0x7008); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x700C, 4);
+    d3d_push(&mut code, 1); d3d_push(&mut code, 22); d3d_com_call(&mut code, 0x7010, 20);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 137); d3d_com_call(&mut code, 0x7010, 20);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 7); d3d_com_call(&mut code, 0x7010, 20);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0x3F80_0000); d3d_push(&mut code, 0);
+    d3d_push(&mut code, 1); d3d_push(&mut code, 0); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7010, 10);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 3);
+    d3d_push(&mut code, 0); let verts_push = code.len() - 4;
+    d3d_push(&mut code, 0x44); d3d_push(&mut code, 4);
+    d3d_com_call(&mut code, 0x7010, 25);
+    d3d_push(&mut code, 1); d3d_push(&mut code, 0); d3d_com_call(&mut code, 0x7004, 11);
+    d3d_push(&mut code, 0); d3d_push(&mut code, 0); d3d_push(&mut code, 0x6300); d3d_push(&mut code, 0);
+    d3d_com_call(&mut code, 0x7004, 25);
+    code.extend_from_slice(&[0xA1, 0x24, 0x63, 0x00, 0x00]);
+    code.extend_from_slice(&[0x8B, 0x0D, 0x10, 0x63, 0x00, 0x00]);
+    code.extend_from_slice(&[0x6B, 0xC9, 0x14]);
+    code.extend_from_slice(&[0x01, 0xC8]);
+    code.extend_from_slice(&[0x05, 0x50, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x8B, 0x00]);
+    code.extend_from_slice(&[0x25, 0x00, 0x00, 0xFF, 0x00]);
+    code.extend_from_slice(&[0x3D, 0x00, 0x00, 0xFF, 0x00]);
+    let jne = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+    d3d_push(&mut code, 0); d3d_call_iat(&mut code, &mut sites);   // [1] ExitProcess(0)
+    let fail_pos = 0x40_1000 + code.len() as u32;
+    d3d_push(&mut code, 99); d3d_call_iat(&mut code, &mut sites);  // [2] ExitProcess(99)
+
+    let mut msg = Vec::new();
+    let iid_dd_off = msg.len();
+    msg.extend_from_slice(&[0xC0,0x5E,0xE6,0x15,0x9C,0x3B,0xD2,0x11,0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B]);
+    let iid_d3d_off = msg.len();
+    msg.extend_from_slice(&[0x77,0x9E,0x04,0xF5,0x61,0x48,0xD2,0x11,0xA4,0x07,0x00,0xA0,0xC9,0x06,0x29,0xA8]);
+    let desc_off = msg.len();
+    let mut desc = vec![0u8; 124];
+    desc[0..4].copy_from_slice(&124u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&0x21u32.to_le_bytes());
+    desc[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    desc[0x68..0x6C].copy_from_slice(&0x218u32.to_le_bytes());
+    msg.extend_from_slice(&desc);
+    let caps_off = msg.len();
+    let mut caps = vec![0u8; 16];
+    caps[0..4].copy_from_slice(&4u32.to_le_bytes());
+    msg.extend_from_slice(&caps);
+    let verts_off = msg.len();
+    let tri: [[u32; 4]; 3] = [[0x4120_0000, 0x4120_0000, 0, 0x3F80_0000],
+                              [0x4248_0000, 0x4120_0000, 0, 0x3F80_0000],
+                              [0x4120_0000, 0x4248_0000, 0, 0x3F80_0000]];
+    for i in 0..3 {
+        for j in 0..4 { msg.extend_from_slice(&tri[i][j].to_le_bytes()); }
+        msg.extend_from_slice(&0xFFFF_0000u32.to_le_bytes());
+    }
+
+    let (raw0, _, msg_off) = build_pe32(&code, &msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat0 = pe0.image_base + pe0.imports[0].iat_rva as u64;
+    let iat1 = pe0.image_base + pe0.imports[1].iat_rva as u64;
+    for n in 0..sites.len() {
+        let s = sites[n];
+        let v = if n == 0 { iat0 as u32 } else { iat1 as u32 };
+        code[s..s + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let base = 0x40_0000 + 0x1000 + msg_off as u32;
+    code[riid_push..riid_push + 4].copy_from_slice(&(base + iid_dd_off as u32).to_le_bytes());
+    code[desc_push..desc_push + 4].copy_from_slice(&(base + desc_off as u32).to_le_bytes());
+    code[caps_push..caps_push + 4].copy_from_slice(&(base + caps_off as u32).to_le_bytes());
+    code[d3driid_push..d3driid_push + 4].copy_from_slice(&(base + iid_d3d_off as u32).to_le_bytes());
+    code[verts_push..verts_push + 4].copy_from_slice(&(base + verts_off as u32).to_le_bytes());
+    let next = 0x40_1000 + jne as u32 + 4;
+    code[jne..jne + 4].copy_from_slice(&fail_pos.wrapping_sub(next).to_le_bytes());
+
+    let (raw, _, _) = build_pe32(&code, &msg, imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 5_000_000).unwrap();
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(0), "guest pixel check failed (exit 99) — D3D7 render path broken");
+}

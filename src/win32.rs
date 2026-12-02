@@ -171,6 +171,31 @@ pub const TH_GETMODULEHANDLEEXW: u32 = 135;
 pub const TH_GETMODULEFILENAMEA: u32 = 136;
 pub const TH_GETMODULEFILENAMEW: u32 = 137;
 pub const TH_DISABLETHREADLIBRARYCALLS: u32 = 138;
+// GDI32 (stage 4)
+pub const TH_CREATECOMPATIBLEDC: u32 = 139;
+pub const TH_CREATEDIBSECTION: u32 = 140;
+pub const TH_SELECTOBJECT: u32 = 141;
+pub const TH_DELETEOBJECT: u32 = 142;
+pub const TH_DELETEDC: u32 = 143;
+pub const TH_BITBLT: u32 = 144;
+pub const TH_STRETCHBLT: u32 = 145;
+pub const TH_PATBLT: u32 = 146;
+pub const TH_SETPIXEL: u32 = 147;
+pub const TH_GETPIXEL: u32 = 148;
+pub const TH_TEXTOUTA: u32 = 149;
+pub const TH_SETCOLOR: u32 = 150;
+pub const TH_SETBKCOLOR: u32 = 151;
+pub const TH_GETSTOCKOBJECT: u32 = 152;
+pub const TH_CREATESOLIDBRUSH: u32 = 153;
+pub const TH_CREATECOMPATIBLEBITMAP: u32 = 154;
+pub const TH_GETOBJECTA: u32 = 155;
+pub const TH_SETSTRETCHBLTMODE: u32 = 156;
+pub const TH_GETDEVICECAPS: u32 = 157;
+// DirectDraw exports (stage 4)
+pub const TH_DDRAWCREATE: u32 = 160;
+pub const TH_DDRAWCREATEEX: u32 = 161;
+pub const TH_DDRAWENUMERATEA: u32 = 162;
+pub const TH_DDRAWENUMERATEEXA: u32 = 163;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -315,6 +340,29 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_GETMODULEFILENAMEA, "kernel32!GetModuleFileNameA"),
     (TH_GETMODULEFILENAMEW, "kernel32!GetModuleFileNameW"),
     (TH_DISABLETHREADLIBRARYCALLS, "kernel32!DisableThreadLibraryCalls"),
+    (TH_CREATECOMPATIBLEDC, "gdi32!CreateCompatibleDC"),
+    (TH_CREATEDIBSECTION, "gdi32!CreateDIBSection"),
+    (TH_SELECTOBJECT, "gdi32!SelectObject"),
+    (TH_DELETEOBJECT, "gdi32!DeleteObject"),
+    (TH_DELETEDC, "gdi32!DeleteDC"),
+    (TH_BITBLT, "gdi32!BitBlt"),
+    (TH_STRETCHBLT, "gdi32!StretchBlt"),
+    (TH_PATBLT, "gdi32!PatBlt"),
+    (TH_SETPIXEL, "gdi32!SetPixel"),
+    (TH_GETPIXEL, "gdi32!GetPixel"),
+    (TH_TEXTOUTA, "gdi32!TextOutA"),
+    (TH_SETCOLOR, "gdi32!SetTextColor"),
+    (TH_SETBKCOLOR, "gdi32!SetBkColor"),
+    (TH_GETSTOCKOBJECT, "gdi32!GetStockObject"),
+    (TH_CREATESOLIDBRUSH, "gdi32!CreateSolidBrush"),
+    (TH_CREATECOMPATIBLEBITMAP, "gdi32!CreateCompatibleBitmap"),
+    (TH_GETOBJECTA, "gdi32!GetObjectA"),
+    (TH_SETSTRETCHBLTMODE, "gdi32!SetStretchBltMode"),
+    (TH_GETDEVICECAPS, "gdi32!GetDeviceCaps"),
+    (TH_DDRAWCREATE, "ddraw!DirectDrawCreate"),
+    (TH_DDRAWCREATEEX, "ddraw!DirectDrawCreateEx"),
+    (TH_DDRAWENUMERATEA, "ddraw!DirectDrawEnumerateA"),
+    (TH_DDRAWENUMERATEEXA, "ddraw!DirectDrawEnumerateExA"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -328,7 +376,7 @@ pub fn register_builtins(cpu: &mut Cpu) {
 
 /// Read Win32 argument `n` using the guest's calling convention.
 /// x64: RCX/RDX/R8/R9. x86 (stdcall): stack above the return address.
-fn arg(cpu: &Cpu, n: u64) -> u64 {
+pub(crate) fn arg(cpu: &Cpu, n: u64) -> u64 {
     if cpu.mode == 32 {
         cpu.mem.r32(cpu.r[crate::cpu::RSP].wrapping_add(4 + n * 4)) as u64
     } else {
@@ -444,6 +492,30 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_GETFOREGROUNDWINDOW => 0,
         TH_CHANGEDISPLAYSETTINGSA => 2,
         TH_ENUMDISPLAYSETTINGSA => 3,
+        TH_CREATECOMPATIBLEDC => 1,
+        TH_CREATEDIBSECTION => 6,
+        TH_SELECTOBJECT => 2,
+        TH_DELETEOBJECT => 1,
+        TH_DELETEDC => 1,
+        TH_BITBLT => 9,
+        TH_STRETCHBLT => 11,
+        TH_PATBLT => 6,
+        TH_SETPIXEL => 4,
+        TH_GETPIXEL => 3,
+        TH_TEXTOUTA => 5,
+        TH_SETCOLOR => 2,
+        TH_SETBKCOLOR => 2,
+        TH_GETSTOCKOBJECT => 1,
+        TH_CREATESOLIDBRUSH => 1,
+        TH_CREATECOMPATIBLEBITMAP => 3,
+        TH_GETOBJECTA => 3,
+        TH_SETSTRETCHBLTMODE => 2,
+        TH_GETDEVICECAPS => 2,
+        TH_DDRAWCREATE => 3,
+        TH_DDRAWCREATEEX => 4,
+        TH_DDRAWENUMERATEA => 2,
+        TH_DDRAWENUMERATEEXA => 3,
+        id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         _ => 0,
     }
 }
@@ -1184,6 +1256,12 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         id if id >= TH_REGISTERCLASSEXA && id <= TH_ENUMDISPLAYSETTINGSA => {
             crate::window::dispatch(cpu, id)
         }
+        // ---- GDI32 + DirectDraw/D3D7 (stage 4) ----
+        id if id >= TH_CREATECOMPATIBLEDC && id <= TH_GETDEVICECAPS => crate::gdi::dispatch(cpu, id),
+        TH_DDRAWCREATE => crate::ddraw::ddraw_create(cpu, false),
+        TH_DDRAWCREATEEX => crate::ddraw::ddraw_create(cpu, true),
+        TH_DDRAWENUMERATEA | TH_DDRAWENUMERATEEXA => crate::ddraw::ddraw_enumerate(cpu),
+        id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).
             let label = cpu.thunk_labels.get(&id).cloned()
