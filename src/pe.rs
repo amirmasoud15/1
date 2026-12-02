@@ -378,6 +378,31 @@ impl PeFile {
         })
     }
 
+    /// Identify a file's container format for friendly CLI diagnostics.
+    pub fn sniff_format(raw: &[u8]) -> &'static str {
+        if raw.len() >= 4 && &raw[0..4] == b"\x7fELF" { return "Linux ELF (not a Windows program)"; }
+        if raw.len() >= 4 {
+            let m = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if m == 0xFEED_FACE || m == 0xFEED_FACF || m == 0xCEFA_EDFE || m == 0xCFFA_EDFE {
+                return "macOS Mach-O (not a Windows program)";
+            }
+        }
+        if raw.len() >= 2 && &raw[0..2] == b"#!" { return "shell script (not a Windows program)"; }
+        if raw.len() >= 2 && &raw[0..2] == b"PK" { return "ZIP archive (not a Windows program)"; }
+        if raw.len() >= 2 && &raw[0..2] == b"MZ" {
+            if raw.len() >= 0x40 {
+                let off = rd32(raw, 0x3c) as usize;
+                if off + 4 <= raw.len() {
+                    if &raw[off..off + 4] == b"PE\0\0" { return "Windows PE (PE32/PE32+)"; }
+                    if &raw[off..off + 2] == b"NE" { return "16-bit Windows NE (not supported)"; }
+                    if &raw[off..off + 2] == b"LE" { return "LE/LX executable (not supported)"; }
+                }
+            }
+            return "DOS MZ executable (16-bit, not supported)";
+        }
+        "unknown format"
+    }
+
     pub fn entry_address(&self) -> u64 { self.image_base + self.entry_rva as u64 }
 
     /// Map an RVA to a file offset in `raw` (None if outside every section).

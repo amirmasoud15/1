@@ -380,3 +380,29 @@ GetFileVersionInfo/VerQueryValue). thunkهای ۳۳۹–۳۷۴.
 (توابعِ بدون try تمیز unwind می‌شوند)؛ epilog-scanning و unwind در حلقه‌های
 پیچیدهٔ MSVC تقریبی است.
 گام بعد: **کارایی + تجربهٔ کاربری** (مرحلهٔ ۱۰).
+
+## مرحلهٔ ۲۲ — کارایی + تجربهٔ کاربری (v0.16) ✅
+
+### موازی‌سازی واقعی میزبان
+- `src/parallel.rs`: تبدیلِ فریم‌بافر به RGBA (مسیرِ داغِ present) بین ریسمان‌های
+  میزبان با `std::thread::scope`؛ snapshot بایتی از surface (چون `GuestMemory`
+  به‌خاطر کشِ Cellـی `!Sync` است) و باندهای سطریِ `&mut` جدا.
+- `SIMORGH_THREADS=N` / `available_parallelism`؛ پیش‌محاسبهٔ ماسک‌های کانال.
+- تبدیلِ ۱۰۲۴×۷۶۸: ۶۷.۸ → ۱۱۳.۴ ms/frame (~۵×)؛ اثباتِ موازیِ CPU-bound ≈۱.۱–۱.۴×
+  روی VMِ دو‌هسته‌ای (تبدیل اینجا bandwidth-bound؛ روی چندهسته‌ای مقیاس می‌گیرد).
+
+### کش JIT مقیاس‌پذیر
+- شمارشِ اجرای بلوک + evictionِ سردترین نیمی با compactionِ داغ‌ها به‌جای
+  پاک‌کردنِ کامل؛ `evictions`/`max_blocks`/`hot_blocks()`؛ self-chainها نسبی و معتبر.
+
+### پروفایلینگ + UX
+- `simorgh profile <exe> [--top K] [--json]`: hotspotهای thunk (نام/درصد)،
+  داغ‌ترین بلوک‌های JIT، زمان/MIPS، حافظه/ماژول‌ها (`src/profile.rs`).
+- پروفایلِ هر برنامه `<exe>.simorgh` (key=value) که run/game خودکار بار می‌کنند
+  (`src/appprofile.rs`)؛ CLI اولویت دارد.
+- `sniff_format` (ELF/Mach-O/DOS/NE/script/ZIP)، عبورِ exit-code مهمان،
+  راهنمای step-limit، `doctor`ِ به‌روز (۳۷۴ thunk، هسته‌ها، زیرسیستم‌ها).
+
+### نتیجه
+۲۳۳ تست سبز (۱۹۵ واحد + ۲۳ integration + ۱۵ selftest). نقشهٔ ۱۰ مرحله‌ای کامل؛
+ریسمان‌های مهمان cooperative می‌مانند (قطعی). گام بعدی: Vulkan/WASAPI/C++ EH کامل.

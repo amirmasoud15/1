@@ -539,16 +539,16 @@ pub fn present_surface(cpu: &mut Cpu, surf: u64) {
     let disp = match &cpu.display { Some(d) => d.clone(), None => return };
     let n = (s.w as usize) * (s.h as usize);
     let mut rgba = vec![0u8; n * 4];
+    // Stage 10: snapshot the surface bytes, then convert row bands across host
+    // workers (GuestMemory is !Sync, so workers read the plain snapshot).
+    let mut snap = vec![0u8; (s.pitch as usize) * (s.h as usize)];
     for y in 0..s.h {
-        for x in 0..s.w {
-            let c = read_px(&cpu.mem, s.addr, s.pitch, x, y, s.bpp, s.masks, s.palette);
-            let o = ((y * s.w + x) as usize) * 4;
-            rgba[o] = ((c >> 16) & 0xFF) as u8;
-            rgba[o + 1] = ((c >> 8) & 0xFF) as u8;
-            rgba[o + 2] = (c & 0xFF) as u8;
-            rgba[o + 3] = 255;
-        }
+        let row = cpu.mem.read(s.addr + (y as u64) * (s.pitch as u64), s.pitch as usize);
+        let o = (y as usize) * (s.pitch as usize);
+        snap[o..o + row.len()].copy_from_slice(&row);
     }
+    let pal = if s.bpp == 8 && s.palette != 0 { cpu.mem.read(s.palette, 256 * 4) } else { Vec::new() };
+    crate::parallel::convert_to_rgba(&snap, s.w, s.h, s.pitch, s.bpp, s.masks, &pal, &mut rgba);
     let mut d = disp.lock().unwrap();
     if d.width != s.w || d.height != s.h { d.init(s.w, s.h); }
     d.present(&rgba);

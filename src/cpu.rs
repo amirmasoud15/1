@@ -158,6 +158,9 @@ pub struct Cpu {
     pub next_icon: u64,
     pub res_menus: HashMap<u64, u64>,
     pub next_menu: u64,
+    /// Stage 10: profiling — count Win32 thunk calls when enabled.
+    pub profiling: bool,
+    pub thunk_counts: HashMap<u32, u64>,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -183,6 +186,7 @@ impl Cpu {
             ldr_base: 0, resources: HashMap::new(), res_locks: HashMap::new(),
             next_res: 0x7000_0000, res_icons: HashMap::new(), next_icon: 0x1_1000,
             res_menus: HashMap::new(), next_menu: 0x1_2000,
+            profiling: false, thunk_counts: HashMap::new(),
             modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
             gfx: crate::gdi::Gfx::new(),
             audio: crate::audio::Audio::new(),

@@ -2,6 +2,7 @@
 //!
 //! Commands:
 //!   simorgh run <file.exe> [--echo] [--max-steps N]   execute a Windows PE
+//!   simorgh profile <file.exe> [--top K] [--json]     hotspot profile of a run
 //!   simorgh info <file.exe>                           inspect a PE (any arch)
 //!   simorgh selftest                                  run built-in CPU/PE tests
 //!   simorgh doctor                                    host readiness report
@@ -20,6 +21,7 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     match cmd {
         "run" => cmd_run(rest),
+        "profile" => cmd_profile(rest),
         "game" => cmd_game(rest),
         "info" => cmd_info(rest),
         "selftest" => cmd_selftest(),
@@ -36,6 +38,8 @@ fn print_help() {
     println!("USAGE:");
     println!("  simorgh run <file.exe> [--echo] [--max-steps N] [--jit|--no-jit]");
     println!("                                                    Execute a Windows x64/x86 PE");
+    println!("  simorgh profile <file.exe> [--max-steps N] [--top K] [--json]");
+    println!("                                                    Report Win32/JIT hotspots of a run");
     println!("  simorgh game <file.exe> [--port N] [--max-steps N]");
     println!("                                                    Run a PE with a live display");
     println!("  simorgh info <file.exe>                           Inspect a PE (x86/x64/ARM64)");
@@ -48,6 +52,9 @@ fn print_help() {
     println!("      loops ~70x over the interpreter; --no-jit forces the portable interpreter.");
     println!("GAME: `simorgh game` serves a software framebuffer over HTTP (browser canvas)");
     println!("      and reports measured guest FPS. Open the printed URL to play.");
+    println!("PROF: per-app tuning lives in `<file.exe>.simorgh` (key = value), loaded");
+    println!("      automatically by run/game; CLI flags override it. SIMORGH_THREADS=N");
+    println!("      sets host rasterizer workers (1 = serial).");
 }
 
 fn flag_value(rest: &[String], name: &str) -> Option<String> {
@@ -60,13 +67,25 @@ fn cmd_run(rest: &[String]) -> ExitCode {
         Some(p) => p,
         None => { eprintln!("usage: simorgh run <file.exe> [--echo] [--max-steps N]"); return ExitCode::FAILURE; }
     };
-    let echo = has_flag(rest, "--echo");
-    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
-    let use_jit = !has_flag(rest, "--no-jit");
+    let prof = simorgh::appprofile::load(path);
+    if let Some(p) = &prof { eprintln!("[simorgh] loaded profile {}", p.source); }
+    let echo = has_flag(rest, "--echo") || prof.as_ref().and_then(|p| p.echo).unwrap_or(false);
+    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok())
+        .or_else(|| prof.as_ref().and_then(|p| p.max_steps)).unwrap_or(50_000_000);
+    let use_jit = if has_flag(rest, "--no-jit") { false }
+        else if has_flag(rest, "--jit") { true }
+        else { prof.as_ref().and_then(|p| p.jit).unwrap_or(true) };
+    if let Some(t) = prof.as_ref().and_then(|p| p.threads) { std::env::set_var("SIMORGH_THREADS", t.to_string()); }
     let raw = match std::fs::read(path) {
         Ok(r) => r,
         Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; }
     };
+    let fmt = PeFile::sniff_format(&raw);
+    if !fmt.starts_with("Windows PE") {
+        eprintln!("error: {path} is {fmt}");
+        eprintln!("hint: Simorgh runs 32/64-bit Windows PE files; try `simorgh info {path}`.");
+        return ExitCode::FAILURE;
+    }
     let exe_name = std::path::Path::new(path).file_name()
         .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| String::from("app.exe"));
     match simorgh::run_pe_named(raw, &exe_name, echo, max_steps, use_jit) {
@@ -81,7 +100,42 @@ fn cmd_run(rest: &[String]) -> ExitCode {
             if let Some((c, h, f)) = rep.jit_stats {
                 eprintln!("[simorgh] JIT: {c} blocks compiled, {h} cache hits, {f} interpreter fallbacks");
             }
-            match rep.exit_code { Some(0) => ExitCode::SUCCESS, Some(_) => ExitCode::FAILURE, None => ExitCode::SUCCESS }
+            match rep.exit_code {
+                Some(0) | None => ExitCode::SUCCESS,
+                Some(c) => ExitCode::from((c & 0xFF) as u8),
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            if e.to_string().contains("step limit") {
+                eprintln!("hint: raise --max-steps (or set max_steps in {path}.simorgh).");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_profile(rest: &[String]) -> ExitCode {
+    let path = match rest.iter().find(|a| !a.starts_with("--")) {
+        Some(p) => p,
+        None => { eprintln!("usage: simorgh profile <file.exe> [--max-steps N] [--top K] [--json]"); return ExitCode::FAILURE; }
+    };
+    let prof = simorgh::appprofile::load(path);
+    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok())
+        .or_else(|| prof.as_ref().and_then(|p| p.max_steps)).unwrap_or(50_000_000);
+    let top: usize = flag_value(rest, "--top").and_then(|s| s.parse().ok()).unwrap_or(12);
+    let json = has_flag(rest, "--json");
+    if let Some(t) = prof.as_ref().and_then(|p| p.threads) { std::env::set_var("SIMORGH_THREADS", t.to_string()); }
+    let raw = match std::fs::read(path) { Ok(r) => r, Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; } };
+    let fmt = PeFile::sniff_format(&raw);
+    if !fmt.starts_with("Windows PE") { eprintln!("error: {path} is {fmt}"); return ExitCode::FAILURE; }
+    let exe_name = std::path::Path::new(path).file_name()
+        .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| String::from("app.exe"));
+    match simorgh::profile::run_profiled(raw, &exe_name, max_steps, top) {
+        Ok(rep) => {
+            if json { println!("{}", rep.to_json()); }
+            else { print!("{}", rep.render(top)); }
+            ExitCode::SUCCESS
         }
         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
     }
@@ -92,12 +146,19 @@ fn cmd_game(rest: &[String]) -> ExitCode {
         Some(p) => p,
         None => { eprintln!("usage: simorgh game <file.exe> [--port N] [--max-steps N]"); return ExitCode::FAILURE; }
     };
-    let port: u16 = flag_value(rest, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
-    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok()).unwrap_or(2_000_000_000);
+    let prof = simorgh::appprofile::load(path);
+    if let Some(p) = &prof { eprintln!("[simorgh] loaded profile {}", p.source); }
+    let port: u16 = flag_value(rest, "--port").and_then(|s| s.parse().ok())
+        .or_else(|| prof.as_ref().and_then(|p| p.port)).unwrap_or(8080);
+    let max_steps: u64 = flag_value(rest, "--max-steps").and_then(|s| s.parse().ok())
+        .or_else(|| prof.as_ref().and_then(|p| p.max_steps)).unwrap_or(2_000_000_000);
+    if let Some(t) = prof.as_ref().and_then(|p| p.threads) { std::env::set_var("SIMORGH_THREADS", t.to_string()); }
     let raw = match std::fs::read(path) {
         Ok(r) => r,
         Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; }
     };
+    let fmt = PeFile::sniff_format(&raw);
+    if !fmt.starts_with("Windows PE") { eprintln!("error: {path} is {fmt}"); return ExitCode::FAILURE; }
     let display = simorgh::display::new_shared();
     let _server = simorgh::display::serve(display.clone(), port);
     eprintln!("[simorgh] game display: http://0.0.0.0:{port}  (open in a browser to play)");
@@ -188,14 +249,15 @@ fn cmd_doctor() -> ExitCode {
     if let Ok(v) = std::fs::read_to_string("/proc/version") {
         println!("  kernel:         {}", v.trim());
     }
-    let apis = ["WriteFile","ExitProcess","GetLastError","SetLastError","GetStdHandle",
-                "VirtualAlloc","VirtualFree","GetModuleHandleA","GetModuleHandleW",
-                "GetProcessHeap","HeapAlloc","HeapFree"];
-    println!("  Win32 APIs:     {} implemented", apis.len());
-    println!("  syscall bridge: write / exit / alloc");
-    println!("  PE loader:      PE32/PE32+ (x86/x64/ARM64 detection, imports, IAT)");
+    println!("  host cores:     {} (rasterizer workers; SIMORGH_THREADS overrides)", simorgh::parallel::workers());
+    println!("  Win32 thunks:   374 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version)");
+    println!("  subsystems:     GDI · DirectDraw/D3D7 · D3D9 (software) · DirectSound/XAudio2/winmm");
+    println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH");
+    println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay-import · .rsrc resources");
+    println!("  acceleration:   block JIT (x64+x86+SSE) with hot-block cache eviction");
+    println!("  parallelism:    host-worker framebuffer conversion (std::thread::scope)");
     println!();
-    println!("  status: interpreter core ready — run `simorgh selftest` to verify.");
-    println!("  scope:  not yet full Windows parity (GUI/DirectX/NT syscalls are roadmap).");
+    println!("  status: stages 1-10 of the roadmap complete — run `simorgh selftest` to verify.");
+    println!("  scope:  not full Windows parity yet (Vulkan/WASAPI/full C++ EH are roadmap).");
     ExitCode::SUCCESS
 }

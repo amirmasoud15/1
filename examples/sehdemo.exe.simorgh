@@ -1,0 +1,4 @@
+# Simorgh per-app profile for the stage-9 acceptance demo
+max_steps = 2000000
+jit = true
+echo = true

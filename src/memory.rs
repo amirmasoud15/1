@@ -226,6 +226,9 @@ impl GuestMemory {
 
     #[inline] pub fn r8(&self, a: u64) -> u8 { self.load8(a) }
     #[inline] pub fn r16(&self, a: u64) -> u16 { self.load16(a) }
+    /// Number of mapped 4 KiB pages (profiling / diagnostics).
+    pub fn page_count(&self) -> usize { self.pages.len() }
+
     #[inline] pub fn r32(&self, a: u64) -> u32 { self.load32(a) }
     #[inline] pub fn r64(&self, a: u64) -> u64 { self.load64(a) }
     #[inline] pub fn w8(&mut self, a: u64, v: u8) { self.store8(a, v); }

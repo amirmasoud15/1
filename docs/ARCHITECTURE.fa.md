@@ -343,3 +343,24 @@ InLoadOrder/InMemoryOrder/InInitializationOrder و `LDR_DATA_TABLE_ENTRY`
 TlsAlloc همچنان آینهٔ `teb+0x800` را نگه می‌دارد. **delay-import** در pe.rs
 (دایرکتوری ۱۳، attrs bit0=RVA) پارس و در `resolve_imports_at` زودتر bind
 می‌شود (IAT + hmod). thunkهای ۳۳۹–۳۷۴ در win32 به این ماژول‌ها route می‌شوند.
+
+### کارایی + تجربهٔ کاربری (`src/parallel.rs`/`src/profile.rs`/`src/appprofile.rs`) — مرحلهٔ ۱۰
+**parallel.rs** مسیرِ داغِ تبدیلِ فریم‌بافر به RGBA را موازی می‌کند. چون
+`GuestMemory` به‌خاطر کشِ `Cell`ـی `!Sync` است، `present_surface` ابتدا بایت‌های
+surface را در یک `Vec<u8>` snapshot می‌کند (و پالت را برای ۸-بیتی)؛ سپس
+`convert_to_rgba` باندهای سطری را با `std::thread::scope` به workerها می‌سپارد
+(slice مشترکِ `&[u8]` برای خواندن، `chunks_mut` جدا برای نوشتن). `workers()` از
+`available_parallelism` یا `SIMORGH_THREADS`؛ زیر ۳۲۷۸ پیکسل سریال می‌ماند.
+`MaskDec` شیفت+بیتِ هر کانال را یک‌بار پیش‌محاسبه می‌کند (نه به‌ازای پیکسل) —
+تبدیلِ ۱۰۲۴×۷۶۸ از ۶۷.۸ به ۱۳.۴ ms/frame رسید. موازی‌سازی روی *رسترizer میزبان*
+است؛ زمان‌بندِ مهمان cooperative و قطعی می‌ماند.
+**jit.rs (کش مقیاس‌پذیر):** هر `Block` یک `exec` دارد؛ `get_block` روی hit آن را
+بالا می‌برد. هنگام پرشدنِ کش/pool، `evict_cold` داغ‌ترین نیمی را نگه می‌دارد و
+کدِ ماشینشان را به pool تازه کپی می‌کند (self-chainها نسبی‌اند)؛ `evictions`،
+`max_blocks` (پیش‌فرض ۸۱۹۲، `with_max_blocks` برای تست) و `hot_blocks(top)`.
+**profile.rs:** `run_profiled` یک PE را با `cpu.profiling=true` اجرا می‌کند؛
+`dispatch_thunk` هر فراخوانی را در `thunk_counts` می‌شمارد. `ProfileReport`
+hotspotهای thunk (نام/درصد)، داغ‌ترین بلوک‌ها، زمان/MIPS، صفحات و ماژول‌ها را
+با `render()` یا `to_json()` می‌دهد. **appprofile.rs** فایلِ `<exe>.simorgh`
+(key=value، `#` کامنت) را برای run/game بار می‌کند؛ CLI اولویت دارد.
+**pe.rs** `sniff_format` فرمتِ فایل را برای پیامِ خطای روشن تشخیص می‌دهد.

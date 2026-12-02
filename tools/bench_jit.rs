@@ -139,4 +139,59 @@ fn main() {
     assert_eq!(asse.exit_code, bsse.exit_code, "SSE JIT/interp exit mismatch");
     assert_eq!(jsse.fallbacks, 0, "stage-3 acceptance: hot SSE loop must have zero fallbacks");
     assert!(mips_sse >= 500.0, "stage-3: SSE loop need >=500 MIPS, got {mips_sse:.2}");
+
+    // ---- stage 10: parallel framebuffer conversion (present hot path) ----
+    {
+        let (w, h, pitch) = (1024u32, 768u32, 4096u32);
+        let mut snap = vec![0u8; (pitch * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * pitch + x * 4) as usize;
+                let c = 0xFF00_0000u32 | ((x ^ y) << 8) | (x & 0xFF);
+                snap[o..o + 4].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        let masks = (0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        let iters = 200;
+        std::env::set_var("SIMORGH_THREADS", "1");
+        let t = Instant::now();
+        for _ in 0..iters { simorgh::parallel::convert_to_rgba(&snap, w, h, pitch, 32, masks, &[], &mut out); }
+        let serial = t.elapsed().as_secs_f64();
+        std::env::remove_var("SIMORGH_THREADS");
+        let workers = simorgh::parallel::workers();
+        std::env::set_var("SIMORGH_THREADS", workers.to_string());
+        let t = Instant::now();
+        for _ in 0..iters { simorgh::parallel::convert_to_rgba(&snap, w, h, pitch, 32, masks, &[], &mut out); }
+        let par = t.elapsed().as_secs_f64();
+        std::env::remove_var("SIMORGH_THREADS");
+        let speedup = if par > 0.0 { serial / par } else { 0.0 };
+        println!("present1:  {}x 1024x768 convert time={:.3}s ({:.1} ms/frame)", iters, serial, serial / iters as f64 * 1000.0);
+        println!("present{}:  {}x 1024x768 convert time={:.3}s ({:.1} ms/frame) speedup={:.2}x",
+            workers, iters, par, par / iters as f64 * 1000.0, speedup);
+    }
+
+    // ---- stage 10: proof that host workers run truly in parallel ----
+    {
+        fn spin(buf: &mut [u64]) {
+            for i in 0..buf.len() {
+                let mut x = buf[i];
+                for _ in 0..20 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); }
+                buf[i] = x;
+            }
+        }
+        let n = 4_000_000;
+        let mut a = vec![1u64; n];
+        let t = Instant::now(); spin(&mut a); let serial = t.elapsed().as_secs_f64();
+        let mut b = vec![1u64; n];
+        let t = Instant::now();
+        std::thread::scope(|sc| {
+            let (x, y) = b.split_at_mut(n / 2);
+            sc.spawn(move || spin(x));
+            sc.spawn(move || spin(y));
+        });
+        let par = t.elapsed().as_secs_f64();
+        println!("parallel:  CPU-bound 2-worker speedup={:.2}x (serial={:.3}s par={:.3}s)",
+            if par > 0.0 { serial / par } else { 0.0 }, serial, par);
+    }
 }

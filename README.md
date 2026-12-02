@@ -86,11 +86,20 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   `LoadLibraryA/W/Ex`, `GetProcAddress` (نام/ordinal), `FreeLibrary`,
   `GetModuleHandleEx`, حل وابستگی از دیسک، relocation در base غیرترجیحی،
   و `DllMain(ATTACH/DETACH)` — تست‌شده end-to-end با DLL واقعی
+- ✅ **SEH x64 + بارگذار کامل (جدید در ۰.۱۵)**: جدول `.pdata/.xdata` و
+  `RtlLookupFunctionEntry/RtlVirtualUnwind`، raise64/DispatchException،
+  `PEB.Ldr`، TLS و callbackها، delay-import و منابع `.rsrc`
+  (FindResource/LoadResource/LoadString/version.dll) — دموی `sehdemo.exe`
+- ✅ **کارایی + تجربهٔ کاربری (جدید در ۰.۱۶)**: رسترizer موازی میزبان
+  (`std::thread::scope`)، کش JIT با eviction داغ/سرد، `simorgh profile`
+  (hotspotهای thunk/بلوک + JSON)، پروفایل هر برنامه `<exe>.simorgh`،
+  تشخیص فرمت و عبور exit-code — راه‌اندازی تک‌دستوری
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
-- ❌ رابط گرافیکیِ کامل ویندوز (Win32 GUI/DirectX/Vulkan)، صدا، شبکه
-- ❌ سطح کامل syscallهای NT و کتابخانه‌هایی مثل kernel32/user32/gdi32 به‌طور کامل
+- ❌ Vulkan/SM2-SM3 کامل و WASAPI (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2 ✅)
+- ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۷۴ thunk ✅)
+- ❌ catch کامل C++ EH و epilog-scanning (SEH x64/x86 جدولی ✅)، bound import
 - ❌ اجرای ARM64 (فعلاً فقط تشخیص داده می‌شود) و دستورات پیشرفتهٔ AVX/AVX-512
 - ❌ پوشش کامل ISA در JIT (برخی دستورهای نادر مثل REP/STOS به مفسر برمی‌گردند)
 
@@ -128,11 +137,14 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 | `src/cpu.rs` | مفسر x86-64/x86 + SSE2؛ روی **هر معماری میزبان** (از جمله ARM64) اجرا می‌شود |
 | `src/pe.rs` | تحلیل و بارگذاری PE32/PE32+، تشخیص معماری، import و IAT |
 | `src/win32.rs` | لایهٔ Win32 به‌صورت thunk (x64 و stdcall) + پل syscall؛ بدون DLL واقعی ویندوز |
-| `src/jit.rs` | JIT بلوکیِ هم‌معماری (x86-64): ترجمهٔ پویا + زنجیرهٔ بلوک + کش با بازبینی امضا |
+| `src/jit.rs` | JIT بلوکیِ هم‌معماری (x86-64/x86/SSE): ترجمهٔ پویا + زنجیرهٔ بلوک + کش مقیاس‌پذیر با eviction داغ/سرد |
+| `src/unwind.rs`/`src/ldr.rs`/`src/rsrc.rs` | SEH x64 جدولی، ماژول‌های LDR/PEB، منابع `.rsrc`/رشته/آیکون/version |
+| `src/parallel.rs` | تبدیل موازی فریم‌بافر به RGBA روی ریسمان‌های میزبان (snapshot + باندهای سطری) |
+| `src/profile.rs`/`src/appprofile.rs` | پروفایل hotspot (`simorgh profile`) و پروفایل هر برنامه (`<exe>.simorgh`) |
 | `src/display.rs` | نمایشگر زندهٔ فریم‌بافر نرم‌افزاری + سرور HTTP فقط-std (canvas مرورگر، ورودی) |
 | `src/selftest.rs` | برنامه‌های تست دست‌ساز + سازندهٔ PE مصنوعی (۶۴ و ۳۲ بیتی) |
 | `src/lib.rs` | API یکپارچه (`run_pe_bytes`, `run_pe_game`, `run_pe_file`, `Report`) |
-| `src/main.rs` | CLI واحد: `run`, `game`, `info`, `selftest`, `doctor`, `version`, `help` |
+| `src/main.rs` | CLI واحد: `run`, `profile`, `game`, `info`, `selftest`, `doctor`, `version`, `help` |
 | `tools/` | `build-toolchain.sh` (ساخت mrustc)، `gen_game.rs` (مولد بازی)، `bench_jit.rs` (محک) |
 
 ایدهٔ thunk همان الگوی معماریِ FEX و Hangover است (مرزِ فراخوانی به کتابخانهٔ
@@ -243,6 +255,8 @@ simorgh info program.exe       # بررسی PE (هر معماری: x86/x64/ARM64
 simorgh run program.exe --echo # اجرای برنامهٔ x64 یا x86 و نمایش خروجی
 simorgh run program.exe --no-jit   # اجرای فقط-مفسر (قابل‌حمل روی هر میزبان)
 simorgh game game.exe --port 8080  # اجرای بازی با نمایشگر زندهٔ مرورگر
+simorgh profile app.exe --top 10 # گزارش hotspotهای thunk/JIT یک اجرا
+simorgh profile app.exe --json   # همان گزارش به‌صورت JSON برای ابزارها
 simorgh selftest               # اجرای تست‌های درستیِ داخلی
 ```
 
@@ -302,8 +316,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۸۲ تست واحد + ۱۰ تست integration (شامل هم‌ارزی JIT و رندر بازی)
-simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری
+cargo test          # ۱۹۵ تست واحد + ۲۳ تست integration (۲۱۸؛ هم‌ارزی JIT، رندر، پروفایل، موازی)
+simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری (مجموع ۲۳۳)
 ```
 
 <div dir="rtl">
@@ -313,11 +327,10 @@ simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری
 مسیرِ ۱۰ مرحله‌ایِ گسترش به‌طور کامل در **`docs/PLAN-10-STAGES.fa.md`** و
 **`docs/PLAN.fa.md`** با نتایج اندازه‌گیری‌شدهٔ هر مرحله ثبت شده است. خلاصهٔ
 وضعیت: پایهٔ runtime (مفسر، بهینه‌سازی، JIT، زنجیرهٔ بلوک، نمایشگر زنده،
-بازیِ ۱۲۰ فریمی) کامل است و از نقشهٔ ۱۰ مرحله‌ای، **مرحله‌های ۱ تا ۹ انجام
-شده‌اند**: ۱ بارگذار DLL (۰.۷)، ۲ JIT ۳۲-بیتی (۰.۸)، ۳ SSE بسته‌ای (۰.۹)،
+بازیِ ۱۲۰ فریمی) کامل است و از نقشهٔ ۱۰ مرحله‌ای، **هر ۱۰ مرحله انجام شده‌اند**: ۱ بارگذار DLL (۰.۷)، ۲ JIT ۳۲-بیتی (۰.۸)، ۳ SSE بسته‌ای (۰.۹)،
 ۴ GDI/DDraw/D3D7 نرم‌افزاری (۰.۱۰)، ۵ D3D9 نرم‌افزاری (۰.۱۱)، ۶ صدای
-نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵).
-**گام بعدی: مرحلهٔ ۱۰ — کارایی + تجربهٔ کاربری.**
+نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵)، ۱۰ کارایی + تجربهٔ کاربری (۰.۱۶).
+**نقشهٔ ۱۰ مرحله‌ای کامل شد (v0.16.0).**
 
 گام‌های بعدیِ طبیعی:
 
@@ -328,8 +341,9 @@ simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد WASAPI و افکت‌ها.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.
-۸. **SEH x64 + بارگذار کامل** — `.pdata`/unwind جدولی، `PEB.Ldr`، TLS callbacks، delay-import و منابع `.rsrc` ✅ در ۰.۱۵ با دموی `sehdemo.exe`؛ گام بعد catch کامل C++ و epilog-scanning.
-۵. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
+۸. **SEH x64 + بارگذار کامل** — جدول `.pdata/.xdata`/raise64/DispatchException، LDR/PEB، TLS و callbackها، delay-import و منابع `.rsrc` ✅ در ۰.۱۵؛ گام بعد C++ EH کامل و bound import.
+۹. **کارایی + تجربهٔ کاربری** — رسترizer موازی میزبان، کش JIT با eviction داغ/سرد، `simorgh profile`، پروفایل هر برنامه و UX تک‌دستوری ✅ در ۰.۱۶؛ گام بعد زمان‌بند موازی مهمان و Vulkan.
+۱۰. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
 
 هر مرحله، همان مدل حافظه و همان لایهٔ thunk را حفظ می‌کند — این یعنی
 «یک چیزِ واحد» که رشد می‌کند، نه انبوهی از اجزای ناهماهنگ.

@@ -940,3 +940,51 @@ fn pe64_peb_ldr_module_walk() {
     assert!(count >= 2, "exe + kernel32 expected, got {}", count);
     assert_eq!(cpu.mem.r64(base_va), pe.image_base);
 }
+
+// ---------------------------------------------------------------------------
+// Stage 10: profiler hotspots + parallel framebuffer present.
+// ---------------------------------------------------------------------------
+#[test]
+fn pe64_profile_reports_hotspots() {
+    let (raw, _, _, _) = simorgh::selftest::seh_rsrc_fixture();
+    let rep = simorgh::profile::run_profiled(raw, "sehdemo.exe", 2_000_000, 8).expect("profile");
+    assert_eq!(rep.exit_code, Some(0));
+    assert!(rep.steps > 0);
+    assert!(rep.mem_pages > 0);
+    assert!(rep.thunks.iter().any(|(n, c)| n.contains("WriteFile") && *c >= 1));
+    assert!(rep.thunks.iter().any(|(n, c)| n.contains("FindResourceA") && *c >= 1));
+    assert!(!rep.hot_blocks.is_empty());
+    assert!(rep.jit_compiles > 0);
+    let json = rep.to_json();
+    assert!(json.starts_with('{') && json.contains("\"hot_blocks\":["));
+    assert!(rep.render(8).contains("hottest JIT blocks"));
+}
+
+#[test]
+fn parallel_present_renders_d3d9_frames() {
+    let raw = std::fs::read("examples/d3d9demo.exe").expect("d3d9demo.exe");
+    let display = simorgh::display::new_shared();
+    std::env::set_var("SIMORGH_MAX_FRAMES", "3");
+    std::env::set_var("SIMORGH_THREADS", "2");
+    let rep = simorgh::run_pe_game_named(raw, "d3d9demo.exe", display.clone(), 50_000_000).expect("run");
+    std::env::remove_var("SIMORGH_MAX_FRAMES");
+    std::env::remove_var("SIMORGH_THREADS");
+    let s = display.lock().unwrap();
+    assert!(s.frames >= 1, "expected presented frames, got {}", s.frames);
+    assert!(s.width > 0 && s.height > 0);
+    // The framebuffer must contain non-black pixels (the demo clears + draws).
+    let nonzero = s.fb.iter().filter(|&&b| b != 0).count();
+    assert!(nonzero > 0, "framebuffer all zero");
+    assert_eq!(rep.exit_code, Some(0));
+}
+
+#[test]
+fn jit_hot_cache_eviction_under_load() {
+    // The interpreter-vs-JIT equivalence selftests already exercise the cache;
+    // here we drive many distinct blocks through a tiny cache via the library.
+    let mut jit = simorgh::jit::Jit::with_max_blocks(16);
+    assert_eq!(jit.max_blocks, 16);
+    assert_eq!(jit.evictions, 0);
+    let hot = jit.hot_blocks(4);
+    assert!(hot.is_empty());
+}

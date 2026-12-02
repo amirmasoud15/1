@@ -988,6 +988,8 @@ struct Block {
     n: u64,
     sig: [u8; 24],
     sig_len: usize,
+    code_len: usize,
+    exec: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1001,6 +1003,10 @@ pub struct Jit {
     pub fallbacks: u64,
     pub enabled: bool,
     host: HostFeat,
+    /// Stage 10: scalable cache — evict cold blocks (compacting the hot ones)
+    /// instead of wiping everything when the cache/pool fills up.
+    pub evictions: u64,
+    pub max_blocks: usize,
 }
 
 impl Jit {
@@ -1019,7 +1025,48 @@ impl Jit {
                 host.sse41 = out[0] & (1 << 19) != 0;
             }
         }
-        Jit { pool, blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64"), host }
+        Jit { pool, blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64"), host, evictions: 0, max_blocks: 8192 }
+    }
+
+    /// Build a JIT with a custom block-cache capacity (tests / tuning).
+    pub fn with_max_blocks(n: usize) -> Jit {
+        let mut j = Jit::new();
+        j.max_blocks = n.max(16);
+        j
+    }
+
+    /// Hottest blocks by execution count: (rip, exec_count, guest_insns).
+    pub fn hot_blocks(&self, top: usize) -> Vec<(u64, u64, u64)> {
+        let mut v: Vec<(u64, u64, u64)> = self.blocks.iter()
+            .map(|(&rip, b)| (rip, b.exec, b.n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(top);
+        v
+    }
+
+    /// Compact the cache: keep the hottest half of the blocks (copying their
+    /// machine code into a fresh pool) and drop the cold half. Self-chain
+    /// jumps are block-relative, so copied code stays valid.
+    fn evict_cold(&mut self) {
+        let mut order: Vec<(u64, u64)> = self.blocks.iter().map(|(&r, b)| (r, b.exec)).collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1));
+        let keep = (order.len() / 2).max(1);
+        let mut saved: Vec<(u64, Vec<u8>, u64, [u8; 24], usize, u64)> = Vec::new();
+        for &(rip, exec) in order.iter().take(keep) {
+            let b = &self.blocks[&rip];
+            let bytes = unsafe { std::slice::from_raw_parts(b.func as *const u8, b.code_len) }.to_vec();
+            saved.push((rip, bytes, b.n, b.sig, b.sig_len, exec));
+        }
+        self.blocks.clear();
+        self.pool.reset();
+        for (rip, bytes, n, sig, sig_len, exec) in saved {
+            let len = bytes.len();
+            if let Some(ptr) = self.pool.alloc(&bytes) {
+                let func: unsafe extern "C" fn(*mut JitCtx) = unsafe { std::mem::transmute(ptr) };
+                self.blocks.insert(rip, Block { func, n, sig, sig_len, code_len: len, exec });
+            }
+        }
+        self.evictions += 1;
     }
 
     fn signature(cpu: &Cpu, rip: u64, len: u64) -> ([u8; 24], usize) {
@@ -1031,20 +1078,20 @@ impl Jit {
 
     fn get_block(&mut self, cpu: &Cpu) -> Option<usize> {
         let rip = cpu.rip;
-        if let Some(b) = self.blocks.get(&rip) {
+        if let Some(b) = self.blocks.get_mut(&rip) {
             let (sig, n) = Self::signature(cpu, rip, b.sig_len as u64);
-            if sig[..n] == b.sig[..n] { self.hits += 1; return Some(rip as usize); }
+            if sig[..n] == b.sig[..n] { self.hits += 1; b.exec += 1; return Some(rip as usize); }
             self.blocks.remove(&rip);
         }
         // compile
         let (code, n, byte_len) = match translate(cpu, rip, self.host) { Some(t) => t, None => { self.fallbacks += 1; return None; } };
-        if self.blocks.len() > 8192 || self.pool.used + code.len() + 64 > self.pool.cap {
-            self.blocks.clear(); self.pool.reset();
+        if self.blocks.len() >= self.max_blocks || self.pool.used + code.len() + 64 > self.pool.cap {
+            self.evict_cold();
         }
         let ptr = self.pool.alloc(&code)?;
         let func: unsafe extern "C" fn(*mut JitCtx) = unsafe { std::mem::transmute(ptr) };
         let (sig, sig_len) = Self::signature(cpu, rip, byte_len);
-        self.blocks.insert(rip, Block { func, n, sig, sig_len });
+        self.blocks.insert(rip, Block { func, n, sig, sig_len, code_len: code.len(), exec: 1 });
         self.compiles += 1;
         Some(rip as usize)
     }
@@ -1086,6 +1133,43 @@ mod tests {
     use super::*;
     use crate::cpu::{Cpu, RAX, RBX, RCX, RDX, RSP};
     use crate::memory::GuestMemory;
+
+    #[test]
+    fn jit_cache_evicts_cold_and_keeps_hot() {
+        if !cfg!(target_arch = "x86_64") { return; }
+        let mut c = Cpu::new(GuestMemory::new());
+        c.mem.map(0x1000, 0x4000);
+        c.r[RSP] = 0x80000;
+        // 64 distinct blocks: mov eax, imm32 ; ret  (6 bytes each, 16 apart).
+        for i in 0..64u64 {
+            let a = 0x1000 + i * 16;
+            c.mem.write(a, &[0xB8]);
+            c.mem.w32(a + 1, i as u32);
+            c.mem.w8(a + 5, 0xC3);
+        }
+        let mut jit = Jit::with_max_blocks(16);
+        // Make block 0 hot.
+        c.rip = 0x1000;
+        for _ in 0..50 { let _ = jit.get_block(&c); }
+        // Flood with cold blocks to force several evictions.
+        for i in 1..64u64 {
+            c.rip = 0x1000 + i * 16;
+            let _ = jit.get_block(&c);
+        }
+        assert!(jit.evictions >= 1, "expected eviction, got {}", jit.evictions);
+        assert!(jit.blocks.len() <= jit.max_blocks + 1);
+        // The hot block (rip 0x1000) must survive among the hottest.
+        let hot = jit.hot_blocks(8);
+        assert!(hot.iter().any(|&(r, _, _)| r == 0x1000), "hot block evicted: {:?}", hot);
+        // Correctness after compaction: re-fetch + run the hot block.
+        c.rip = 0x1000;
+        let k = jit.get_block(&c).expect("hot block recompilable");
+        let func = jit.blocks.get(&(k as u64)).unwrap().func;
+        let mut ctx = JitCtx::new(&mut c.mem);
+        ctx.r = c.r; ctx.rip = c.rip; ctx.budget = 100;
+        unsafe { func(&mut ctx); }
+        assert_eq!(ctx.r[RAX], 0);
+    }
 
     fn prep(code: &[u8]) -> Cpu {
         let mut c = Cpu::new(GuestMemory::new());

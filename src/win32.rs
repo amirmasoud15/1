@@ -1135,6 +1135,14 @@ pub fn stdcall_nargs(id: u32) -> u64 {
     }
 }
 
+/// Human-readable name for a thunk id (profiler / diagnostics).
+pub fn thunk_name(id: u32) -> String {
+    for &(tid, name) in BUILTINS {
+        if tid == id { return name.to_string(); }
+    }
+    format!("thunk#{id}")
+}
+
 pub(crate) fn builtin_id(func: &str) -> Option<u32> {
     Some(match func {
         "WriteFile" => TH_WRITEFILE,
@@ -1787,6 +1795,7 @@ fn dispatch_sys(cpu: &mut Cpu, id: u32) -> u64 {
 /// Arguments are read via `arg`, which honors x64 register vs x86 stdcall
 /// stack conventions transparently.
 pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
+    if cpu.profiling { *cpu.thunk_counts.entry(id).or_insert(0) += 1; }
     match id {
         TH_WRITEFILE => {
             // handle, buf, len, lpNumberOfBytesWritten, lpOverlapped
