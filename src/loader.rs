@@ -20,6 +20,7 @@ pub const BUILTIN_MOD_BASE: u64 = 0x6800_0000;
 const BUILTIN_DLLS: &[&str] = &[
     "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.dll", "ntdll.dll",
     "advapi32.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "ucrtbase.dll",
     "msvcrt.dll", "msvcr70.dll", "msvcr71.dll", "msvcr80.dll", "msvcr90.dll",
     "msvcr100.dll", "msvcr110.dll", "msvcr120.dll", "msvcp100.dll", "msvcp110.dll",
     "winmm.dll", "ws2_32.dll", "wsock32.dll", "ddraw.dll", "dinput.dll",
@@ -44,6 +45,9 @@ pub struct LoadedModule {
     pub attached: bool,
     pub exports: HashMap<String, u64>,
     pub ordinals: HashMap<u16, u64>,
+    /// Resource directory location (stage 9), 0 = none.
+    pub rsrc_rva: u32,
+    pub rsrc_size: u32,
 }
 
 pub fn is_builtin_dll(name: &str) -> bool {
@@ -81,7 +85,11 @@ impl Cpu {
         self.modules.push(LoadedModule {
             name: base_name(name), base, size, entry: 0, is_dll: false,
             refcount: 1, attached: true, exports, ordinals,
+            rsrc_rva: pe.rsrc_rva, rsrc_size: pe.rsrc_size,
         });
+        // x64 unwind tables + PEB.Ldr refresh (stage 9).
+        crate::unwind::register_table(self, base, &pe.runtime_functions);
+        crate::ldr::sync(self);
     }
 
     /// Pick a load base: the preferred image_base if it does not overlap an
@@ -126,7 +134,9 @@ impl Cpu {
         self.modules.push(LoadedModule {
             name: lname, base, size: pe.size_of_image as u64, entry,
             is_dll: pe.is_dll, refcount: 1, attached: false, exports, ordinals,
+            rsrc_rva: pe.rsrc_rva, rsrc_size: pe.rsrc_size,
         });
+        crate::unwind::register_table(self, base, &pe.runtime_functions);
         // Load dependencies from disk first (best effort; cycles are guarded
         // by the already-loaded check above).
         let deps: Vec<String> = pe.imports.iter().map(|i| i.dll.clone()).collect();
@@ -138,7 +148,10 @@ impl Cpu {
         }
         // Resolve this module's IAT against builtins + loaded guest exports.
         let _ = crate::win32::resolve_imports_at(self, &pe, base);
-        // DllMain(HINSTANCE, DLL_PROCESS_ATTACH, reserved).
+        // TLS directory + callbacks, then DllMain(ATTACH) (stage 9 ordering:
+        // TLS callbacks run before DllMain, as the real loader does).
+        self.init_tls_module(&pe, base);
+        crate::ldr::sync(self);
         if entry != 0 && pe.is_dll {
             let _ = self.call_guest(entry, &[base, 1, 0]);
             self.modules[idx].attached = true;
@@ -153,11 +166,12 @@ impl Cpu {
         self.load_dll_bytes(name, raw)
     }
 
-    fn builtin_handle(&mut self, name: &str) -> u64 {
+    pub(crate) fn builtin_handle(&mut self, name: &str) -> u64 {
         let n = base_name(name);
         if let Some(&h) = self.builtin_modules.get(&n) { return h; }
         let h = BUILTIN_MOD_BASE + self.builtin_modules.len() as u64 * 0x1000;
         self.builtin_modules.insert(n, h);
+        crate::ldr::sync(self);
         h
     }
 
@@ -217,8 +231,10 @@ impl Cpu {
             if self.modules[idx].refcount == 0 && self.modules[idx].attached {
                 let entry = self.modules[idx].entry;
                 let base = self.modules[idx].base;
+                self.tls_callbacks(base, 0 /*DLL_PROCESS_DETACH*/);
                 if entry != 0 { let _ = self.call_guest(entry, &[base, 0 /*DETACH*/, 0]); }
                 self.modules[idx].attached = false;
+                crate::ldr::sync(self);
             }
             return true;
         }

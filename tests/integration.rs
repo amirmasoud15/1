@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 14);
+    assert_eq!(results.len(), 15);
 }
 
 /// End-to-end: a PE32 whose import table names the new thread/sync APIs
@@ -814,4 +814,129 @@ fn pe32_win32_breadth_via_iat() {
     let rep = simorgh::run_pe_game(raw, disp, 5_000_000).unwrap();
     assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
     assert_eq!(rep.exit_code, Some(0), "win32 breadth self-check failed (exit {:?})", rep.exit_code);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 9 acceptance: a modern PE32+ with table-based SEH (.pdata/.xdata),
+// PE resources (.rsrc), a TLS callback + TLS data, and a delay-load import —
+// through the FULL loader + JIT path (run_pe_bytes).
+// ---------------------------------------------------------------------------
+#[test]
+fn pe64_seh_rsrc_tls_delay_full_loader() {
+    let (raw, _tlsval, _cbreason, _tick) = simorgh::selftest::seh_rsrc_fixture();
+    let rep = simorgh::run_pe_bytes(raw, false, 2_000_000).expect("run");
+    assert_eq!(rep.exit_code, Some(0), "warnings: {:?}", rep.warnings);
+    assert!(rep.unresolved_imports.is_empty(), "{:?}", rep.unresolved_imports);
+    let out = String::from_utf8_lossy(&rep.output);
+    assert!(out.contains("SEH+RESOURCE OK"), "LoadString output missing: {:?}", out);
+    assert!(out.contains("SIMORGH-RESOURCE-OK"), "FindResource/LockResource output missing: {:?}", out);
+}
+
+/// The same acceptance image through the interpreter, inspecting the TLS
+/// callback reason, the __declspec(thread) value read via gs:[0x58]+_tls_index,
+/// and the eagerly-bound delay import (GetTickCount).
+#[test]
+fn pe64_seh_rsrc_tls_markers_interpreter() {
+    let (raw, tlsval, cbreason, tick) = simorgh::selftest::seh_rsrc_fixture();
+    let pe = simorgh::pe::PeFile::parse(raw).unwrap();
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = "sehdemo.exe".into();
+    cpu.register_exe_module("sehdemo.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(simorgh::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = simorgh::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 2_000_000;
+    cpu.init_process(pe.image_base);
+    cpu.init_tls_module(&pe, pe.image_base);
+    cpu.run().unwrap();
+    assert_eq!(cpu.exit_code, Some(0));
+    assert!(unres.is_empty());
+    assert_eq!(cpu.mem.r64(cbreason), 1, "TLS callback must run with DLL_PROCESS_ATTACH");
+    assert_eq!(cpu.mem.r64(tlsval), 0x544C_5331, "TLS data block via _tls_index");
+    assert_ne!(cpu.mem.r64(tick), 0, "delay-bound GetTickCount must return a tick");
+    // PEB.Ldr lists the exe and the imported builtin DLLs.
+    let ldr = cpu.mem.r64(cpu.peb_base + 0x18);
+    assert_ne!(ldr, 0);
+    let head = ldr + 0x10;
+    let first = cpu.mem.r64(head);
+    assert_eq!(cpu.mem.r64(first + 0x30), pe.image_base);
+}
+
+/// A guest that walks PEB.Ldr.InLoadOrderModuleList natively (the modern
+/// GetModuleHandle / module-enumeration pattern) and records the module count
+/// and the first DllBase.
+#[test]
+fn pe64_peb_ldr_module_walk() {
+    use simorgh::selftest::build_pe;
+    let imports: &[(&str, &[&str])] = &[("kernel32.dll", &["ExitProcess"])];
+    let data = vec![0u8; 0x200];
+    // Hand-assembled walk (offsets computed below).
+    let mut code: Vec<u8> = Vec::new();
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0, 0, 0]); // mov rax,gs:[0x60]
+    code.extend_from_slice(&[0x48, 0x8B, 0x40, 0x18]);                     // mov rax,[rax+0x18]
+    code.extend_from_slice(&[0x48, 0x8D, 0x48, 0x10]);                     // lea rcx,[rax+0x10]
+    code.extend_from_slice(&[0x48, 0x8B, 0x01]);                           // mov rax,[rcx]
+    code.extend_from_slice(&[0x31, 0xD2]);                                 // xor edx,edx
+    let loop_at = code.len();                                              // 22
+    code.extend_from_slice(&[0x48, 0x39, 0xC8]);                           // cmp rax,rcx
+    let je_at = code.len();
+    code.extend_from_slice(&[0x74, 0x00]);                                 // je done (patch)
+    code.extend_from_slice(&[0x48, 0xFF, 0xC2]);                           // inc rdx
+    code.extend_from_slice(&[0x48, 0x8B, 0x00]);                           // mov rax,[rax]
+    let jmp_at = code.len();
+    code.extend_from_slice(&[0xEB, 0x00]);                                 // jmp loop (patch)
+    let done_at = code.len();
+    code[je_at + 1] = (done_at - (je_at + 2)) as u8;
+    code[jmp_at + 1] = (loop_at as i64 - (jmp_at + 2) as i64) as i8 as u8;
+    let count_patch = code.len();
+    code.extend_from_slice(&[0x48, 0x89, 0x15, 0, 0, 0, 0]);               // mov [count],rdx
+    code.extend_from_slice(&[0x48, 0x8B, 0x01]);                           // mov rax,[rcx]
+    code.extend_from_slice(&[0x48, 0x8B, 0x40, 0x30]);                     // mov rax,[rax+0x30]
+    let base_patch = code.len();
+    code.extend_from_slice(&[0x48, 0x89, 0x05, 0, 0, 0, 0]);               // mov [base],rax
+    code.extend_from_slice(&[0x31, 0xC9]);                                 // xor ecx,ecx
+    let call_patch = code.len();
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);                     // call [ExitProcess]
+    code.push(0xF4);
+    let (raw0, sec_rva, msg_off) = build_pe(&code, &data, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let base = pe0.image_base;
+    let va = |off: usize| base + sec_rva as u64 + off as u64;
+    let count_va = va(msg_off);
+    let base_va = va(msg_off + 8);
+    let iat = base + pe0.imports[0].iat_rva as u64;
+    let mut code = code;
+    let patch = |code: &mut Vec<u8>, at: usize, target: u64, len: usize| {
+        let d = (target as i64 - va(at + len) as i64) as i32 as u32;
+        code[at + 3..at + 7].copy_from_slice(&d.to_le_bytes());
+    };
+    patch(&mut code, count_patch, count_va, 7);
+    patch(&mut code, base_patch, base_va, 7);
+    let d = (iat as i64 - va(call_patch + 6) as i64) as i32 as u32;
+    code[call_patch + 2..call_patch + 6].copy_from_slice(&d.to_le_bytes());
+    let (raw, _, _) = build_pe(&code, &data, imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 1_000_000).expect("run");
+    assert_eq!(rep.exit_code, Some(0));
+    // Re-run low-level to read the recorded values.
+    let pe = simorgh::pe::PeFile::parse(build_pe(&code, &data, imports).0).unwrap();
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.register_exe_module("app.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let _ = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(simorgh::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = simorgh::STACK_TOP;
+    cpu.rip = entry;
+    cpu.init_process(pe.image_base);
+    cpu.run().unwrap();
+    let count = cpu.mem.r64(count_va);
+    assert!(count >= 2, "exe + kernel32 expected, got {}", count);
+    assert_eq!(cpu.mem.r64(base_va), pe.image_base);
 }

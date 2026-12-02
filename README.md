@@ -288,8 +288,9 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
   [PASS] string_rep       REP MOVSB + WriteFile
   [PASS] sse_float        SSE2 (3+2)*2 = 10
   [PASS] pe32_stdcall     PE32 parse->load->IAT->stdcall ExitProcess(77)
+  [PASS] seh_rsrc         x64 .pdata SEH (__except) + LoadString + FindResource/LockResource + TLS callback + delay import
 
-11/11 tests passed
+15/15 tests passed
 ```
 
 ---
@@ -302,7 +303,7 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 
 ```bash
 cargo test          # ۸۲ تست واحد + ۱۰ تست integration (شامل هم‌ارزی JIT و رندر بازی)
-simorgh selftest    # ۱۴ تست end-to-end داخل خود باینری
+simorgh selftest    # ۱۵ تست end-to-end داخل خود باینری
 ```
 
 <div dir="rtl">
@@ -312,11 +313,11 @@ simorgh selftest    # ۱۴ تست end-to-end داخل خود باینری
 مسیرِ ۱۰ مرحله‌ایِ گسترش به‌طور کامل در **`docs/PLAN-10-STAGES.fa.md`** و
 **`docs/PLAN.fa.md`** با نتایج اندازه‌گیری‌شدهٔ هر مرحله ثبت شده است. خلاصهٔ
 وضعیت: پایهٔ runtime (مفسر، بهینه‌سازی، JIT، زنجیرهٔ بلوک، نمایشگر زنده،
-بازیِ ۱۲۰ فریمی) کامل است و از نقشهٔ ۱۰ مرحله‌ای، **مرحله‌های ۱ تا ۸ انجام
+بازیِ ۱۲۰ فریمی) کامل است و از نقشهٔ ۱۰ مرحله‌ای، **مرحله‌های ۱ تا ۹ انجام
 شده‌اند**: ۱ بارگذار DLL (۰.۷)، ۲ JIT ۳۲-بیتی (۰.۸)، ۳ SSE بسته‌ای (۰.۹)،
 ۴ GDI/DDraw/D3D7 نرم‌افزاری (۰.۱۰)، ۵ D3D9 نرم‌افزاری (۰.۱۱)، ۶ صدای
-نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴).
-**گام بعدی: مرحلهٔ ۹ — SEH x64 + بارگذار کامل.**
+نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵).
+**گام بعدی: مرحلهٔ ۱۰ — کارایی + تجربهٔ کاربری.**
 
 گام‌های بعدیِ طبیعی:
 
@@ -327,6 +328,7 @@ simorgh selftest    # ۱۴ تست end-to-end داخل خود باینری
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد WASAPI و افکت‌ها.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.
+۸. **SEH x64 + بارگذار کامل** — `.pdata`/unwind جدولی، `PEB.Ldr`، TLS callbacks، delay-import و منابع `.rsrc` ✅ در ۰.۱۵ با دموی `sehdemo.exe`؛ گام بعد catch کامل C++ و epilog-scanning.
 ۵. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
 
 هر مرحله، همان مدل حافظه و همان لایهٔ thunk را حفظ می‌کند — این یعنی

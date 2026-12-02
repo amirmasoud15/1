@@ -1072,7 +1072,7 @@ pub fn run_jit(cpu: &mut Cpu, jit: &mut Jit) -> Result<u64> {
                 cpu.xmm = ctx.xmm;
                 cpu.steps += ctx.steps;
             }
-            None => { cpu.step()?; cpu.steps += 1; }
+            None => { cpu.step_guarded()?; cpu.steps += 1; }
         }
     }
     if cpu.steps >= cpu.max_steps && !cpu.halted {

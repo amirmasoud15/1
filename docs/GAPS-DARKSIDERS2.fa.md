@@ -103,7 +103,10 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   CONTEXT کامل x86، فیلتر unhandled، و `RtlUnwind` با redirect. سگمنت‌های
   FS/GS واقعی: `FS:[0x18]`=TEB، `FS:[0x30]`=PEB، `FS:[0x2C]`=TLS،
   `GS:[0x30]`/`GS:[0x60]` در x64. **۴ تست + selftest ضمنی**. فایل: `src/seh.rs`.
-  ⚠️ SEH جدولی x64 (.pdata) هنوز پیاده نیست (بازی‌های هدف ۳۲-بیتی‌اند).
+  ✅ **SEH جدولی x64 نیز در v0.15 انجام شد** (`src/unwind.rs`): `.pdata`/`.xdata`،
+  همهٔ UWOPها، `RtlLookupFunctionEntry`/`RtlVirtualUnwind`/`RtlAddFunctionTable`/
+  `RtlUnwindEx`/`RtlRaiseException`، dispatch دوستوره‌ای با `__except`/`__finally`
+  و شبیه‌سازی `__C_specific_handler` از `SCOPE_TABLE`؛ خطاهای CPU نیز route می‌شوند.
 - [ ] 🟡 **دستورهای متفرقه**: `CPUID` با برگ‌های واقعی (ویژگی‌های SSE/x87 را
   گزارش کند)، `RDTSC` با زمان واقعی، `XGETBV`, `FXSAVE/FXRSTOR`, `LDMXCSR/
   STMXCSR`, `MFENCE/SFENCE/LFENCE`, `CMPXCHG16B`, `MOVBE`. تلاش: کم تا متوسط.
@@ -125,13 +128,19 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   v0.7**: thunkهای ۱۲۸–۱۳۸ شامل `LoadLibraryA/W/Ex`, `GetProcAddress`
   (نام/ordinal)، `FreeLibrary`, `GetModuleHandleA/W/Ex`, `GetModuleFileNameA/W`.
   selftest: بارگذاری پویا از دیسک + صدا زدن export → ۴۷.
-- [ ] 🟠 **TLS (Thread Local Storage)**: directory[9]، callbackهای
-  `TLS_PROCESS_ATTACH` (CRT از آن استفاده می‌کند)، و `TlsAlloc/TlsGetValue/
-  TlsSetValue`. تلاش: متوسط.
-- [ ] 🟠 **منابع PE (`.rsrc`)**: directory[2] — آیکون، منو، رشته‌ها، نسخه،
-  manifest. `LoadString/LoadIcon/FindResource/LoadResource`. تلاش: متوسط.
-- [ ] 🟡 **Delay-load imports** (directory[13]) و **Bound imports** (directory[1]).
-  تلاش: کم.
+- [x] 🟠 **TLS (Thread Local Storage)** — ✅ **انجام شد در v0.15**: دایرکتوری
+  TLS (directory[9]) پارس می‌شود، `_tls_index` نوشته می‌شود، بلوکِ دادهٔ هر
+  ریسمان از `gs:[0x58]`/`fs:[0x2C]` خوانده می‌شود و callbackهای
+  ATTACH/DETACH اجرا می‌شوند (`sched.rs::init_tls_module`). `TlsAlloc/GetValue/
+  SetValue/Free` از v0.6 موجود بود (آینهٔ `teb+0x800`).
+- [x] 🟠 **منابع PE (`.rsrc`)** — ✅ **انجام شد در v0.15** (`src/rsrc.rs`):
+  درختِ type→name→language، `FindResource(Ex)/LoadResource/LockResource/
+  SizeofResource/FreeResource`، `LoadStringA/W`، `LoadIcon/LoadImage/LoadBitmap`
+  (رمزگشایی DIB ۱/۴/۸/۲۴/۳۲-بیتی)، `LoadMenu/DestroyMenu` و
+  `GetFileVersionInfo/VerQueryValue`. manifest هنوز به‌صورتِ خام قابل خواندن است.
+- [x] 🟡 **Delay-load imports** (directory[13]) — ✅ **انجام شد در v0.15**:
+  `ImgDelayDescr` پارس و IAT آن زودتر bind می‌شود (حتی بدون helperِ CRT).
+  **Bound imports** (directory[1]) هنوز پیاده نیست (تلاش: کم).
 - [ ] 🟠 **پرچم LAA و فضای آدرس بزرگ**: بازی ۳۲-بیتی با `/LARGEADDRESSAWARE`
   تا ~۳–۴ GB آدرس می‌خواهد. مدل حافظهٔ فعلی تُنُک است ولی باید `image_base`
   و تخصیص‌ها در فضای ۳۲-بیتیِ بالا (نه فقط `0x2000_0000`) مدیریت شوند و
@@ -343,7 +352,7 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
 | # | شکاف | شدت | تلاش | پیش‌نیاز |
 |---|---|---|---|---|
 | 1 | x87 FPU + SSE کامل (مفسر) | 🔴 | زیاد | x87 ✅ (v0.5)؛ SSE بسته‌ای ✅ (v0.9) |
-| 2 | بارگذاری DLL + relocation + TLS | 🔴 | زیاد | relocation ✅ (v0.5)؛ DLL/TLS مانده |
+| 2 | بارگذاری DLL + relocation + TLS | 🔴 | زیاد | relocation ✅ (v0.5)؛ DLL ✅ (v0.7)؛ TLS ✅ (v0.15) |
 | 3 | فایل I/O + ماژول/پروسه | 🔴 | زیاد | هستهٔ فایل + sysinfo ✅ (v0.5)؛ فهرست پوشه مانده |
 | 4 | ریسمان + همگام‌سازی | 🔴 | بسیار زیاد | ✅ v0.6 (cooperative) |
 | 5 | SEH + سگمنت/TEB/PEB | 🔴 | زیاد | ✅ v0.6 (x86؛ جدولی x64 مانده) |

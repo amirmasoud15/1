@@ -55,6 +55,15 @@ pub struct Import {
     pub iat_rva: u32,
 }
 
+/// Delay-load import (directory 13): resolved eagerly by the loader (stage 9).
+#[derive(Debug, Clone)]
+pub struct DelayImport {
+    pub dll: String,
+    pub functions: Vec<String>,
+    pub iat_rva: u32,
+    pub hmod_rva: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Export {
     /// Empty for ordinal-only exports.
@@ -87,6 +96,19 @@ pub struct PeFile {
     pub reloc_size: u32,
     /// True when the DLL can be relocated (IMAGE_FILE_DLL / DYNAMIC_BASE).
     pub has_relocs: bool,
+    /// Exception directory (.pdata): (BeginAddress, EndAddress, UnwindInfo) RVAs.
+    pub runtime_functions: Vec<(u32, u32, u32)>,
+    /// TLS directory: raw-data RVA range, index RVA, callback VAs (stage 9).
+    pub tls_data_rva: u32,
+    pub tls_data_size: u32,
+    pub tls_index_rva: u32,
+    pub tls_zero_fill: u32,
+    pub tls_callbacks: Vec<u64>,
+    /// Resource directory (.rsrc) RVA + size (stage 9).
+    pub rsrc_rva: u32,
+    pub rsrc_size: u32,
+    /// Delay-load imports (stage 9).
+    pub delay_imports: Vec<DelayImport>,
     pub raw: Vec<u8>,
 }
 
@@ -130,6 +152,12 @@ impl PeFile {
         let reloc_rva = rd32(&raw, dd + 5 * 8);   // directory[5] = base reloc
         let reloc_size = rd32(&raw, dd + 5 * 8 + 4);
         let has_relocs = reloc_rva != 0 && reloc_size != 0;
+        let pdata_rva = rd32(&raw, dd + 3 * 8);   // directory[3] = exception
+        let pdata_size = rd32(&raw, dd + 3 * 8 + 4);
+        let rsrc_rva = rd32(&raw, dd + 2 * 8);    // directory[2] = resource
+        let rsrc_size = rd32(&raw, dd + 2 * 8 + 4);
+        let tls_rva = rd32(&raw, dd + 9 * 8);     // directory[9] = TLS
+        let did_rva = rd32(&raw, dd + 13 * 8);    // directory[13] = delay import
 
         // section table
         let sec_start = opt + opt_size;
@@ -159,6 +187,100 @@ impl PeFile {
             }
             None
         };
+
+        // .pdata RUNTIME_FUNCTION array (x64 table SEH).
+        let mut runtime_functions = Vec::new();
+        if pdata_rva != 0 && pdata_size >= 12 {
+            if let Some(mut off) = rva_to_off(pdata_rva) {
+                let n = (pdata_size / 12) as usize;
+                for _ in 0..n.min(65536) {
+                    if off + 12 > raw.len() { break; }
+                    let b = rd32(&raw, off);
+                    let e = rd32(&raw, off + 4);
+                    let u = rd32(&raw, off + 8);
+                    if b == 0 && e == 0 { break; }
+                    runtime_functions.push((b, e, u));
+                    off += 12;
+                }
+            }
+        }
+
+        // TLS directory (fields are VAs, not RVAs).
+        let mut tls_data_rva = 0u32;
+        let mut tls_data_size = 0u32;
+        let mut tls_index_rva = 0u32;
+        let mut tls_zero_fill = 0u32;
+        let mut tls_callbacks = Vec::new();
+        if tls_rva != 0 {
+            if let Some(toff) = rva_to_off(tls_rva) {
+                let stride = if pe32plus { 8usize } else { 4 };
+                let rdva = |o: usize| -> u64 { if pe32plus { rd64(&raw, o) } else { rd32(&raw, o) as u64 } };
+                if toff + stride * 5 <= raw.len() {
+                    let start = rdva(toff);
+                    let end = rdva(toff + stride);
+                    let index_va = rdva(toff + stride * 2);
+                    let cb_va = rdva(toff + stride * 3);
+                    tls_zero_fill = rd32(&raw, toff + stride * 4);
+                    if start >= image_base && end >= start {
+                        tls_data_rva = (start - image_base) as u32;
+                        tls_data_size = (end - start) as u32;
+                    }
+                    if index_va >= image_base { tls_index_rva = (index_va - image_base) as u32; }
+                    if cb_va >= image_base {
+                        if let Some(mut coff) = rva_to_off((cb_va - image_base) as u32) {
+                            for _ in 0..256 {
+                                if coff + stride > raw.len() { break; }
+                                let cb = rdva(coff);
+                                if cb == 0 { break; }
+                                tls_callbacks.push(cb);
+                                coff += stride;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Delay-import descriptors (ImgDelayDescr, 32 bytes each).
+        let mut delay_imports = Vec::new();
+        if did_rva != 0 {
+            if let Some(mut off) = rva_to_off(did_rva) {
+                for _ in 0..4096 {
+                    if off + 32 > raw.len() { break; }
+                    let attrs = rd32(&raw, off);
+                    let name_r = rd32(&raw, off + 4);
+                    let hmod_r = rd32(&raw, off + 8);
+                    let iat_r = rd32(&raw, off + 12);
+                    let int_r = rd32(&raw, off + 16);
+                    if name_r == 0 && iat_r == 0 { break; }
+                    // attrs bit0 = 1: addresses are RVAs; old format: VAs.
+                    let to_rva = |v: u32| -> u32 {
+                        if attrs & 1 != 0 { v } else { v.wrapping_sub(image_base as u32) }
+                    };
+                    let dll = read_cstr(&raw, rva_to_off(to_rva(name_r)));
+                    let mut functions = Vec::new();
+                    let thunk_rva = if int_r != 0 { to_rva(int_r) } else { to_rva(iat_r) };
+                    if let Some(mut toff) = rva_to_off(thunk_rva) {
+                        loop {
+                            let entry = if pe32plus { rd64(&raw, toff) } else { rd32(&raw, toff) as u64 };
+                            if entry == 0 { break; }
+                            let ordinal_flag = if pe32plus { 1u64 << 63 } else { 1u64 << 31 };
+                            if entry & ordinal_flag != 0 {
+                                functions.push(format!("#{}", entry & 0xffff));
+                            } else if let Some(h) = rva_to_off((entry & 0x7fff_ffff) as u32) {
+                                functions.push(read_cstr(&raw, Some(h + 2)));
+                            }
+                            toff += if pe32plus { 8 } else { 4 };
+                            if toff + 8 > raw.len() { break; }
+                        }
+                    }
+                    delay_imports.push(DelayImport {
+                        dll, functions, iat_rva: to_rva(iat_r), hmod_rva: to_rva(hmod_r),
+                    });
+                    off += 32;
+                }
+            }
+        }
 
         // imports
         let mut imports = Vec::new();
@@ -250,11 +372,40 @@ impl PeFile {
         Ok(PeFile {
             arch, machine, arm64ec, subsystem, image_base, entry_rva,
             size_of_image, sections, imports, exports, is_dll,
-            reloc_rva, reloc_size, has_relocs, raw,
+            reloc_rva, reloc_size, has_relocs,
+            runtime_functions, tls_data_rva, tls_data_size, tls_index_rva,
+            tls_zero_fill, tls_callbacks, rsrc_rva, rsrc_size, delay_imports, raw,
         })
     }
 
     pub fn entry_address(&self) -> u64 { self.image_base + self.entry_rva as u64 }
+
+    /// Map an RVA to a file offset in `raw` (None if outside every section).
+    pub fn rva_to_off(&self, rva: u32) -> Option<usize> {
+        for sec in &self.sections {
+            if rva >= sec.virtual_address && rva < sec.virtual_address + sec.raw_size.max(sec.virtual_size) {
+                return Some((sec.raw_ptr + (rva - sec.virtual_address)) as usize);
+            }
+        }
+        None
+    }
+
+    /// Read a NUL-terminated ASCII string at an RVA.
+    pub fn cstr_at(&self, rva: u32) -> String {
+        match self.rva_to_off(rva) {
+            Some(off) => {
+                let mut out = Vec::new();
+                for i in 0..4096 {
+                    if off + i >= self.raw.len() { break; }
+                    let c = self.raw[off + i];
+                    if c == 0 { break; }
+                    out.push(c);
+                }
+                String::from_utf8_lossy(&out).to_string()
+            }
+            None => String::new(),
+        }
+    }
 
     /// Map the image into guest memory at its preferred base. Returns entry VA.
     pub fn load_into(&self, mem: &mut GuestMemory) -> u64 {

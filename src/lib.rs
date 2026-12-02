@@ -34,6 +34,9 @@ pub mod input;
 pub mod registry;
 pub mod com;
 pub mod shell;
+pub mod unwind;
+pub mod ldr;
+pub mod rsrc;
 pub mod cpu;
 pub mod pe;
 pub mod loader;
@@ -154,6 +157,8 @@ fn prepare_named(raw: Vec<u8>, exe_name: &str, echo: bool, max_steps: u64) -> Re
     // Real TEB/PEB (FS:[0x18]/GS:[0x30] self, FS:[0x30] PEB, TLS array,
     // command line) + main-thread registration for the scheduler.
     cpu.init_process(pe.image_base);
+    // TLS directory: per-thread blocks + DLL_PROCESS_ATTACH callbacks (stage 9).
+    cpu.init_tls_module(&pe, pe.image_base);
     Ok((cpu, unresolved))
 }
 

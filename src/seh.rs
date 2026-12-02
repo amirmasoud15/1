@@ -7,8 +7,8 @@
 //! returns ExceptionContinueExecution (0) or the chain is exhausted (then the
 //! unhandled-exception filter runs and the process exits with the code).
 //!
-//! x64 uses table-based SEH (.pdata) which is not implemented yet; RaiseException
-//! there goes straight to the unhandled filter.
+//! x64 uses table-based SEH (.pdata/.xdata) — implemented in `crate::unwind`
+//! (stage 9); RaiseException/RtlUnwind there delegate to the table engine.
 
 use crate::cpu::{Cpu, RAX, RSP, RBP, RBX, RSI, RDI, RCX, RDX};
 
@@ -72,6 +72,10 @@ fn unhandled(cpu: &mut Cpu, code: u32) {
 /// RaiseException: build record/context and dispatch the FS:[0] chain.
 pub fn raise(cpu: &mut Cpu, code: u32, flags: u32, nargs: u32, args_ptr: u64) {
     cpu.ensure_main_thread();
+    if cpu.mode != 32 {
+        crate::unwind::raise64(cpu, code, flags, nargs, args_ptr);
+        return;
+    }
     let s = scratch(cpu);
     let rec = s;
     let ctx = s + 0x100;
@@ -85,7 +89,6 @@ pub fn raise(cpu: &mut Cpu, code: u32, flags: u32, nargs: u32, args_ptr: u64) {
         cpu.mem.w32(rec + 20 + i as u64 * 4, v);
     }
     build_context(cpu, ctx);
-    if cpu.mode != 32 { unhandled(cpu, code); return; }
     let teb = cpu.fs_base;
     let mut reg = cpu.mem.r32(teb) as u64;
     let mut guard = 0;
@@ -115,8 +118,7 @@ pub fn raise(cpu: &mut Cpu, code: u32, flags: u32, nargs: u32, args_ptr: u64) {
 pub fn unwind(cpu: &mut Cpu, target_frame: u64, target_ip: u64, rec: u64, ret_val: u64) {
     cpu.ensure_main_thread();
     if cpu.mode != 32 {
-        cpu.r[RAX] = ret_val;
-        cpu.redirect_rip = Some(target_ip);
+        crate::unwind::unwind_ex(cpu, target_frame, target_ip, rec, ret_val, 0);
         return;
     }
     let s = scratch(cpu);

@@ -356,3 +356,27 @@ CreateWindowEx → حلقهٔ پیام → WndProc با GDI؛ ESC → exit 0؛ �
 پس‌رفت (jit x64 ≈۱۲۳۸، jit32 ≈۱۲۳۷، jit_sse ≈۱۰۹۵ MIPS، صفر fallback).
 محدودیت: رجیستری در حافظه (نه دیسک)؛ common controls/dialog هنوز نیست.
 گام بعد: **SEH x64 + بارگذار کامل** (مرحلهٔ ۹).
+
+## مرحلهٔ ۲۱ — SEH x64 + بارگذار کامل (v0.15) ✅
+سه ماژولِ تازه `src/unwind.rs`/`src/ldr.rs`/`src/rsrc.rs` + گسترشِ pe/loader/
+sched/seh: **SEH جدولی x64** (`.pdata`/`.xdata`، همهٔ UWOPها، `RtlLookupFunctionEntry`/
+`RtlVirtualUnwind`/`RtlAddFunctionTable`/`RtlUnwindEx`/`RtlRaiseException`/
+`RtlCaptureContext`/`RtlRestoreContext`، dispatch دوستوره‌ای با فیلترِ `__except`
+و `__finally`، شبیه‌سازی `__C_specific_handler` از `SCOPE_TABLE`، route خطاهای
+CPU به SEH)، **LDR واقعی** (`PEB.Ldr` با سه لیستِ ماژول و نام‌های UTF-16،
+بازسازی هنگام load/free)، **TLS** (دایرکتوری TLS، `_tls_index`، بلوکِ هر ریسمان،
+callbackهای ATTACH/DETACH)، **delay-import** (bind زودهنگامِ دایرکتوری ۱۳)،
+و **منابع PE** (`.rsrc`: FindResource/LoadResource/LockResource/SizeofResource،
+LoadString، LoadIcon/LoadImage/LoadBitmap با رمزگشایی DIB، LoadMenu،
+GetFileVersionInfo/VerQueryValue). thunkهای ۳۳۹–۳۷۴.
+**اثبات:** fixtureِ `seh_rsrc_fixture` → `examples/sehdemo.exe` (PE32+ با
+`__try/RaiseException/__except` + `.rsrc` + TLS callback + delay import) که هم
+از مسیرِ بارگذار+JIT و هم مفسر با exit=0 اجرا می‌شود و دو رشتهٔ منبع را چاپ
+می‌کند؛ تست‌های `pe64_seh_rsrc_tls_delay_full_loader`،
+`pe64_seh_rsrc_tls_markers_interpreter` و `pe64_peb_ldr_module_walk`.
+**۲۲۲ تست سبز** (۱۸۷ واحد + ۲۰ integration + ۱۵ selftest)؛ بنچمارک بدون
+پس‌رفت (jit32 ≈۱۲۳۷، jit_sse ≈۱۰۹۸ MIPS، صفر fallback).
+محدودیت: catch کاملِ C++ (`__CxxFrameHandler3/4`) هنوز شبیه‌سازیِ کامل نیست
+(توابعِ بدون try تمیز unwind می‌شوند)؛ epilog-scanning و unwind در حلقه‌های
+پیچیدهٔ MSVC تقریبی است.
+گام بعد: **کارایی + تجربهٔ کاربری** (مرحلهٔ ۱۰).

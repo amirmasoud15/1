@@ -491,7 +491,14 @@ pub fn dispatch(cpu: &mut Cpu, id: u32) -> u64 {
                 None => 0,
             }
         }
-        TH_LOADCURSORA | TH_LOADICONA => 0x1_0000 + (arg(cpu, 1) & 0xFFFF),
+        TH_LOADICONA => {
+            // Stage 9: real RT_GROUP_ICON resources first, stock fallback.
+            let hmod = arg(cpu, 0);
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), false);
+            let h = crate::rsrc::load_icon(cpu, hmod, &name, 32);
+            if h != 0 { h } else { 0x1_0000 + (arg(cpu, 1) & 0xFFFF) }
+        }
+        TH_LOADCURSORA => 0x1_0000 + (arg(cpu, 1) & 0xFFFF),
         TH_SETCURSOR => 0,
         TH_SHOWCURSOR => 0,
         TH_MESSAGEBOXA => {

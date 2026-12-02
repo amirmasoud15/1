@@ -304,3 +304,42 @@ EndPaint/ReleaseDC پیکسل‌ها را به نمایشگر زنده blit می
 باشد به اندازهٔ پنجره init می‌شود) — پس برنامهٔ کاملاً GDI هم دیده می‌شود.
 **زمان‌بند**: threadِ مسدود در `GetMessage` با نمایشگرِ زنده deadlock نیست؛
 `schedule` یک deadlineِ تناوبی ۱۶ms می‌دهد و ورودیِ میزبان را poll می‌کند.
+
+### SEH x64 + بارگذار کامل (`src/unwind.rs`/`src/ldr.rs`/`src/rsrc.rs`) — مرحلهٔ ۹
+**unwind.rs** موتورِ SEH جدولیِ x64 است. `FuncTable {base, entries, va}` روی
+`Cpu.func_tables` ثبت می‌شود (از `.pdata` هنگام load، یا `RtlAddFunctionTable`).
+`lookup(pc)` بازهٔ `RUNTIME_FUNCTION` را می‌یابد؛ `decode_unwind` بایت‌های
+`UNWIND_INFO` (version/flags/SizeOfProlog/CountOfCodes/FrameRegister) و آرایهٔ
+`UNWIND_CODE` را می‌خواند و همهٔ UWOPها را اعمال می‌کند: PUSH_NONVOL،
+ALLOC_SMALL/LARGE، SET_FPREG، SAVE_NONVOL(_FAR)، SAVE_XMM128(_FAR)،
+PUSH_MACHFRAME و chaininfo. `virtual_unwind` وضعیتِ CONTEXT را به فریمِ
+بالاتر می‌برد (RIP=آدرسِ بازگشت، RSP/ثبات‌های non-volatile بازیابی). `dispatch`
+دوستوره‌ای است: دورِ اول فریم‌ها را راه می‌رود و فیلترِ `__except` را (از
+`SCOPE_TABLE` در HandlerData) صدا می‌زند تا یکی `EXCEPTION_EXECUTE_HANDLER`
+بدهد؛ دورِ دوم `__finally`ها را با پرچمِ UNWINDING اجرا می‌کند و در فریمِ هدف
+RIP/RSP را به بدنهٔ `__except` می‌برد (`restore_context64` → `redirect_rip`).
+هندلرهای زبانیِ MSVC شبیه‌سازی می‌شوند نه اجرا؛ `FuncInfo` با magic
+`0x19930520` (C++) تشخیص داده می‌شود. `step_guarded` خطاهای CPU (تقسیم بر
+صفر/INT3/opcode نامعتبر) را وقتی `.pdata` پوشش دهد به `dispatch_fault` می‌برد.
+CONTEXT کاملِ x64 (۰x4D0 بایت) شامل XMMها ساخته/بازیابی می‌شود.
+**ldr.rs** `PEB.Ldr` را می‌سازد: `PEB_LDR_DATA` با سه لیستِ حلقوی
+InLoadOrder/InMemoryOrder/InInitializationOrder و `LDR_DATA_TABLE_ENTRY`
+(DllBase/EntryPoint/SizeOfImage/FullDllName/BaseDllName به‌صورت UNICODE_STRING).
+`sync` با هر load/free بازسازی می‌کند؛ ntdll+kernel32 در `init_process` seed
+می‌شوند و importهای builtin نیز handle می‌گیرند. `pc_to_module` برای
+`RtlPcToFileHeader`.
+**rsrc.rs** درختِ سه‌سطحیِ `.rsrc` (type→name/ID→language) را در حافظهٔ مهمان
+می‌پیماید. `ResRef {module, data_rva, size}` با handleهای میزبانی
+(`next_res=0x7000_0000`)؛ `lock` بایت‌ها را یک‌بار به guest map می‌کند.
+`load_string` بلوکِ `(id>>4)+1` و خانهٔ `id&15` را می‌خواند؛ `load_icon`
+بهترین ورودیِ `RT_GROUP_ICON` را انتخاب و DIB آن را (۱/۴/۸/۲۴/۳۲-بیتی با
+پالت و ماسک AND) به ARGB رمزگشایی می‌کند؛ `load_bitmap` یک `gdi::Bitmap`
+ثبت می‌کند؛ `version_info`/`ver_query` درختِ `VS_VERSIONINFO` را برای
+`VS_FIXEDFILEINFO` و رشته‌های StringFileInfo/VarFileInfo می‌پیمایند.
+**TLS** در sched.rs: `TlsModule` به‌ازای هر image با دایرکتوری TLS؛
+`init_tls_module` ایندکس را به `_tls_index` می‌نویسد، بلوکِ هر ریسمان را در
+`teb+0xA00` (آرایهٔ `ThreadLocalStoragePointer`) می‌گذارد و callbackها را با
+دلیلِ ATTACH اجرا می‌کند؛ `spawn_thread` بلوکِ ریسمانِ تازه + callback(2).
+TlsAlloc همچنان آینهٔ `teb+0x800` را نگه می‌دارد. **delay-import** در pe.rs
+(دایرکتوری ۱۳، attrs bit0=RVA) پارس و در `resolve_imports_at` زودتر bind
+می‌شود (IAT + hmod). thunkهای ۳۳۹–۳۷۴ در win32 به این ماژول‌ها route می‌شوند.

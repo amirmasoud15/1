@@ -379,6 +379,43 @@ pub const TH_MOVETOEX: u32 = 335;
 pub const TH_LINETO: u32 = 336;
 pub const TH_GETOBJECTW: u32 = 337;
 pub const TH_TEXTOUTW: u32 = 338;
+// ---- stage 9: x64 SEH / loader / resources ----
+pub const TH_RTLLOOKUPFUNCTIONENTRY: u32 = 339;
+pub const TH_RTLVIRTUALUNWIND: u32 = 340;
+pub const TH_RTLADDFUNCTIONTABLE: u32 = 341;
+pub const TH_RTLDELETEFUNCTIONTABLE: u32 = 342;
+pub const TH_RTLUNWINDEX: u32 = 343;
+pub const TH_RTLRAISEEXCEPTION: u32 = 344;
+pub const TH_RTLCAPTURECONTEXT: u32 = 345;
+pub const TH_RTLRESTORECONTEXT: u32 = 346;
+pub const TH_RTLPCFILEHEADER: u32 = 347;
+pub const TH_C_SPECIFIC_HANDLER: u32 = 348;
+pub const TH_CXXFRAMEHANDLER3: u32 = 349;
+pub const TH_CXXFRAMEHANDLER4: u32 = 350;
+pub const TH_FINDRESOURCEA: u32 = 351;
+pub const TH_FINDRESOURCEW: u32 = 352;
+pub const TH_FINDRESOURCEEXA: u32 = 353;
+pub const TH_FINDRESOURCEEXW: u32 = 354;
+pub const TH_LOADRESOURCE: u32 = 355;
+pub const TH_LOCKRESOURCE: u32 = 356;
+pub const TH_SIZEOFRESOURCE: u32 = 357;
+pub const TH_FREERESOURCE: u32 = 358;
+pub const TH_LOADSTRINGA: u32 = 359;
+pub const TH_LOADSTRINGW: u32 = 360;
+pub const TH_LOADICONW: u32 = 361;
+pub const TH_LOADIMAGEA: u32 = 362;
+pub const TH_LOADIMAGEW: u32 = 363;
+pub const TH_LOADBITMAPA: u32 = 364;
+pub const TH_LOADBITMAPW: u32 = 365;
+pub const TH_LOADMENUA: u32 = 366;
+pub const TH_LOADMENUW: u32 = 367;
+pub const TH_DESTROYMENU: u32 = 368;
+pub const TH_GETFILEVERSIONINFOSIZEA: u32 = 369;
+pub const TH_GETFILEVERSIONINFOSIZEW: u32 = 370;
+pub const TH_GETFILEVERSIONINFOA: u32 = 371;
+pub const TH_GETFILEVERSIONINFOW: u32 = 372;
+pub const TH_VERQUERYVALUEA: u32 = 373;
+pub const TH_VERQUERYVALUEW: u32 = 374;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -742,6 +779,43 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_LINETO, "gdi32!LineTo"),
     (TH_GETOBJECTW, "gdi32!GetObjectW"),
     (TH_TEXTOUTW, "gdi32!TextOutW"),
+    // stage 9
+    (TH_RTLLOOKUPFUNCTIONENTRY, "ntdll!RtlLookupFunctionEntry"),
+    (TH_RTLVIRTUALUNWIND, "ntdll!RtlVirtualUnwind"),
+    (TH_RTLADDFUNCTIONTABLE, "ntdll!RtlAddFunctionTable"),
+    (TH_RTLDELETEFUNCTIONTABLE, "ntdll!RtlDeleteFunctionTable"),
+    (TH_RTLUNWINDEX, "ntdll!RtlUnwindEx"),
+    (TH_RTLRAISEEXCEPTION, "ntdll!RtlRaiseException"),
+    (TH_RTLCAPTURECONTEXT, "ntdll!RtlCaptureContext"),
+    (TH_RTLRESTORECONTEXT, "ntdll!RtlRestoreContext"),
+    (TH_RTLPCFILEHEADER, "ntdll!RtlPcToFileHeader"),
+    (TH_C_SPECIFIC_HANDLER, "ntdll!__C_specific_handler"),
+    (TH_CXXFRAMEHANDLER3, "msvcrt!__CxxFrameHandler3"),
+    (TH_CXXFRAMEHANDLER4, "vcruntime140!__CxxFrameHandler4"),
+    (TH_FINDRESOURCEA, "kernel32!FindResourceA"),
+    (TH_FINDRESOURCEW, "kernel32!FindResourceW"),
+    (TH_FINDRESOURCEEXA, "kernel32!FindResourceExA"),
+    (TH_FINDRESOURCEEXW, "kernel32!FindResourceExW"),
+    (TH_LOADRESOURCE, "kernel32!LoadResource"),
+    (TH_LOCKRESOURCE, "kernel32!LockResource"),
+    (TH_SIZEOFRESOURCE, "kernel32!SizeofResource"),
+    (TH_FREERESOURCE, "kernel32!FreeResource"),
+    (TH_LOADSTRINGA, "user32!LoadStringA"),
+    (TH_LOADSTRINGW, "user32!LoadStringW"),
+    (TH_LOADICONW, "user32!LoadIconW"),
+    (TH_LOADIMAGEA, "user32!LoadImageA"),
+    (TH_LOADIMAGEW, "user32!LoadImageW"),
+    (TH_LOADBITMAPA, "gdi32!LoadBitmapA"),
+    (TH_LOADBITMAPW, "gdi32!LoadBitmapW"),
+    (TH_LOADMENUA, "user32!LoadMenuA"),
+    (TH_LOADMENUW, "user32!LoadMenuW"),
+    (TH_DESTROYMENU, "user32!DestroyMenu"),
+    (TH_GETFILEVERSIONINFOSIZEA, "version!GetFileVersionInfoSizeA"),
+    (TH_GETFILEVERSIONINFOSIZEW, "version!GetFileVersionInfoSizeW"),
+    (TH_GETFILEVERSIONINFOA, "version!GetFileVersionInfoA"),
+    (TH_GETFILEVERSIONINFOW, "version!GetFileVersionInfoW"),
+    (TH_VERQUERYVALUEA, "version!VerQueryValueA"),
+    (TH_VERQUERYVALUEW, "version!VerQueryValueW"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -806,6 +880,26 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_SETUNHANDLEDEXCEPTIONFILTER => 1,
         TH_OUTPUTDEBUGSTRINGA => 1,
         TH_GETSYSTEMTIMEASFILETIME => 1,
+        TH_RTLLOOKUPFUNCTIONENTRY => 3,
+        TH_RTLVIRTUALUNWIND => 8,
+        TH_RTLADDFUNCTIONTABLE => 3,
+        TH_RTLDELETEFUNCTIONTABLE => 1,
+        TH_RTLUNWINDEX => 6,
+        TH_RTLRAISEEXCEPTION => 1,
+        TH_RTLCAPTURECONTEXT => 1,
+        TH_RTLRESTORECONTEXT => 2,
+        TH_RTLPCFILEHEADER => 2,
+        TH_C_SPECIFIC_HANDLER | TH_CXXFRAMEHANDLER3 | TH_CXXFRAMEHANDLER4 => 4,
+        TH_FINDRESOURCEA | TH_FINDRESOURCEW => 3,
+        TH_FINDRESOURCEEXA | TH_FINDRESOURCEEXW => 4,
+        TH_LOADRESOURCE | TH_SIZEOFRESOURCE => 2,
+        TH_LOCKRESOURCE | TH_FREERESOURCE => 1,
+        TH_LOADSTRINGA | TH_LOADSTRINGW => 4,
+        TH_LOADICONW | TH_LOADBITMAPA | TH_LOADBITMAPW | TH_LOADMENUA | TH_LOADMENUW => 2,
+        TH_LOADIMAGEA | TH_LOADIMAGEW => 6,
+        TH_DESTROYMENU => 1,
+        TH_GETFILEVERSIONINFOSIZEA | TH_GETFILEVERSIONINFOSIZEW => 2,
+        TH_GETFILEVERSIONINFOA | TH_GETFILEVERSIONINFOW | TH_VERQUERYVALUEA | TH_VERQUERYVALUEW => 4,
         TH_GETMODULEFILENAMEA => 3,
         TH_GETCOMMANDLINEA => 0,
         TH_VIRTUALPROTECT => 4,
@@ -1132,12 +1226,38 @@ pub fn make_stub_thunk(cpu: &mut Cpu, label: &str) -> u64 {
 pub fn resolve_imports_at(cpu: &mut Cpu, pe: &PeFile, base: u64) -> Vec<String> {
     let ptr_size: u64 = if pe.arch.bits() == 64 { 8 } else { 4 };
     let mut unresolved = Vec::new();
+    // Register builtin HMODULEs for imported system DLLs so PEB.Ldr lists them
+    // (modern programs walk the loader lists to find kernel32 & friends).
+    for imp in &pe.imports {
+        if crate::loader::is_builtin_dll(&imp.dll) { let _ = cpu.builtin_handle(&imp.dll); }
+    }
     for imp in &pe.imports {
         for (i, func) in imp.functions.iter().enumerate() {
             let addr = match cpu.resolve_import_addr(&imp.dll, func) {
                 Some(a) => a,
                 None => {
                     let label = format!("{}!{}", imp.dll, func);
+                    unresolved.push(label.clone());
+                    make_stub_thunk(cpu, &label)
+                }
+            };
+            let slot = base + imp.iat_rva as u64 + i as u64 * ptr_size;
+            cpu.mem.write_sz(slot, ptr_size as u8, addr);
+        }
+    }
+    // Delay-load imports (stage 9): bind eagerly. The CRT's delay helper also
+    // works at runtime via LoadLibrary/GetProcAddress, but pre-binding means
+    // even helper-less delay descriptors resolve correctly.
+    for imp in &pe.delay_imports {
+        let hmod = cpu.load_library(&imp.dll);
+        if imp.hmod_rva != 0 {
+            cpu.mem.write_sz(base + imp.hmod_rva as u64, ptr_size as u8, hmod);
+        }
+        for (i, func) in imp.functions.iter().enumerate() {
+            let addr = match cpu.resolve_import_addr(&imp.dll, func) {
+                Some(a) => a,
+                None => {
+                    let label = format!("{}!{} (delay)", imp.dll, func);
                     unresolved.push(label.clone());
                     make_stub_thunk(cpu, &label)
                 }
@@ -1158,6 +1278,22 @@ fn alloc(cpu: &mut Cpu, size: u64) -> u64 {
     cpu.mem.map(ptr, rounded.max(PAGE));
     cpu.alloc_brk = ptr.wrapping_add(rounded.max(PAGE));
     ptr
+}
+
+/// Resolve a version-info filename to a module base (empty / own exe path ->
+/// the main image; otherwise a loaded module by base name).
+fn version_module(cpu: &Cpu, fname: &str) -> u64 {
+    if fname.is_empty() { return cpu.image_base; }
+    let lower = fname.to_lowercase();
+    let exe = cpu.exe_path.to_lowercase();
+    if lower == exe || lower.ends_with(&exe) || exe.ends_with(&lower) {
+        return cpu.image_base;
+    }
+    let bn = match lower.rfind(|c| c == '/' || c == '\\') {
+        Some(p) => &lower[p + 1..], None => &lower[..],
+    };
+    for m in &cpu.modules { if m.name == bn { return m.base; } }
+    cpu.image_base
 }
 
 fn emit(cpu: &mut Cpu, data: &[u8]) {
@@ -1947,14 +2083,6 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             }
             0
         }
-        TH_GETMODULEFILENAMEA => {
-            let buf = arg(cpu, 1);
-            let cap = arg(cpu, 2) as usize;
-            let name = b"C:\\game\\game.exe";
-            let n = name.len().min(cap.saturating_sub(1));
-            if buf != 0 && cap > 0 { cpu.mem.write(buf, &name[..n]); cpu.mem.w8(buf + n as u64, 0); }
-            n as u64
-        }
         TH_GETCOMMANDLINEA => {
             if cpu.cmdline_ptr == 0 {
                 let s = b"game.exe\0";
@@ -2206,6 +2334,236 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
             crate::seh::unwind(cpu, target_frame, target_ip, rec, ret_val);
             ret_val
         }
+        // ---- stage 9: x64 table SEH / loader / resources ----
+        TH_RTLLOOKUPFUNCTIONENTRY => {
+            let pc = arg(cpu, 0);
+            let base_out = arg(cpu, 1);
+            match crate::unwind::lookup(cpu, pc) {
+                Some((base, b, e, u)) => {
+                    let p = alloc(cpu, 16);
+                    cpu.mem.w32(p, b); cpu.mem.w32(p + 4, e); cpu.mem.w32(p + 8, u);
+                    if base_out != 0 {
+                        let sz = if cpu.mode == 32 { 4 } else { 8 };
+                        cpu.mem.write_sz(base_out, sz, base);
+                    }
+                    p
+                }
+                None => 0,
+            }
+        }
+        TH_RTLVIRTUALUNWIND => {
+            // (HandlerType, ImageBase, ControlPc, FunctionEntry, Context,
+            //  HandlerData*, EstablisherFrame*, ContextPointers*)
+            let pc = arg(cpu, 2);
+            let ctx = arg(cpu, 4);
+            let hd_out = arg(cpu, 5);
+            let ef_out = arg(cpu, 6);
+            match crate::unwind::virtual_unwind(cpu, pc, ctx) {
+                Some(st) => {
+                    if hd_out != 0 { cpu.mem.w64(hd_out, st.handler_data); }
+                    if ef_out != 0 { cpu.mem.w64(ef_out, st.establisher); }
+                    st.handler
+                }
+                None => {
+                    // Leaf function: pop the return address.
+                    let rsp = cpu.mem.r64(ctx + crate::unwind::CTX_RSP);
+                    let ret = cpu.mem.r64(rsp);
+                    cpu.mem.w64(ctx + crate::unwind::CTX_RIP, ret);
+                    cpu.mem.w64(ctx + crate::unwind::CTX_RSP, rsp + 8);
+                    if ef_out != 0 { cpu.mem.w64(ef_out, rsp + 8); }
+                    0
+                }
+            }
+        }
+        TH_RTLADDFUNCTIONTABLE => {
+            let table = arg(cpu, 0);
+            let count = arg(cpu, 1) as usize;
+            let base = arg(cpu, 2);
+            let mut entries = Vec::new();
+            for i in 0..count.min(65536) {
+                let e = table + i as u64 * 12;
+                entries.push((cpu.mem.r32(e), cpu.mem.r32(e + 4), cpu.mem.r32(e + 8)));
+            }
+            cpu.func_tables.push(crate::unwind::FuncTable { base, entries, va: table });
+            1
+        }
+        TH_RTLDELETEFUNCTIONTABLE => {
+            let table = arg(cpu, 0);
+            let before = cpu.func_tables.len();
+            cpu.func_tables.retain(|t| t.va != table);
+            (cpu.func_tables.len() < before) as u64
+        }
+        TH_RTLUNWINDEX => {
+            let target_frame = arg(cpu, 0);
+            let target_ip = arg(cpu, 1);
+            let rec = arg(cpu, 2);
+            let ret_val = arg(cpu, 3);
+            let context = arg(cpu, 4);
+            crate::unwind::unwind_ex(cpu, target_frame, target_ip, rec, ret_val, context);
+            ret_val
+        }
+        TH_RTLRAISEEXCEPTION => {
+            let rec = arg(cpu, 0);
+            if cpu.mode == 32 {
+                let code = cpu.mem.r32(rec);
+                let flags = cpu.mem.r32(rec + 4);
+                let nargs = cpu.mem.r32(rec + 16);
+                crate::seh::raise(cpu, code, flags, nargs, if nargs > 0 { rec + 20 } else { 0 });
+            } else {
+                let s = alloc(cpu, 0x1000);
+                crate::unwind::build_context64(cpu, s);
+                // Exception address = the caller's return address.
+                let ret = cpu.mem.r64(cpu.r[crate::cpu::RSP]);
+                cpu.mem.w64(s + crate::unwind::CTX_RIP, ret);
+                cpu.mem.w64(s + crate::unwind::CTX_RSP, cpu.r[crate::cpu::RSP] + 8);
+                crate::unwind::dispatch(cpu, rec, s);
+            }
+            0
+        }
+        TH_RTLCAPTURECONTEXT => { crate::unwind::capture_context64(cpu, arg(cpu, 0)); 0 }
+        TH_RTLRESTORECONTEXT => { crate::unwind::restore_context64(cpu, arg(cpu, 0)); 0 }
+        TH_RTLPCFILEHEADER => {
+            let pc = arg(cpu, 0);
+            let out = arg(cpu, 1);
+            let base = crate::ldr::pc_to_module(cpu, pc);
+            if out != 0 {
+                let sz = if cpu.mode == 32 { 4 } else { 8 };
+                cpu.mem.write_sz(out, sz, base);
+            }
+            base
+        }
+        // Language handlers are emulated inside unwind::dispatch from their
+        // SCOPE_TABLE / FuncInfo data; a direct call just continues the search.
+        TH_C_SPECIFIC_HANDLER | TH_CXXFRAMEHANDLER3 | TH_CXXFRAMEHANDLER4 => 1,
+        TH_FINDRESOURCEA | TH_FINDRESOURCEW => {
+            let hmod = arg(cpu, 0);
+            let wide = id == TH_FINDRESOURCEW;
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), wide);
+            let ty = crate::rsrc::ResName::from_param(cpu, arg(cpu, 2), wide);
+            crate::rsrc::find_handle(cpu, hmod, &ty, &name, 0)
+        }
+        TH_FINDRESOURCEEXA | TH_FINDRESOURCEEXW => {
+            let hmod = arg(cpu, 0);
+            let wide = id == TH_FINDRESOURCEEXW;
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), wide);
+            let ty = crate::rsrc::ResName::from_param(cpu, arg(cpu, 2), wide);
+            let lang = arg(cpu, 3) as u32;
+            crate::rsrc::find_handle(cpu, hmod, &ty, &name, lang)
+        }
+        TH_LOADRESOURCE => {
+            let hres = arg(cpu, 1);
+            crate::rsrc::lock(cpu, hres); // map now; HGLOBAL = the HRSRC id
+            hres
+        }
+        TH_LOCKRESOURCE => crate::rsrc::lock(cpu, arg(cpu, 0)),
+        TH_SIZEOFRESOURCE => {
+            let hres = arg(cpu, 1);
+            cpu.resources.get(&hres).map(|r| r.size as u64).unwrap_or(0)
+        }
+        TH_FREERESOURCE => { let h = arg(cpu, 0); cpu.res_locks.remove(&h); 1 }
+        TH_LOADSTRINGA | TH_LOADSTRINGW => {
+            let hmod = arg(cpu, 0);
+            let sid = arg(cpu, 1) as u32;
+            let buf = arg(cpu, 2);
+            let cap = arg(cpu, 3) as usize;
+            let wide = id == TH_LOADSTRINGW;
+            match crate::rsrc::load_string(cpu, hmod, sid) {
+                Some(units) => {
+                    if buf == 0 || cap == 0 { return units.len() as u64; }
+                    if wide {
+                        let n = units.len().min(cap.saturating_sub(1));
+                        for i in 0..n { cpu.mem.w16(buf + i as u64 * 2, units[i]); }
+                        cpu.mem.w16(buf + n as u64 * 2, 0);
+                        n as u64
+                    } else {
+                        let text = String::from_utf16_lossy(&units);
+                        let bytes = text.as_bytes();
+                        let n = bytes.len().min(cap.saturating_sub(1));
+                        cpu.mem.write(buf, &bytes[..n]);
+                        cpu.mem.w8(buf + n as u64, 0);
+                        n as u64
+                    }
+                }
+                None => { cpu.last_error = 1814; 0 }
+            }
+        }
+        TH_LOADICONW => {
+            let hmod = arg(cpu, 0);
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), true);
+            let h = crate::rsrc::load_icon(cpu, hmod, &name, 32);
+            if h != 0 { h } else { 0x1_0000 + (arg(cpu, 1) & 0xFFFF) }
+        }
+        TH_LOADIMAGEA | TH_LOADIMAGEW => {
+            let hmod = arg(cpu, 0);
+            let wide = id == TH_LOADIMAGEW;
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), wide);
+            let ty = arg(cpu, 2) as u32;
+            let cx = arg(cpu, 3) as u32;
+            match ty {
+                0 => crate::rsrc::load_bitmap(cpu, hmod, &name), // IMAGE_BITMAP
+                1 => { // IMAGE_ICON
+                    let h = crate::rsrc::load_icon(cpu, hmod, &name, if cx == 0 { 32 } else { cx });
+                    if h != 0 { h } else { 0x1_0000 + (arg(cpu, 1) & 0xFFFF) }
+                }
+                2 => 0x1_0000 + (arg(cpu, 1) & 0xFFFF), // IMAGE_CURSOR: stock
+                _ => 0,
+            }
+        }
+        TH_LOADBITMAPA | TH_LOADBITMAPW => {
+            let hmod = arg(cpu, 0);
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), id == TH_LOADBITMAPW);
+            crate::rsrc::load_bitmap(cpu, hmod, &name)
+        }
+        TH_LOADMENUA | TH_LOADMENUW => {
+            let hmod = arg(cpu, 0);
+            let name = crate::rsrc::ResName::from_param(cpu, arg(cpu, 1), id == TH_LOADMENUW);
+            match crate::rsrc::find(cpu, hmod, &crate::rsrc::ResName::Id(crate::rsrc::RT_MENU), &name, 0) {
+                Some(r) => {
+                    let h = cpu.next_menu;
+                    cpu.next_menu += 1;
+                    cpu.res_menus.insert(h, r.module + r.data_rva as u64);
+                    h
+                }
+                None => 0,
+            }
+        }
+        TH_DESTROYMENU => { let h = arg(cpu, 0); cpu.res_menus.remove(&h); 1 }
+        TH_GETFILEVERSIONINFOSIZEA | TH_GETFILEVERSIONINFOSIZEW => {
+            let fname = read_guest_str(cpu, arg(cpu, 0), id == TH_GETFILEVERSIONINFOSIZEW);
+            let handle_out = arg(cpu, 1);
+            let hmod = version_module(cpu, &fname);
+            match crate::rsrc::find(cpu, hmod, &crate::rsrc::ResName::Id(crate::rsrc::RT_VERSION),
+                                    &crate::rsrc::ResName::Id(1), 0) {
+                Some(r) => { if handle_out != 0 { cpu.mem.w32(handle_out, 0); } r.size as u64 }
+                None => { cpu.last_error = 1813; 0 }
+            }
+        }
+        TH_GETFILEVERSIONINFOA | TH_GETFILEVERSIONINFOW => {
+            let fname = read_guest_str(cpu, arg(cpu, 0), id == TH_GETFILEVERSIONINFOW);
+            let len = arg(cpu, 2) as u32;
+            let buf = arg(cpu, 3);
+            let hmod = version_module(cpu, &fname);
+            if crate::rsrc::version_info(cpu, hmod, buf, len) > 0 { 1 } else { 0 }
+        }
+        TH_VERQUERYVALUEA | TH_VERQUERYVALUEW => {
+            let block = arg(cpu, 0);
+            let query = read_guest_str(cpu, arg(cpu, 1), id == TH_VERQUERYVALUEW);
+            let ptr_out = arg(cpu, 2);
+            let len_out = arg(cpu, 3);
+            match crate::rsrc::ver_query(cpu, block, &query) {
+                Some(crate::rsrc::VerValue::Ptr(a, len)) => {
+                    let sz = if cpu.mode == 32 { 4 } else { 8 };
+                    if ptr_out != 0 { cpu.mem.write_sz(ptr_out, sz, a); }
+                    if len_out != 0 {
+                        // String values report characters; binary reports bytes.
+                        let n = if query.to_lowercase().contains("stringfileinfo") { len / 2 } else { len };
+                        cpu.mem.w32(len_out, n);
+                    }
+                    1
+                }
+                None => 0,
+            }
+        }
         // ---- Win32 windowing + message loop ----
         id if id >= TH_REGISTERCLASSEXA && id <= TH_ENUMDISPLAYSETTINGSA => {
             crate::window::dispatch(cpu, id)
@@ -2255,6 +2613,8 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         id if id >= TH_COINITIALIZE && id <= TH_OLEUNINITIALIZE => crate::com::dispatch(cpu, id),
         id if id >= TH_SHGETFOLDERPATHA && id <= TH_PATHFILEEXISTSW => crate::shell::dispatch(cpu, id),
         id if id >= TH_CREATEFILEMAPPINGA && id <= TH_WIDECHARTOMULTIBYTE => dispatch_sys(cpu, id),
+        // stage 9: x64 SEH / loader / resources
+        id if id >= TH_RTLLOOKUPFUNCTIONENTRY && id <= TH_VERQUERYVALUEW => dispatch_sys(cpu, id),
         id if id >= TH_SYSTEMPARAMETERSINFOA && id <= TH_POSTMESSAGEW => crate::window::dispatch(cpu, id),
         id if id >= TH_CREATEFONTA && id <= TH_TEXTOUTW => crate::gdi::dispatch(cpu, id),
         id if id >= crate::com::COMC_BASE && id < crate::com::COMC_BASE + 100 => crate::com::dispatch_comc(cpu, id),

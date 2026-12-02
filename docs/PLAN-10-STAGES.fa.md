@@ -195,10 +195,41 @@ COM: DirectSound8 created OK».
 **محدودیتِ صادقانه:** رجیستری در حافظه است (پایدار روی دیسک نیست)؛ common controls
 و dialogهای پیچیده هنوز نیستند؛ force-feedback و چند پد از مرحلهٔ ۷ باقی است.
 
-### ۹) SEH x64 + بارگذار کامل ⬜
+### ۹) SEH x64 + بارگذار کامل ✅ (v0.15.0)
 SEH جدولی x64 (`.pdata`/unwind)، LDR واقعی (لیست ماژول‌ها در PEB)،
 TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/رشته/نسخه).
 *معیار:* یک برنامهٔ ۶۴-بیتیِ مدرن با exception و resource اجرا شود.
+**انجام شد:** سه ماژولِ تازه `src/unwind.rs` (~۶۰۰ خط)، `src/ldr.rs` (~۲۰۰ خط)،
+`src/rsrc.rs` (~۵۰۰ خط) + گسترشِ pe/loader/sched/seh. موتورِ unwind جدولی:
+`RUNTIME_FUNCTION`یاب (`RtlLookupFunctionEntry`)، رمزگشایی `UNWIND_INFO`
+(همهٔ UWOPها: PUSH_NONVOL/ALLOC_SMALL/ALLOC_LARGE/SET_FPREG/SAVE_NONVOL/
+SAVE_XMM128/PUSH_MACHFRAME + chaininfo)، `RtlVirtualUnwind`، و dispatch دوستوره‌ای
+که فیلترِ `__except` را صدا می‌زند و `__finally`ها را هنگام unwind اجرا می‌کند؛
+هندلرهای زبانی MSVC (`__C_specific_handler`) از روی `SCOPE_TABLE` شبیه‌سازی
+می‌شوند (نه اجرای اسمبلی CRT). خطاهای CPU (تقسیم بر صفر/INT3/opcode نامعتبر)
+نیز از حلقهٔ اجرا به SEH جدولی route می‌شوند. `RtlAddFunctionTable/
+RtlDeleteFunctionTable/RtlUnwindEx/RtlRaiseException/RtlCaptureContext/
+RtlRestoreContext/RtlPcToFileHeader` به‌عنوان thunk داخلی (۳۳–۳۵۰).
+LDR: `PEB.Ldr` با سه لیستِ `InLoadOrder/InMemoryOrder/InInitializationOrder`
+و `LDR_DATA_TABLE_ENTRY` واقعی (نامِ کامل/پایه به‌صورت UTF-16) که با هر
+load/free بازسازی می‌شود؛ ntdll+kernel32 همیشه حاضرند. TLS: دایرکتوری TLS
+پارس می‌شود، `_tls_index` نوشته می‌شود، بلوکِ دادهٔ هر ریسمان از
+`gs:[0x58]`/`fs:[0x2C]` قابل خواندن است و callbackها با دلیلِ
+ATTACH/DETACH اجرا می‌شوند. delay-import: دایرکتوری ۱۳ پارس و IAT آن
+زودتر bind می‌شود (حتی بدون helperِ CRT). منابع: درختِ سه‌سطحی
+type→name→language پیمایش می‌شود؛ `FindResource/LoadResource/LockResource/
+SizeofResource/FreeResource`، `LoadStringA/W`، `LoadIcon/LoadImage/LoadBitmap`
+(رمزگشایی DIB آیکون ۱/۴/۸/۲۴/۳۲-بیتی + ماسک AND)، `LoadMenu/DestroyMenu` و
+`GetFileVersionInfo/VerQueryValue` (پیمایش `VS_VERSIONINFO`). thunkهای ۳۵۱–۳۷۴.
+**اثباتِ پذیرش:** fixtureِ `seh_rsrc_fixture` یک PE32+ واقعی می‌سازد که داخل
+`__try` یک `RaiseException(0xE0001234)` می‌کند، فیلترِ جدولی آن را می‌گیرد،
+سپس `LoadString` و `FindResource/LockResource` را از `.rsrc` می‌خواند، دادهٔ
+TLS و دلیلِ callback را بررسی می‌کند و یک importِ delay-bound (`GetTickCount`)
+را صدا می‌زند. هم از مسیرِ کاملِ بارگذار+JIT (`run_pe_bytes`) و هم مفسر اجرا
+می‌شود: `examples/sehdemo.exe` (۴۸۶۴ بایت) با ۵۵ گام و exit=0 دو رشتهٔ
+«SEH+RESOURCE OK» و «SIMORGH-RESOURCE-OK» را چاپ می‌کند.
+**۲۲۲ تست سبز** (۱۸۷ واحد + ۲۰ integration + ۱۵ selftest). بنچمارک بدون
+پس‌رفت: jit32 ≈۱۲۳۷، jit_sse ≈۱۰۹۸ MIPS با صفر fallback.
 
 ### ۱۰) کارایی + تجربهٔ کاربری ⬜
 زمان‌بند موازی واقعی (چند ریسمان میزبان + حافظهٔ مشترک)، کش JIT مقیاس‌پذیر
@@ -208,7 +239,7 @@ TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/�
 
 ## وابستگی‌ها
 ۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
-مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0)، ۶ ✅ (v0.12.0)، ۷ ✅ (v0.13.0) و ۸ ✅ (v0.14.0) انجام شدند؛ مرحلهٔ ۹ (SEH x64 + بارگذار کامل) گام بعدی است.
+مراحل ۱ ✅ (v0.7.0)، ۲ ✅ (v0.8.0)، ۳ ✅ (v0.9.0)، ۴ ✅ (v0.10.0)، ۵ ✅ (v0.11.0)، ۶ ✅ (v0.12.0)، ۷ ✅ (v0.13.0)، ۸ ✅ (v0.14.0) و ۹ ✅ (v0.15.0) انجام شدند؛ مرحلهٔ ۱۰ (کارایی + تجربهٔ کاربری) گام بعدی است.
 
 ## صداقتِ مسیر
 این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ

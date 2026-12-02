@@ -142,6 +142,22 @@ pub struct Cpu {
     pub next_heap: u64,
     /// Host-side name of the main executable (GetModuleFileName).
     pub exe_path: String,
+    /// Stage 9: registered x64 unwind tables (.pdata + RtlAddFunctionTable).
+    pub func_tables: Vec<crate::unwind::FuncTable>,
+    /// Stage 9: module TLS blocks (one entry per image with a TLS directory).
+    pub tls_modules: Vec<crate::sched::TlsModule>,
+    pub next_tls_index: u32,
+    /// Stage 9: PEB_LDR_DATA address (0 until first sync).
+    pub ldr_base: u64,
+    /// Stage 9: resource handles (FindResource) and locked resource VAs.
+    pub resources: HashMap<u64, crate::rsrc::ResRef>,
+    pub res_locks: HashMap<u64, u64>,
+    pub next_res: u64,
+    /// Stage 9: resource-loaded icons/menus (handle -> info).
+    pub res_icons: HashMap<u64, crate::rsrc::ResIcon>,
+    pub next_icon: u64,
+    pub res_menus: HashMap<u64, u64>,
+    pub next_menu: u64,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -163,6 +179,10 @@ impl Cpu {
             windows: HashMap::new(), classes: HashMap::new(), class_atoms: HashMap::new(),
             msgq: Vec::new(), next_hwnd: 0x1_0001, next_atom: 0xC001,
             screen_w: 1024, screen_h: 768, last_keys: 0, seh_scratch: 0,
+            func_tables: Vec::new(), tls_modules: Vec::new(), next_tls_index: 0,
+            ldr_base: 0, resources: HashMap::new(), res_locks: HashMap::new(),
+            next_res: 0x7000_0000, res_icons: HashMap::new(), next_icon: 0x1_1000,
+            res_menus: HashMap::new(), next_menu: 0x1_2000,
             modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
             gfx: crate::gdi::Gfx::new(),
             audio: crate::audio::Audio::new(),
@@ -1537,7 +1557,7 @@ impl Cpu {
 
     pub fn run(&mut self) -> Result<u64> {
         while !self.halted && self.steps < self.max_steps {
-            self.step()?;
+            self.step_guarded()?;
             self.steps += 1;
             if self.steps & 0x3FF == 0 { self.sched_tick(); }
         }
@@ -1545,6 +1565,26 @@ impl Cpu {
             return Err(Error::Fault("step limit exceeded".into()));
         }
         Ok(self.steps)
+    }
+
+    /// One instruction, routing CPU faults through x64 table SEH when a
+    /// .pdata table covers the faulting RIP (stage 9). Falls back to the
+    /// original error when no handler claims the exception.
+    pub fn step_guarded(&mut self) -> Result<()> {
+        match self.step() {
+            Ok(()) => Ok(()),
+            Err(Error::Fault(msg)) => {
+                let code = if msg.starts_with("divide by zero") { 0xC000_0094u32 }
+                    else if msg.starts_with("INT3") { 0x8000_0003 }
+                    else if msg.starts_with("invalid opcode") || msg.starts_with("unknown opcode") { 0xC000_001D }
+                    else { 0 };
+                if code != 0 && self.mode == 64 && !self.func_tables.is_empty() {
+                    if crate::unwind::dispatch_fault(self, code) { return Ok(()); }
+                }
+                Err(Error::Fault(msg))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

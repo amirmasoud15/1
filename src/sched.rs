@@ -49,6 +49,17 @@ pub enum SyncObj {
 #[derive(Clone)]
 pub struct CritSec { pub owner: u32, pub recursion: u32 }
 
+/// One image's TLS directory (stage 9): per-thread data blocks + callbacks.
+#[derive(Clone)]
+pub struct TlsModule {
+    pub base: u64,
+    pub data_rva: u32,
+    pub data_size: u32,
+    pub zero_fill: u32,
+    pub index: u32,
+    pub callbacks: Vec<u64>, // rebased VAs
+}
+
 #[derive(Clone)]
 pub struct GuestThread {
     pub tid: u32,
@@ -102,7 +113,9 @@ impl Cpu {
     fn alloc_teb(&mut self, tid: u32, stack_top: u64, stack_limit: u64) -> u64 {
         let teb = self.alloc_brk;
         self.mem.map(teb, 0x1000);
-        let tls = teb + 0x800; // TLS array lives in the same page (64*8 = 512 B)
+        // +0x800: TlsSlots mirror (TlsAlloc/SetValue). +0xA00: module TLS array
+        // (ThreadLocalStoragePointer, __declspec(thread) via _tls_index).
+        let tls = teb + 0xA00;
         self.alloc_brk = teb.wrapping_add(0x1000);
         let peb = self.peb_base;
         if self.mode == 32 {
@@ -173,6 +186,11 @@ impl Cpu {
             self.mem.w64(params + 0x68, cmdline);
         }
         self.ensure_main_thread();
+        // Every Windows process has ntdll + kernel32 mapped; seed their
+        // handles so PEB.Ldr is never empty of system modules.
+        let _ = self.builtin_handle("ntdll.dll");
+        let _ = self.builtin_handle("kernel32.dll");
+        crate::ldr::sync(self);
     }
 
     /// Spawn a guest thread. Returns (handle, tid).
@@ -185,6 +203,16 @@ impl Cpu {
         let top = base.wrapping_add(stack_size);
         self.alloc_brk = top;
         let teb = self.alloc_teb(tid, top, base);
+        // Per-thread TLS blocks for every image with a TLS directory, then
+        // DLL_THREAD_ATTACH callbacks (run on the creating thread: our
+        // scheduler starts the new thread directly at its entry point).
+        let n = self.tls_modules.len();
+        for k in 0..n { self.tls_alloc_block(teb, k); }
+        for k in 0..n {
+            let cbs = self.tls_modules[k].callbacks.clone();
+            let mb = self.tls_modules[k].base;
+            for cb in cbs { let _ = self.call_guest(cb, &[mb, 2, 0]); }
+        }
         let sentinel = thunk_addr(self.mode, TH_THREAD_EXIT);
         let mut r = [0u64; 16];
         if self.mode == 32 {
@@ -468,6 +496,56 @@ impl Cpu {
         false
     }
 
+    /// Allocate one thread's TLS data block for tls_modules[k] and publish it
+    /// in the thread's ThreadLocalStoragePointer array.
+    fn tls_alloc_block(&mut self, teb: u64, k: usize) {
+        let tm = self.tls_modules[k].clone();
+        let size = (tm.data_size + tm.zero_fill) as u64;
+        let block = if size > 0 {
+            let p = self.alloc_brk;
+            self.mem.map(p, (size + 0xFFF) & !0xFFF);
+            self.alloc_brk = p + ((size + 0xFFF) & !0xFFF);
+            let src = tm.base + tm.data_rva as u64;
+            for i in 0..tm.data_size as u64 { self.mem.w8(p + i, self.mem.r8(src + i)); }
+            p
+        } else { 0 };
+        let arr = teb + 0xA00;
+        if self.mode == 32 { self.mem.w32(arr + tm.index as u64 * 4, block as u32); }
+        else { self.mem.w64(arr + tm.index as u64 * 8, block); }
+    }
+
+    /// Register an image's TLS directory (stage 9): assign the module index,
+    /// write it to the guest's _tls_index, allocate blocks for live threads,
+    /// and run DLL_PROCESS_ATTACH callbacks.
+    pub fn init_tls_module(&mut self, pe: &crate::pe::PeFile, base: u64) {
+        if pe.tls_data_size == 0 && pe.tls_callbacks.is_empty() && pe.tls_index_rva == 0 {
+            return;
+        }
+        self.ensure_main_thread();
+        let index = self.next_tls_index;
+        self.next_tls_index += 1;
+        if pe.tls_index_rva != 0 { self.mem.w32(base + pe.tls_index_rva as u64, index); }
+        let callbacks: Vec<u64> = pe.tls_callbacks.iter()
+            .map(|&cb| base + cb.wrapping_sub(pe.image_base)).collect();
+        self.tls_modules.push(TlsModule {
+            base, data_rva: pe.tls_data_rva, data_size: pe.tls_data_size,
+            zero_fill: pe.tls_zero_fill, index, callbacks: callbacks.clone(),
+        });
+        let tebs: Vec<u64> = self.threads.iter().map(|t| t.teb).collect();
+        let k = self.tls_modules.len() - 1;
+        for teb in tebs { self.tls_alloc_block(teb, k); }
+        for cb in callbacks { let _ = self.call_guest(cb, &[base, 1 /*DLL_PROCESS_ATTACH*/, 0]); }
+    }
+
+    /// Run an image's TLS callbacks with the given reason (loader detach).
+    pub fn tls_callbacks(&mut self, base: u64, reason: u64) {
+        for tm in &self.tls_modules {
+            if tm.base == base {
+                for &cb in &tm.callbacks { let _ = self.call_guest(cb, &[base, reason, 0]); }
+            }
+        }
+    }
+
     /// TLS mirror: keep the guest-visible array (FS:[0x2C] / GS:[0x58]) in sync.
     pub fn tls_set(&mut self, idx: u32, val: u64) {
         self.ensure_main_thread();
@@ -475,13 +553,9 @@ impl Cpu {
         if idx >= 64 { return; }
         self.threads[i].tls[idx as usize] = val;
         let teb = self.threads[i].teb;
-        if self.mode == 32 {
-            let arr = self.mem.r32(teb + 0x2C) as u64;
-            if arr != 0 { self.mem.w32(arr + idx as u64 * 4, val as u32); }
-        } else {
-            let arr = self.mem.r64(teb + 0x58);
-            if arr != 0 { self.mem.w64(arr + idx as u64 * 8, val); }
-        }
+        let arr = teb + 0x800; // TlsSlots mirror
+        if self.mode == 32 { self.mem.w32(arr + idx as u64 * 4, val as u32); }
+        else { self.mem.w64(arr + idx as u64 * 8, val); }
     }
 
     pub fn tls_get(&mut self, idx: u32) -> u64 {

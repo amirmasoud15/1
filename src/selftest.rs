@@ -290,6 +290,218 @@ pub fn build_pe(code: &[u8], msg: &[u8], imports: &[(&str, &[&str])]) -> (Vec<u8
     (raw, sec_rva, msg_off)
 }
 
+// ---------------------------------------------------------------------------
+// Stage-9 acceptance fixture: a PE32+ that raises an exception inside a
+// __try, handles it via a scope-table __except, then proves LoadString,
+// FindResource/LockResource/SizeofResource, a TLS callback + TLS data, and a
+// delay-bound import. Returns (raw, tlsval_va, cbreason_va, tick_va).
+// ---------------------------------------------------------------------------
+pub fn seh_rsrc_fixture() -> (Vec<u8>, u64, u64, u64) {
+    let imports: &[(&str, &[&str])] = &[
+        ("kernel32.dll", &["RaiseException", "ExitProcess", "WriteFile",
+                           "FindResourceA", "LoadResource", "LockResource", "SizeofResource"]),
+        ("user32.dll", &["LoadStringA"]),
+    ];
+    let delay: &[(&str, &[&str])] = &[("kernel32.dll", &["GetTickCount"])];
+    // IAT slot indices (kernel32 block first, then user32).
+    let i_raise = 0usize; let i_exit = 1; let i_write = 2; let i_find = 3;
+    let i_load = 4; let i_lock = 5; let i_size = 6; let i_lstr = 8; // user32 block after kernel32 terminator
+
+    // Data zone at code offset 0x800 (inside the section, RWX).
+    let buf_off = 0x800usize; let written_off = 0x880; let tlsval_off = 0x890;
+    let cbreason_off = 0x898; let tick_off = 0x8A0;
+
+    // Pass 1: learn layout with placeholder blobs.
+    let xdata0 = vec![0u8; 32];
+    let rsrc0 = vec![0u8; 0x400];
+    let tls0 = vec![0u8; 8];
+    let f0 = build_pe64_full(&vec![0u8; 0x900], b"", imports, delay, &xdata0,
+                             &[(0, 0, 0)], &rsrc0, &tls0, 1);
+    let base = f0.base; let sr = f0.sec_rva as u64;
+    let va = |off: usize| base + sr + off as u64;
+    let iat = base + f0.iat_rva as u64;
+    let diat = base + f0.delay_iat_rva as u64;
+
+    // --- guest code ---
+    let mut code = vec![0u8; 0x900];
+    let mut pos = 0usize;
+    // rip-relative helpers patch disp32 at `patch` for an instruction ending at `end`.
+    let rip_disp = |target: u64, end: usize| -> [u8; 4] {
+        (((target as i64) - (va(end) as i64)) as i32 as u32).to_le_bytes()
+    };
+    macro_rules! emit { ($b:expr) => {{ code[pos..pos + $b.len()].copy_from_slice(&$b); pos += $b.len(); }}; }
+    // main @0
+    emit!([0x48, 0x83, 0xEC, 0x28]);             // sub rsp,0x28
+    emit!([0xB9, 0x34, 0x12, 0x00, 0xE0]);       // mov ecx,0xE0001234
+    emit!([0x31, 0xD2, 0x4D, 0x31, 0xC0, 0x4D, 0x31, 0xC9]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]); // call [RaiseException]
+    let d = rip_disp(iat + i_raise as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0xB9, 99, 0, 0, 0]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]); // call [ExitProcess(99)]
+    let d = rip_disp(iat + i_exit as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    let main_end = pos;
+    // filter @0x100
+    pos = 0x100;
+    emit!([0xB8, 1, 0, 0, 0, 0xC3]);             // mov eax,1 ; ret
+    // except body @0x140
+    pos = 0x140;
+    // LoadStringA(0, 3, buf, 64)
+    emit!([0x31, 0xC9, 0xBA, 3, 0, 0, 0]);
+    let p = pos; emit!([0x4C, 0x8D, 0x05, 0, 0, 0, 0]); // lea r8,[buf]
+    let d = rip_disp(va(buf_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0x41, 0xB9, 64, 0, 0, 0]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_lstr as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // WriteFile(-11, buf, eax, &written, 0)
+    emit!([0x49, 0x89, 0xC0]);                   // mov r8,rax
+    emit!([0x48, 0xC7, 0xC1, 0xF5, 0xFF, 0xFF, 0xFF]); // mov rcx,-11
+    let p = pos; emit!([0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx,[buf]
+    let d = rip_disp(va(buf_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    let p = pos; emit!([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]); // lea r9,[written]
+    let d = rip_disp(va(written_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // [rsp+32]=0
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_write as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // FindResourceA(0, 1, 10) -> rbx
+    emit!([0x31, 0xC9, 0xBA, 1, 0, 0, 0, 0x41, 0xB8, 10, 0, 0, 0]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_find as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x48, 0x89, 0xC3]);                   // mov rbx,rax
+    // LoadResource(0, rbx)
+    emit!([0x31, 0xC9, 0x48, 0x89, 0xDA]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_load as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // SizeofResource(0, rbx) -> r8
+    emit!([0x31, 0xC9, 0x48, 0x89, 0xDA]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_size as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x49, 0x89, 0xC0]);                   // mov r8,rax (len)
+    // LockResource(rbx) -> rdx
+    emit!([0x48, 0x89, 0xD9]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_lock as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x48, 0x89, 0xC2]);                   // mov rdx,rax (ptr)
+    // WriteFile(-11, ptr, len, &written, 0)
+    emit!([0x48, 0xC7, 0xC1, 0xF5, 0xFF, 0xFF, 0xFF]);
+    let p = pos; emit!([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);
+    let d = rip_disp(va(written_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_write as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // GetTickCount via DELAY IAT -> [tick]
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(diat, pos); code[p+2..p+6].copy_from_slice(&d);
+    let p = pos; emit!([0x48, 0x89, 0x05, 0, 0, 0, 0]); // mov [tick],rax
+    let d = rip_disp(va(tick_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    // TLS value: gs:[0x58] -> array; idx=[tls_index]; val=[[array+idx*8]]
+    emit!([0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]); // mov rax,gs:[0x58]
+    let p = pos; emit!([0x8B, 0x0D, 0, 0, 0, 0]);  // mov ecx,[tls_index]
+    let d = rip_disp(base + f0.tls_index_rva as u64, pos); code[p+2..p+6].copy_from_slice(&d);
+    emit!([0x48, 0x8B, 0x04, 0xC8]);             // mov rax,[rax+rcx*8]
+    emit!([0x48, 0x8B, 0x00]);                   // mov rax,[rax]
+    let p = pos; emit!([0x48, 0x89, 0x05, 0, 0, 0, 0]); // mov [tlsval],rax
+    let d = rip_disp(va(tlsval_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    // ExitProcess(0)
+    emit!([0x31, 0xC9]);
+    let p = pos; emit!([0xFF, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(iat + i_exit as u64 * 8, pos); code[p+2..p+6].copy_from_slice(&d);
+    // TLS callback @0x300: mov [cbreason], rdx ; ret
+    pos = 0x300;
+    let p = pos; emit!([0x48, 0x89, 0x15, 0, 0, 0, 0]);
+    let d = rip_disp(va(cbreason_off), pos); code[p+3..p+7].copy_from_slice(&d);
+    emit!([0xC3]);
+
+    // --- xdata: UNWIND_INFO for main (alloc_small 0x28) + scope table ---
+    let xdata_rva = sr as u32 + f0.xdata_off as u32;
+    let mut xd = vec![0u8; 32];
+    xd[0] = 1 | (1 << 3);          // version 1, UNW_FLAG_EHANDLER
+    xd[1] = 4;                     // SizeOfProlog
+    xd[2] = 1;                     // CountOfCodes
+    xd[3] = 0;
+    xd[4..6].copy_from_slice(&(4u16 | (2 << 8) | (4 << 12)).to_le_bytes()); // ALLOC_SMALL 0x28 @4
+    xd[8..12].copy_from_slice(&((sr as u32) + 0x105).to_le_bytes()); // handler RVA (filter's ret)
+    xd[12..16].copy_from_slice(&1u32.to_le_bytes()); // scope count
+    xd[16..20].copy_from_slice(&(sr as u32).to_le_bytes());            // Begin = main
+    xd[20..24].copy_from_slice(&(sr as u32 + main_end as u32).to_le_bytes()); // End
+    xd[24..28].copy_from_slice(&(sr as u32 + 0x100).to_le_bytes());    // filter
+    xd[28..32].copy_from_slice(&(sr as u32 + 0x140).to_le_bytes());    // except body
+    let pdata = [(sr as u32, sr as u32 + 0x100, xdata_rva)];
+
+    // --- rsrc tree: RT_STRING block 1 (slot 3) + RCDATA id 1 ---
+    let rsrc_rva = sr as u32 + f0.rsrc_off as u32;
+    let mut rs = vec![0u8; 0x400];
+    let w16 = |b: &mut Vec<u8>, o: usize, v: u16| b[o..o+2].copy_from_slice(&v.to_le_bytes());
+    let w32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o+4].copy_from_slice(&v.to_le_bytes());
+    w16(&mut rs, 14, 2);
+    w32(&mut rs, 16, 6);  w32(&mut rs, 20, 0x8000_0040);  // STRING
+    w32(&mut rs, 24, 10); w32(&mut rs, 28, 0x8000_0080);  // RCDATA
+    w16(&mut rs, 0x40 + 14, 1); w32(&mut rs, 0x40 + 16, 1); w32(&mut rs, 0x40 + 20, 0x8000_00C0);
+    w16(&mut rs, 0xC0 + 14, 1); w32(&mut rs, 0xC0 + 16, 0x409); w32(&mut rs, 0xC0 + 20, 0x100);
+    w16(&mut rs, 0x80 + 14, 1); w32(&mut rs, 0x80 + 16, 1); w32(&mut rs, 0x80 + 20, 0x8000_00E0);
+    w16(&mut rs, 0xE0 + 14, 1); w32(&mut rs, 0xE0 + 16, 0x409); w32(&mut rs, 0xE0 + 20, 0x120);
+    // string block @0x200: slot 3 = "SEH+RESOURCE OK\n"
+    let s: Vec<u16> = "SEH+RESOURCE OK\n".encode_utf16().collect();
+    let mut blk = vec![0u8; 2 * 16 + 2 + s.len() * 2];
+    let mut o = 0usize;
+    for i in 0..16 {
+        if i == 3 {
+            blk[o..o+2].copy_from_slice(&(s.len() as u16).to_le_bytes()); o += 2;
+            for u in &s { blk[o..o+2].copy_from_slice(&u.to_le_bytes()); o += 2; }
+        } else { o += 2; }
+    }
+    rs[0x200..0x200 + blk.len()].copy_from_slice(&blk);
+    w32(&mut rs, 0x100, rsrc_rva + 0x200); w32(&mut rs, 0x104, blk.len() as u32);
+    let rc = b"SIMORGH-RESOURCE-OK\n";
+    rs[0x300..0x300 + rc.len()].copy_from_slice(rc);
+    w32(&mut rs, 0x120, rsrc_rva + 0x300); w32(&mut rs, 0x124, rc.len() as u32);
+
+    // --- TLS data: initial value 0x544C5331 ("1SLT") ---
+    let tls = 0x544C_5331u64.to_le_bytes().to_vec();
+
+    // Pass 2: final image, then patch the TLS callback VA into the array.
+    let mut f = build_pe64_full(&code, b"", imports, delay, &xd, &pdata, &rs, &tls, 1);
+    let cb_off = (f.tls_cb_rva - f.sec_rva) as usize;
+    let cb_va = va(0x300);
+    f.raw[0x400 + cb_off..0x400 + cb_off + 8].copy_from_slice(&cb_va.to_le_bytes());
+    (f.raw, va(tlsval_off), va(cbreason_off), va(tick_off))
+}
+
+// ---- test 15: x64 SEH + resources + TLS + delay-load end-to-end ----
+fn seh_rsrc() -> (bool, String) {
+    let (raw, tlsval, cbreason, tick) = seh_rsrc_fixture();
+    let pe = match crate::pe::PeFile::parse(raw) { Ok(p) => p, Err(e) => return (false, e.to_string()) };
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = "sehdemo.exe".into();
+    cpu.register_exe_module("sehdemo.exe", pe.image_base, pe.size_of_image as u64, &pe);
+    let unres = win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(crate::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = crate::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 2_000_000;
+    cpu.init_process(pe.image_base);
+    cpu.init_tls_module(&pe, pe.image_base);
+    if let Err(e) = cpu.run() {
+        return (false, format!("{} rip={:#x} steps={} out={:?} halted={}", e, cpu.rip, cpu.steps,
+            String::from_utf8_lossy(&cpu.output), cpu.halted));
+    }
+    let out = String::from_utf8_lossy(&cpu.output).to_string();
+    let ok = cpu.exit_code == Some(0) && unres.is_empty()
+        && out.contains("SEH+RESOURCE OK") && out.contains("SIMORGH-RESOURCE-OK")
+        && cpu.mem.r64(tlsval) == 0x544C_5331
+        && cpu.mem.r64(cbreason) == 1
+        && cpu.mem.r64(tick) != 0;
+    if ok {
+        (true, "x64 .pdata SEH (__except) + LoadString + FindResource/LockResource + TLS callback + delay import".into())
+    } else {
+        (false, format!("exit={:?} out={:?} tls={:#x} cb={} tick={} unres={:?}",
+            cpu.exit_code, out, cpu.mem.r64(tlsval), cpu.mem.r64(cbreason), cpu.mem.r64(tick), unres))
+    }
+}
+
 // ---- test 7: PE end-to-end (parse -> load -> IAT resolve -> indirect CALL) ----
 fn pe_end_to_end() -> (bool, String) {
     // mov ecx,55 ; call [rip+IAT.ExitProcess] ; hlt
@@ -444,6 +656,190 @@ pub fn build_pe32(code: &[u8], msg: &[u8], imports: &[(&str, &[&str])]) -> (Vec<
 /// start at 1 in the given order. `entry_off` = DllMain code offset
 /// (u32::MAX = no entry). `reloc_offsets` = code offsets of absolute dwords.
 /// Preferred base defaults to 0x1000_0000; single `.text` section @0x1000.
+// ---------------------------------------------------------------------------
+// Synthetic PE32+ with .pdata/.xdata (SEH), .rsrc, TLS and delay imports —
+// the stage-9 acceptance image. One section; the caller supplies the raw
+// xdata/pdata/rsrc blobs (two-pass: build once to learn offsets, then fill).
+// ---------------------------------------------------------------------------
+
+pub struct Pe64Full {
+    pub raw: Vec<u8>,
+    pub base: u64,
+    pub sec_rva: u32,
+    pub msg_off: usize,
+    pub iat_rva: u32,
+    pub delay_iat_rva: u32,
+    pub xdata_off: usize,
+    pub pdata_off: usize,
+    pub rsrc_off: usize,
+    pub tls_index_rva: u32,
+    pub tls_cb_rva: u32,
+    pub tls_data_rva: u32,
+    pub total: usize,
+}
+
+fn align(p: usize, a: usize) -> usize { (p + a - 1) & !(a - 1) }
+
+fn names_blob(groups: &[(&str, &[&str])], start: usize) -> (Vec<u8>, Vec<usize>, Vec<Vec<usize>>) {
+    let mut blob: Vec<u8> = Vec::new();
+    let mut dll_rvas = Vec::new();
+    let mut fn_rvas: Vec<Vec<usize>> = Vec::new();
+    for (dll, funcs) in groups {
+        dll_rvas.push(start + blob.len());
+        blob.extend_from_slice(dll.as_bytes()); blob.push(0);
+        let mut fr = Vec::new();
+        for f in *funcs {
+            fr.push(start + blob.len());
+            blob.extend_from_slice(&[0, 0]);
+            blob.extend_from_slice(f.as_bytes()); blob.push(0);
+        }
+        fn_rvas.push(fr);
+    }
+    (blob, dll_rvas, fn_rvas)
+}
+
+pub fn build_pe64_full(
+    code: &[u8], msg: &[u8], imports: &[(&str, &[&str])], delay: &[(&str, &[&str])],
+    xdata: &[u8], pdata: &[(u32, u32, u32)], rsrc: &[u8], tls_data: &[u8],
+    tls_cb_count: usize,
+) -> Pe64Full {
+    let sec_rva: u32 = 0x1000;
+    let base: u64 = 0x1_4000_0000;
+    let msg_off = code.len();
+    let mut p = msg_off + msg.len();
+    let idir_off = p; p += 20 * imports.len() + 20;
+    let ithunks_off = p;
+    let ithunk_count: usize = imports.iter().map(|(_, f)| f.len() + 1).sum();
+    p += 8 * ithunk_count;
+    let inames_off = p;
+    let (iblob, idll, ifn) = names_blob(imports, inames_off);
+    p += iblob.len();
+    let did_off = p; p += 32 * delay.len() + 32;
+    let dthunks_off = p;
+    let dthunk_count: usize = delay.iter().map(|(_, f)| f.len() + 1).sum();
+    p += 8 * dthunk_count;
+    let dhmod_off = p; p += 8 * delay.len().max(1);
+    let dnames_off = p;
+    let (dblob, ddll, dfn) = names_blob(delay, dnames_off);
+    p += dblob.len();
+    let xdata_off = align(p, 4); p = xdata_off + xdata.len();
+    let pdata_off = p; p += 12 * pdata.len();
+    let rsrc_off = align(p, 4); p = rsrc_off + rsrc.len();
+    let tls_data_off = p; p += tls_data.len();
+    let tls_cb_off = align(p, 8); p += 8 * (tls_cb_count + 1);
+    let tls_index_off = p; p += 4;
+    let tls_dir_off = align(p, 8); p += 40;
+    let total = p;
+
+    let mut sec = vec![0u8; total];
+    sec[..code.len()].copy_from_slice(code);
+    sec[msg_off..msg_off + msg.len()].copy_from_slice(msg);
+    sec[inames_off..inames_off + iblob.len()].copy_from_slice(&iblob);
+    sec[dnames_off..dnames_off + dblob.len()].copy_from_slice(&dblob);
+    sec[xdata_off..xdata_off + xdata.len()].copy_from_slice(xdata);
+    sec[rsrc_off..rsrc_off + rsrc.len()].copy_from_slice(rsrc);
+    sec[tls_data_off..tls_data_off + tls_data.len()].copy_from_slice(tls_data);
+
+    // import directory
+    let mut tb = ithunks_off;
+    for (k, (_, funcs)) in imports.iter().enumerate() {
+        let ilt = sec_rva + tb as u32;
+        let o = idir_off + k * 20;
+        sec[o..o + 4].copy_from_slice(&ilt.to_le_bytes());
+        sec[o + 12..o + 16].copy_from_slice(&(sec_rva + idll[k] as u32).to_le_bytes());
+        sec[o + 16..o + 20].copy_from_slice(&ilt.to_le_bytes());
+        for (j, _) in funcs.iter().enumerate() {
+            let to = tb + j * 8;
+            let v = (sec_rva + ifn[k][j] as u32) as u64;
+            sec[to..to + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        tb += 8 * (funcs.len() + 1);
+    }
+    // delay directory (attrs=1: RVAs)
+    let mut tb = dthunks_off;
+    for (k, (_, funcs)) in delay.iter().enumerate() {
+        let ilt = sec_rva + tb as u32;
+        let o = did_off + k * 32;
+        sec[o..o + 4].copy_from_slice(&1u32.to_le_bytes());
+        sec[o + 4..o + 8].copy_from_slice(&(sec_rva + ddll[k] as u32).to_le_bytes());
+        sec[o + 8..o + 12].copy_from_slice(&(sec_rva + (dhmod_off + k * 8) as u32).to_le_bytes());
+        sec[o + 12..o + 16].copy_from_slice(&ilt.to_le_bytes()); // IAT
+        sec[o + 16..o + 20].copy_from_slice(&ilt.to_le_bytes()); // INT
+        for (j, _) in funcs.iter().enumerate() {
+            let to = tb + j * 8;
+            let v = (sec_rva + dfn[k][j] as u32) as u64;
+            sec[to..to + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        tb += 8 * (funcs.len() + 1);
+    }
+    // pdata
+    for (i, &(b, e, u)) in pdata.iter().enumerate() {
+        let o = pdata_off + i * 12;
+        sec[o..o + 4].copy_from_slice(&b.to_le_bytes());
+        sec[o + 4..o + 8].copy_from_slice(&e.to_le_bytes());
+        sec[o + 8..o + 12].copy_from_slice(&u.to_le_bytes());
+    }
+    // TLS directory (VAs)
+    let va = |off: usize| base + sec_rva as u64 + off as u64;
+    let td = tls_dir_off;
+    sec[td..td + 8].copy_from_slice(&va(tls_data_off).to_le_bytes());
+    sec[td + 8..td + 16].copy_from_slice(&va(tls_data_off + tls_data.len()).to_le_bytes());
+    sec[td + 16..td + 24].copy_from_slice(&va(tls_index_off).to_le_bytes());
+    sec[td + 24..td + 32].copy_from_slice(&va(tls_cb_off).to_le_bytes());
+
+    // DOS + COFF + optional header
+    let mut dos = vec![0u8; 0x80];
+    dos[0..2].copy_from_slice(b"MZ");
+    dos[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let mut coff = vec![0u8; 20];
+    coff[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+    coff[2..4].copy_from_slice(&1u16.to_le_bytes());
+    coff[16..18].copy_from_slice(&240u16.to_le_bytes());
+    coff[18..20].copy_from_slice(&0x22u16.to_le_bytes());
+    let mut opt = vec![0u8; 240];
+    opt[0..2].copy_from_slice(&0x20bu16.to_le_bytes());
+    opt[16..20].copy_from_slice(&sec_rva.to_le_bytes());
+    opt[24..32].copy_from_slice(&base.to_le_bytes());
+    opt[56..60].copy_from_slice(&(sec_rva + total as u32).to_le_bytes());
+    opt[68..70].copy_from_slice(&3u16.to_le_bytes());
+    let dd = 112;
+    let put_dir = |opt: &mut Vec<u8>, idx: usize, rva: u32, size: u32| {
+        let o = dd + idx * 8;
+        opt[o..o + 4].copy_from_slice(&rva.to_le_bytes());
+        opt[o + 4..o + 8].copy_from_slice(&size.to_le_bytes());
+    };
+    put_dir(&mut opt, 1, sec_rva + idir_off as u32, (20 * imports.len() + 20) as u32);
+    put_dir(&mut opt, 2, sec_rva + rsrc_off as u32, rsrc.len() as u32);
+    if !pdata.is_empty() { put_dir(&mut opt, 3, sec_rva + pdata_off as u32, (12 * pdata.len()) as u32); }
+    put_dir(&mut opt, 9, sec_rva + tls_dir_off as u32, 40);
+    if !delay.is_empty() { put_dir(&mut opt, 13, sec_rva + did_off as u32, (32 * delay.len() + 32) as u32); }
+
+    let mut raw = dos;
+    raw.extend_from_slice(b"PE\0\0");
+    raw.extend_from_slice(&coff);
+    raw.extend_from_slice(&opt);
+    let mut sh = vec![0u8; 40];
+    sh[0..5].copy_from_slice(b".text");
+    sh[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+    sh[12..16].copy_from_slice(&sec_rva.to_le_bytes());
+    sh[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    sh[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+    sh[36..40].copy_from_slice(&0xE000_0020u32.to_le_bytes());
+    raw.extend_from_slice(&sh);
+    while raw.len() < 0x400 { raw.push(0); }
+    raw.extend_from_slice(&sec);
+    Pe64Full {
+        raw, base, sec_rva, msg_off,
+        iat_rva: sec_rva + ithunks_off as u32,
+        delay_iat_rva: sec_rva + dthunks_off as u32,
+        xdata_off, pdata_off, rsrc_off,
+        tls_index_rva: sec_rva + tls_index_off as u32,
+        tls_cb_rva: sec_rva + tls_cb_off as u32,
+        tls_data_rva: sec_rva + tls_data_off as u32,
+        total,
+    }
+}
+
 pub fn build_dll32(code: &[u8], exports: &[(&str, u32)], entry_off: u32,
                    reloc_offsets: &[u32], base: u32) -> Vec<u8> {
     let sec_rva: u32 = 0x1000;
@@ -789,9 +1185,22 @@ pub fn run_all() -> Vec<TestResult> {
         ("threads_events", threads_events),
         ("window_loop", window_loop),
         ("dll_dynamic_load", dll_dynamic_load),
+        ("seh_rsrc", seh_rsrc),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();
         TestResult { name, passed, detail }
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seh_rsrc_acceptance() {
+        let (ok, detail) = super::seh_rsrc();
+        if !ok { eprintln!("SEH_RSRC_DETAIL: {}", detail); }
+        assert!(ok, "seh_rsrc failed");
+    }
 }
