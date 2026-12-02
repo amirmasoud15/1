@@ -26,6 +26,7 @@ pub mod memory;
 pub mod x87;
 pub mod cpu;
 pub mod pe;
+pub mod loader;
 pub mod win32;
 pub mod sched;
 pub mod seh;
@@ -77,12 +78,28 @@ pub fn run_pe_bytes_opts(raw: Vec<u8>, echo: bool, max_steps: u64, use_jit: bool
 /// [`display::serve`]); the guest drives it through the `simorgh!Simorgh*`
 /// thunks (init / present / keys) and Win32 timing + input APIs.
 pub fn run_pe_game(raw: Vec<u8>, display: display::Shared, max_steps: u64) -> Result<Report> {
-    let (mut cpu, unresolved) = prepare(raw, false, max_steps)?;
+    run_pe_game_named(raw, "app.exe", display, max_steps)
+}
+
+/// Like [`run_pe_game`] with the executable's real name for the module table.
+pub fn run_pe_game_named(raw: Vec<u8>, exe_name: &str, display: display::Shared, max_steps: u64) -> Result<Report> {
+    let (mut cpu, unresolved) = prepare_named(raw, exe_name, false, max_steps)?;
     execute(cpu, unresolved, true, Some(display))
+}
+
+/// Run raw PE bytes, recording `exe_name` for GetModuleFileName/module lookup.
+pub fn run_pe_named(raw: Vec<u8>, exe_name: &str, echo: bool, max_steps: u64, use_jit: bool) -> Result<Report> {
+    let (cpu, unresolved) = prepare_named(raw, exe_name, echo, max_steps)?;
+    execute(cpu, unresolved, use_jit, None)
 }
 
 /// Parse + load a PE into a fresh CPU with stack/PEB/imports ready to run.
 fn prepare(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<(Cpu, Vec<String>)> {
+    prepare_named(raw, "app.exe", echo, max_steps)
+}
+
+/// Like [`prepare`] but records the executable's real name (module table).
+fn prepare_named(raw: Vec<u8>, exe_name: &str, echo: bool, max_steps: u64) -> Result<(Cpu, Vec<String>)> {
     let pe = PeFile::parse(raw)?;
     let mode = match pe.arch {
         Arch::X64 => 64u8,
@@ -101,8 +118,18 @@ fn prepare(raw: Vec<u8>, echo: bool, max_steps: u64) -> Result<(Cpu, Vec<String>
     win32::register_builtins(&mut cpu);
 
     let entry = pe.load_into(&mut cpu.mem);
-    let unresolved = win32::resolve_imports(&mut cpu, &pe);
     cpu.image_base = pe.image_base;
+    cpu.exe_path = exe_name.to_string();
+    // Module table: register the EXE, then pull non-builtin DLL imports from
+    // disk (stage-1 dynamic loader) before wiring the IAT.
+    cpu.register_exe_module(exe_name, pe.image_base, pe.size_of_image as u64, &pe);
+    let deps: Vec<String> = pe.imports.iter().map(|i| i.dll.to_lowercase()).collect();
+    for dep in deps {
+        if cpu.find_module(&dep).is_none() && !loader::is_builtin_dll(&dep) {
+            let _ = cpu.load_library(&dep);
+        }
+    }
+    let unresolved = win32::resolve_imports(&mut cpu, &pe);
 
     // Guest stack (1 MiB) and a minimal zeroed PEB page.
     cpu.mem.map(STACK_TOP - 0x10_0000, 0x10_0000);
@@ -152,5 +179,7 @@ fn execute(
 /// Convenience: read a PE file from disk and run it.
 pub fn run_pe_file(path: &std::path::Path, echo: bool, max_steps: u64) -> Result<Report> {
     let raw = std::fs::read(path)?;
-    run_pe_bytes(raw, echo, max_steps)
+    let name = path.file_name().map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| String::from("app.exe"));
+    run_pe_named(raw, &name, echo, max_steps, true)
 }

@@ -56,6 +56,17 @@ pub struct Import {
 }
 
 #[derive(Debug, Clone)]
+pub struct Export {
+    /// Empty for ordinal-only exports.
+    pub name: String,
+    pub ordinal: u16,
+    /// RVA of the function (or forwarder string RVA if `forwarder` is set).
+    pub rva: u32,
+    /// Some("OTHERDLL.Func") when this export forwards to another module.
+    pub forwarder: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PeFile {
     pub arch: Arch,
     pub machine: u16,
@@ -66,6 +77,10 @@ pub struct PeFile {
     pub size_of_image: u32,
     pub sections: Vec<Section>,
     pub imports: Vec<Import>,
+    /// Export table (for DLLs): named/ordinal functions + forwarders.
+    pub exports: Vec<Export>,
+    /// True when the COFF header marks this image as a DLL (IMAGE_FILE_DLL).
+    pub is_dll: bool,
     /// Base-relocation directory (RVA + size); applied when the image is not
     /// loaded at its preferred `image_base` (DLLs, ASLR).
     pub reloc_rva: u32,
@@ -92,6 +107,8 @@ impl PeFile {
         }
         let coff = e_lfanew + 4;
         let machine = rd16(&raw, coff);
+        let characteristics = rd16(&raw, coff + 18);
+        let is_dll = characteristics & 0x2000 != 0; // IMAGE_FILE_DLL
         let nsections = rd16(&raw, coff + 2) as usize;
         let opt_size = rd16(&raw, coff + 16) as usize;
         let opt = coff + 20;
@@ -179,12 +196,61 @@ impl PeFile {
             }
         }
 
+        // exports (directory[0]) — the DLL's public functions.
+        let export_rva = rd32(&raw, dd);
+        let export_size = rd32(&raw, dd + 4);
+        let mut exports = Vec::new();
+        if export_rva != 0 && export_size != 0 {
+            if let Some(eoff) = rva_to_off(export_rva) {
+                if eoff + 40 <= raw.len() {
+                    let ord_base = rd32(&raw, eoff + 16);
+                    let nfuncs = rd32(&raw, eoff + 20) as usize;
+                    let nnames = rd32(&raw, eoff + 24) as usize;
+                    let eat = rd32(&raw, eoff + 28);
+                    let names = rd32(&raw, eoff + 32);
+                    let ords = rd32(&raw, eoff + 36);
+                    // One entry per function; names filled in below.
+                    for i in 0..nfuncs.min(65536) {
+                        let frva = match rva_to_off(eat + i as u32 * 4) {
+                            Some(o) if o + 4 <= raw.len() => rd32(&raw, o),
+                            _ => 0,
+                        };
+                        if frva == 0 { continue; }
+                        // Forwarder: the RVA points inside the export directory.
+                        let forwarder = if frva >= export_rva && frva < export_rva + export_size {
+                            Some(read_cstr(&raw, rva_to_off(frva)))
+                        } else { None };
+                        exports.push(Export {
+                            name: String::new(),
+                            ordinal: (ord_base + i as u32) as u16,
+                            rva: frva,
+                            forwarder,
+                        });
+                    }
+                    // Map names -> function index via the ordinal table.
+                    for j in 0..nnames.min(65536) {
+                        let np = match rva_to_off(names + j as u32 * 4) {
+                            Some(o) if o + 4 <= raw.len() => rd32(&raw, o),
+                            _ => continue,
+                        };
+                        let oi = match rva_to_off(ords + j as u32 * 2) {
+                            Some(o) if o + 2 <= raw.len() => rd16(&raw, o) as usize,
+                            _ => continue,
+                        };
+                        let nm = read_cstr(&raw, rva_to_off(np));
+                        if let Some(e) = exports.get_mut(oi) { e.name = nm; }
+                    }
+                }
+            }
+        }
+
         // ARM64EC: AMD64 machine with a CHPE load-config pointer.
         let arm64ec = machine == IMAGE_FILE_MACHINE_AMD64 && detect_chpe(&raw, opt, pe32plus, &sections);
 
         Ok(PeFile {
             arch, machine, arm64ec, subsystem, image_base, entry_rva,
-            size_of_image, sections, imports, reloc_rva, reloc_size, has_relocs, raw,
+            size_of_image, sections, imports, exports, is_dll,
+            reloc_rva, reloc_size, has_relocs, raw,
         })
     }
 

@@ -115,13 +115,15 @@ Scaleform، Steam، پنجره/پیام، JIT ۳۲-بیتی.
   کمکیِ low را مصرف می‌کند). **۳ تست پاس** (DIR64+HIGHLOW با delta=0x40000000،
   بار در base ترجیحی = بدون تغییر، و تستِ skipِ HIGHADJ). پیش‌نیاز بارگذاری
   DLL در base غیرترجیحی حالا مهیاست.
-- [ ] 🔴 **بارگذاری DLL و وابستگی‌ها**: بازی به `d3d9.dll, d3dx9_*.dll,
-  steam_api.dll, binkw32.dll, AkSoundEngine.dll, ScaleformGfx.dll, havok.dll,
-  msvcr*.dll, msvcp*.dll` و… نیاز دارد. امروز **فقط exe** بار می‌شود. باید یک
-  بارگذار DLL با نگاشت بخش‌ها، `DllMain(DLL_PROCESS_ATTACH)`، و ترتیب
-  وابستگی ساخته شود (یا هر DLL به لایهٔ thunk نگاشت شود). تلاش: **زیاد**.
-- [ ] 🔴 **`LoadLibrary`/`GetProcAddress`/`FreeLibrary`**: بارگذاری پویا در
-  زمان اجرا (بازی‌ها برای plugin/DRM زیاد استفاده می‌کنند). تلاش: متوسط.
+- [x] 🔴 **بارگذاری DLL و وابستگی‌ها** — ✅ **انجام شد در v0.7** (مرحلهٔ ۱
+  نقشهٔ ۱۰ مرحله‌ای): `loader.rs` جدول ماژول‌ها، حل بازگشتی وابستگی از دیسک،
+  relocation در base غیرترجیحی، `DllMain(ATTACH/DETACH)` و refcount دارد؛
+  جدول export (نام/ordinal/forwarder) در `pe.rs` تحلیل می‌شود. DLLهای سیستمی
+  به لایهٔ thunk نگاشت می‌شوند. تست integration: EXE ← IAT ← DLL واقعی.
+- [x] 🔴 **`LoadLibrary`/`GetProcAddress`/`FreeLibrary`** — ✅ **انجام شد در
+  v0.7**: thunkهای ۱۲۸–۱۳۸ شامل `LoadLibraryA/W/Ex`, `GetProcAddress`
+  (نام/ordinal)، `FreeLibrary`, `GetModuleHandleA/W/Ex`, `GetModuleFileNameA/W`.
+  selftest: بارگذاری پویا از دیسک + صدا زدن export → ۴۷.
 - [ ] 🟠 **TLS (Thread Local Storage)**: directory[9]، callbackهای
   `TLS_PROCESS_ATTACH` (CRT از آن استفاده می‌کند)، و `TlsAlloc/TlsGetValue/
   TlsSetValue`. تلاش: متوسط.

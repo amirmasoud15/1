@@ -118,6 +118,14 @@ pub struct Cpu {
     pub last_keys: u32,
     /// Scratch page for SEH EXCEPTION_RECORD/CONTEXT construction.
     pub seh_scratch: u64,
+    /// Loaded guest modules (EXE + DLLs) for the dynamic loader.
+    pub modules: Vec<crate::loader::LoadedModule>,
+    /// Built-in system DLL name -> synthetic HMODULE (thunk-backed).
+    pub builtin_modules: std::collections::HashMap<String, u64>,
+    /// Next free stub-thunk id for unresolved imports.
+    pub next_stub: u32,
+    /// Host-side name of the main executable (GetModuleFileName).
+    pub exe_path: String,
     /// REX byte of the instruction currently being decoded (0 = none). Used to
     /// distinguish AH/CH/DH/BH (no REX) from SPL/BPL/SIL/DIL (with REX).
     cur_rex: u8,
@@ -138,7 +146,9 @@ impl Cpu {
             fs_base: 0, gs_base: 0, peb_base: 0, cur_seg: 0, redirect_rip: None,
             windows: HashMap::new(), classes: HashMap::new(), class_atoms: HashMap::new(),
             msgq: Vec::new(), next_hwnd: 0x1_0001, next_atom: 0xC001,
-            screen_w: 1024, screen_h: 768, last_keys: 0, seh_scratch: 0, cur_rex: 0,
+            screen_w: 1024, screen_h: 768, last_keys: 0, seh_scratch: 0,
+            modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
+            next_stub: win32::STUB_BASE, exe_path: String::from("app.exe"), cur_rex: 0,
         }
     }
 

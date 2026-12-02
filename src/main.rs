@@ -67,7 +67,9 @@ fn cmd_run(rest: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(e) => { eprintln!("cannot read {path}: {e}"); return ExitCode::FAILURE; }
     };
-    match simorgh::run_pe_bytes_opts(raw, echo, max_steps, use_jit) {
+    let exe_name = std::path::Path::new(path).file_name()
+        .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| String::from("app.exe"));
+    match simorgh::run_pe_named(raw, &exe_name, echo, max_steps, use_jit) {
         Ok(rep) => {
             if !echo && !rep.output.is_empty() {
                 use std::io::Write;
@@ -101,7 +103,9 @@ fn cmd_game(rest: &[String]) -> ExitCode {
     eprintln!("[simorgh] game display: http://0.0.0.0:{port}  (open in a browser to play)");
     eprintln!("[simorgh] running {path} with JIT + live framebuffer…");
     let started = std::time::Instant::now();
-    match simorgh::run_pe_game(raw, display.clone(), max_steps) {
+    let exe_name = std::path::Path::new(path).file_name()
+        .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| String::from("app.exe"));
+    match simorgh::run_pe_game_named(raw, &exe_name, display.clone(), max_steps) {
         Ok(rep) => {
             for w in &rep.unresolved_imports { eprintln!("warning: unresolved import {w} (stubbed to 0)"); }
             for w in &rep.warnings { eprintln!("warning: {w}"); }

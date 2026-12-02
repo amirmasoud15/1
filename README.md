@@ -18,7 +18,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 
 ## ⚠️ صادقانه دربارهٔ وضعیت فعلی
 
-سیمرغ در نسخهٔ `0.6` یک **هستهٔ مفسرِ واقعی، سریع و تست‌شده به‌همراه یک JIT
+سیمرغ در نسخهٔ `0.7` یک **هستهٔ مفسرِ واقعی، سریع و تست‌شده به‌همراه یک JIT
 بلوکی و نمایشگر زندهٔ نرم‌افزاری** است که یک بازی واقعی را روی **۱۲۰ فریم بر
 ثانیه** اجرا می‌کند — نه یک جایگزین کامل Wine. آنچه امروز کار می‌کند:
 
@@ -39,7 +39,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   جدول `.reloc` (HIGHLOW/DIR64/HIGH/LOW/HIGHADJ) — پیش‌نیاز DLL و ASLR
 - ✅ **فایل I/O واقعی (جدید در ۰.۵)**: `CreateFileA/W/ReadFile/WriteFile/
   SetFilePointer/GetFileSize/CloseHandle` روی فایل‌های میزبان + `GetSystemInfo/
-  GetVersionExA/IsProcessorFeaturePresent/VirtualProtect` و ۱۵ API دیگر (۱۲۸ thunk)
+  GetVersionExA/IsProcessorFeaturePresent/VirtualProtect` و ۱۵ API دیگر (۱۳۹ thunk)
 - ✅ **ریسمان + همگام‌سازی (جدید در ۰.۶)**: مدل ریسمان مهمان با زمان‌بند
   cooperative — `CreateThread/WaitForSingleObject/MultipleObjects، Event/Mutex/
   Semaphore/CriticalSection، TLS، Interlocked*` (۹ تست سطح CPU + selftest + IAT)
@@ -62,9 +62,13 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   با یک سرور HTTP فقط-std روی canvas مرورگر نمایش می‌دهد؛ ورودی کیبورد برمی‌گردد
 - ✅ **اجرای بازی واقعی روی ۱۲۰ FPS** — نمونهٔ Pong همراه (`examples/game.exe`)
   با رندر نرم‌افزاری، فیزیک برخورد، ورودی و ضربان‌سازی ۱۲۰ فریم (اندازه‌گیری‌شده)
-- ✅ **۱۰۵ تست خودکار که همگی پاس می‌شوند** (۱۳ end-to-end + ۸۲ واحد + ۱۰ integration،
+- ✅ **۱۱۱ تست خودکار که همگی پاس می‌شوند** (۱۴ end-to-end + ۸۶ واحد + ۱۱ integration،
   شامل ۱۰ تست هم‌ارزی تفاضلی JIT↔مفسر، ۱۴ تست x87، ۳ تست relocation،
-  ۵ تست فایل I/O، ۹ تست ریسمان، ۴ تست SEH، ۲ تست پنجره، و تست رندر بازی)
+  ۵ تست فایل I/O، ۹ تست ریسمان، ۴ تست SEH، ۲ تست پنجره، ۴ تست بارگذار DLL، و تست رندر بازی)
+- ✅ **بارگذار DLL + پیوند پویا (جدید در ۰.۷)**: جدول export در PE،
+  `LoadLibraryA/W/Ex`, `GetProcAddress` (نام/ordinal), `FreeLibrary`,
+  `GetModuleHandleEx`, حل وابستگی از دیسک، relocation در base غیرترجیحی،
+  و `DllMain(ATTACH/DETACH)` — تست‌شده end-to-end با DLL واقعی
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
@@ -138,7 +142,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 ```text
 پایه (۰.۲):        ۱.۹۳ MIPS   (۷.۷۷ ثانیه)
 بهینه (۰.۳):      ~۱۷–۲۰ MIPS  (~۰.۸ ثانیه)   ← ~۹ برابر سریع‌تر
-JIT (۰.۴–۰.۶):    ۱۲۳۹ MIPS   (~۰.۰۱۲ ثانیه)  ← ~۶۵ برابر سریع‌تر از مفسر
+JIT (۰.۴–۰.۷):    ۱۲۴۰ MIPS   (~۰.۰۱۲ ثانیه)  ← ~۶۵ برابر سریع‌تر از مفسر
 ```
 
 <div dir="rtl">
@@ -279,7 +283,7 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 
 ```bash
 cargo test          # ۸۲ تست واحد + ۱۰ تست integration (شامل هم‌ارزی JIT و رندر بازی)
-simorgh selftest    # ۱۳ تست end-to-end داخل خود باینری
+simorgh selftest    # ۱۴ تست end-to-end داخل خود باینری
 ```
 
 <div dir="rtl">

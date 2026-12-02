@@ -13,11 +13,11 @@
 |---|---|
 | سرعت مفسر (پایهٔ v0.1) | ۱٫۹۳ MIPS |
 | سرعت مفسر (بهینهٔ v0.3) | ۱۶٫۸۳ MIPS |
-| سرعت JIT با زنجیرهٔ بلوک (v0.4–0.6) | **۱۲۳۹ MIPS** (~۶۵× مفسر) |
+| سرعت JIT با زنجیرهٔ بلوک (v0.4–0.7) | **۱۲۴۰ MIPS** (~۶۵× مفسر) |
 | بازی واقعی | Pong با رندر نرم‌افزاری ۳۲۰×۲۴۰ |
 | نرخ فریم اندازه‌گیری‌شده | **۱۲۰٫۰ FPS** (۳۶۰۰ فریم در ۳۰٫۰۰ ثانیه) |
 | fallback مفسر در بازی | **۰** (همهٔ دستورهای بازی JIT-پشتیبانی) |
-| تست‌ها | ۱۰۵ سبز (۸۲ واحد + ۱۳ selftest + ۱۰ integration) |
+| تست‌ها | ۱۱۱ سبز (۸۶ واحد + ۱۴ selftest + ۱۱ integration) |
 
 ---
 
@@ -229,3 +229,13 @@ MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/mrustc tools/bench_jit.rs -o /tmp/bench \
   به مفسر برمی‌گردند)؛ بازی نمونه طوری طراحی شده که ۰ fallback داشته باشد.
 - زیرسیستم GUI/DirectX و syscallهای NT هنوز پیاده نشده‌اند.
 - `install.sh` هنوز cargo رسمی فرض می‌کند (با mrustc قابل جایگزینی است).
+
+## مرحلهٔ ۱۳ — بارگذار DLL و پیوند پویا (v0.7) ✅
+
+نخستین گام از نقشهٔ ۱۰ مرحله‌ای (`PLAN-10-STAGES.fa.md`): جدول export در
+`pe.rs`، ماژول جدید `loader.rs` (جدول ماژول‌ها، وابستگی بازگشتی از دیسک،
+relocation، `DllMain`، refcount)، و thunkهای ۱۲۸–۱۳۸ برای
+`LoadLibrary/GetProcAddress/FreeLibrary/GetModuleHandleEx/GetModuleFileName`.
+**نتیجه:** ۱۱۱/۱۱۱ تست سبز (۴ واحد جدید بارگذار + selftest
+بارگذاری پویا + integration «EXE ← IAT ← DLL واقعی»). JIT: ۱۲۴۰ MIPS،
+صفر fallback — بدون پس‌رفت.

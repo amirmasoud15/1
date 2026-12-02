@@ -1,6 +1,6 @@
 [package]
 name = "simorgh"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Simorgh — a unified, from-scratch Windows runtime for Linux (x86-64 + x86) with a block JIT and a live software display. Runs real games at 120 FPS. No Wine."
 license = "MIT"

@@ -159,8 +159,20 @@ pub const TH_SETFOCUS: u32 = 124;
 pub const TH_GETFOREGROUNDWINDOW: u32 = 125;
 pub const TH_CHANGEDISPLAYSETTINGSA: u32 = 126;
 pub const TH_ENUMDISPLAYSETTINGSA: u32 = 127;
+// Loader / dynamic linking (stage 1)
+pub const TH_LOADLIBRARYA: u32 = 128;
+pub const TH_LOADLIBRARYW: u32 = 129;
+pub const TH_LOADLIBRARYEXA: u32 = 130;
+pub const TH_LOADLIBRARYEXW: u32 = 131;
+pub const TH_GETPROCADDRESS: u32 = 132;
+pub const TH_FREELIBRARY: u32 = 133;
+pub const TH_GETMODULEHANDLEEXA: u32 = 134;
+pub const TH_GETMODULEHANDLEEXW: u32 = 135;
+pub const TH_GETMODULEFILENAMEA: u32 = 136;
+pub const TH_GETMODULEFILENAMEW: u32 = 137;
+pub const TH_DISABLETHREADLIBRARYCALLS: u32 = 138;
 
-const STUB_BASE: u32 = 1000;
+pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
 
 const BUILTINS: &[(u32, &str)] = &[
@@ -292,6 +304,17 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_GETFOREGROUNDWINDOW, "user32!GetForegroundWindow"),
     (TH_CHANGEDISPLAYSETTINGSA, "user32!ChangeDisplaySettingsA"),
     (TH_ENUMDISPLAYSETTINGSA, "user32!EnumDisplaySettingsA"),
+    (TH_LOADLIBRARYA, "kernel32!LoadLibraryA"),
+    (TH_LOADLIBRARYW, "kernel32!LoadLibraryW"),
+    (TH_LOADLIBRARYEXA, "kernel32!LoadLibraryExA"),
+    (TH_LOADLIBRARYEXW, "kernel32!LoadLibraryExW"),
+    (TH_GETPROCADDRESS, "kernel32!GetProcAddress"),
+    (TH_FREELIBRARY, "kernel32!FreeLibrary"),
+    (TH_GETMODULEHANDLEEXA, "kernel32!GetModuleHandleExA"),
+    (TH_GETMODULEHANDLEEXW, "kernel32!GetModuleHandleExW"),
+    (TH_GETMODULEFILENAMEA, "kernel32!GetModuleFileNameA"),
+    (TH_GETMODULEFILENAMEW, "kernel32!GetModuleFileNameW"),
+    (TH_DISABLETHREADLIBRARYCALLS, "kernel32!DisableThreadLibraryCalls"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -425,7 +448,7 @@ pub fn stdcall_nargs(id: u32) -> u64 {
     }
 }
 
-fn builtin_id(func: &str) -> Option<u32> {
+pub(crate) fn builtin_id(func: &str) -> Option<u32> {
     Some(match func {
         "WriteFile" => TH_WRITEFILE,
         "ExitProcess" => TH_EXITPROCESS,
@@ -436,6 +459,17 @@ fn builtin_id(func: &str) -> Option<u32> {
         "VirtualFree" => TH_VIRTUALFREE,
         "GetModuleHandleA" => TH_GETMODULEHANDLEA,
         "GetModuleHandleW" => TH_GETMODULEHANDLEW,
+        "LoadLibraryA" => TH_LOADLIBRARYA,
+        "LoadLibraryW" => TH_LOADLIBRARYW,
+        "LoadLibraryExA" => TH_LOADLIBRARYEXA,
+        "LoadLibraryExW" => TH_LOADLIBRARYEXW,
+        "GetProcAddress" => TH_GETPROCADDRESS,
+        "FreeLibrary" => TH_FREELIBRARY,
+        "GetModuleHandleExA" => TH_GETMODULEHANDLEEXA,
+        "GetModuleHandleExW" => TH_GETMODULEHANDLEEXW,
+        "GetModuleFileNameA" => TH_GETMODULEFILENAMEA,
+        "GetModuleFileNameW" => TH_GETMODULEFILENAMEW,
+        "DisableThreadLibraryCalls" => TH_DISABLETHREADLIBRARYCALLS,
         "GetProcessHeap" => TH_GETPROCESSHEAP,
         "HeapAlloc" => TH_HEAPALLOC,
         "HeapFree" => TH_HEAPFREE,
@@ -486,26 +520,37 @@ fn builtin_id(func: &str) -> Option<u32> {
 /// program degrades gracefully instead of crashing on an unmapped address.
 /// Returns the list of unresolved "dll!function" names.
 pub fn resolve_imports(cpu: &mut Cpu, pe: &PeFile) -> Vec<String> {
+    resolve_imports_at(cpu, pe, pe.image_base)
+}
+
+/// Create a stub thunk (logs "unresolved" and returns 0) for an import we
+/// cannot satisfy yet. Returns its address. Shared by the loader.
+pub fn make_stub_thunk(cpu: &mut Cpu, label: &str) -> u64 {
+    let id = cpu.next_stub;
+    cpu.next_stub += 1;
+    cpu.thunk_labels.insert(id, label.to_string());
+    let base = if cpu.mode == 32 { THUNK_BASE32 } else { THUNK_BASE };
+    let addr = base + id as u64 * THUNK_STRIDE;
+    cpu.thunks.insert(addr, id);
+    addr
+}
+
+/// Fill a module's IAT at `base`. Imports resolve to (1) a loaded guest DLL
+/// export, (2) a built-in thunk, or (3) a logged stub. Returns unresolved names.
+pub fn resolve_imports_at(cpu: &mut Cpu, pe: &PeFile, base: u64) -> Vec<String> {
     let ptr_size: u64 = if pe.arch.bits() == 64 { 8 } else { 4 };
-    let thunk_base = if pe.arch.bits() == 64 { THUNK_BASE } else { THUNK_BASE32 };
     let mut unresolved = Vec::new();
-    let mut next_stub = STUB_BASE;
     for imp in &pe.imports {
         for (i, func) in imp.functions.iter().enumerate() {
-            let id = match builtin_id(func) {
-                Some(id) => id,
+            let addr = match cpu.resolve_import_addr(&imp.dll, func) {
+                Some(a) => a,
                 None => {
-                    let id = next_stub;
-                    next_stub += 1;
                     let label = format!("{}!{}", imp.dll, func);
-                    cpu.thunk_labels.insert(id, label.clone());
-                    unresolved.push(label);
-                    id
+                    unresolved.push(label.clone());
+                    make_stub_thunk(cpu, &label)
                 }
             };
-            let addr = thunk_base + id as u64 * THUNK_STRIDE;
-            cpu.thunks.insert(addr, id);
-            let slot = pe.image_base + imp.iat_rva as u64 + i as u64 * ptr_size;
+            let slot = base + imp.iat_rva as u64 + i as u64 * ptr_size;
             cpu.mem.write_sz(slot, ptr_size as u8, addr);
         }
     }
@@ -560,7 +605,7 @@ pub(crate) fn read_guest_str(cpu: &Cpu, ptr: u64, wide: bool) -> String {
 /// Drive `Z:` maps to the host root (Wine convention); any other drive is
 /// stripped and the remainder stays relative to the working directory, so
 /// game assets can be laid out under the CWD like a lightweight prefix.
-fn map_guest_path(p: &str) -> String {
+pub(crate) fn map_guest_path(p: &str) -> String {
     let mut s = p.replace('\\', "/");
     if s.len() >= 2 && s.as_bytes()[1] == b':' {
         let drive = s.as_bytes()[0];
@@ -618,8 +663,76 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         }
         TH_VIRTUALFREE => 1,
         TH_GETMODULEHANDLEA | TH_GETMODULEHANDLEW => {
-            if arg(cpu, 0) == 0 { cpu.image_base } else { 0 }
+            let p = arg(cpu, 0);
+            if p == 0 { return cpu.image_base; }
+            let name = read_guest_str(cpu, p, id == TH_GETMODULEHANDLEW);
+            cpu.get_module_handle(&name)
         }
+        TH_LOADLIBRARYA | TH_LOADLIBRARYW | TH_LOADLIBRARYEXA | TH_LOADLIBRARYEXW => {
+            let wide = id == TH_LOADLIBRARYW || id == TH_LOADLIBRARYEXW;
+            let name = read_guest_str(cpu, arg(cpu, 0), wide);
+            cpu.load_library(&name)
+        }
+        TH_GETPROCADDRESS => {
+            let hmod = arg(cpu, 0);
+            let p = arg(cpu, 1);
+            // Low values are ordinals (MAKEINTRESOURCE), not string pointers.
+            let proc = if p < 0x10000 { format!("#{p}") } else { read_guest_str(cpu, p, false) };
+            cpu.get_proc_address(hmod, &proc)
+        }
+        TH_FREELIBRARY => {
+            if cpu.free_library(arg(cpu, 0)) { 1 } else { 0 }
+        }
+        TH_GETMODULEHANDLEEXA | TH_GETMODULEHANDLEEXW => {
+            let flags = arg(cpu, 0);
+            let p = arg(cpu, 1);
+            let out = arg(cpu, 2);
+            let h = if flags & 0x4 != 0 && p != 0 {
+                // FROM_ADDRESS: find the module containing p.
+                match cpu.modules.iter().find(|m| p >= m.base && p < m.base + m.size) {
+                    Some(m) => m.base, None => 0,
+                }
+            } else if p == 0 { cpu.image_base } else {
+                let name = read_guest_str(cpu, p, id == TH_GETMODULEHANDLEEXW);
+                cpu.get_module_handle(&name)
+            };
+            if h == 0 { cpu.last_error = 126; return 0; }
+            if out != 0 {
+                if cpu.mode == 32 { cpu.mem.w32(out, h as u32); } else { cpu.mem.w64(out, h); }
+            }
+            if flags & 0x2 == 0 { // refcount++ unless UNCHANGED_REFCOUNT
+                if let Some(idx) = cpu.module_by_base(h) { cpu.modules[idx].refcount += 1; }
+            }
+            1
+        }
+        TH_GETMODULEFILENAMEA | TH_GETMODULEFILENAMEW => {
+            let hmod = arg(cpu, 0);
+            let buf = arg(cpu, 1);
+            let cap = arg(cpu, 2) as usize;
+            let name = if hmod == 0 || hmod == cpu.image_base {
+                cpu.exe_path.clone()
+            } else if let Some(idx) = cpu.module_by_base(hmod) {
+                cpu.modules[idx].name.clone()
+            } else { String::new() };
+            if name.is_empty() || buf == 0 || cap == 0 { cpu.last_error = 126; return 0; }
+            let wide = id == TH_GETMODULEFILENAMEW;
+            let mut n = 0usize;
+            if wide {
+                for u in name.encode_utf16() {
+                    if n + 1 >= cap { break; }
+                    cpu.mem.w16(buf + n as u64 * 2, u); n += 1;
+                }
+                cpu.mem.w16(buf + n as u64 * 2, 0);
+            } else {
+                for b in name.bytes() {
+                    if n + 1 >= cap { break; }
+                    cpu.mem.w8(buf + n as u64, b); n += 1;
+                }
+                cpu.mem.w8(buf + n as u64, 0);
+            }
+            n as u64
+        }
+        TH_DISABLETHREADLIBRARYCALLS => 1,
         TH_GETPROCESSHEAP => FAKE_HEAP,
         TH_HEAPALLOC => alloc(cpu, arg(cpu, 2)),
         TH_HEAPFREE => 1,

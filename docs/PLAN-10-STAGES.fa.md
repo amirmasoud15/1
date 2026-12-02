@@ -1,0 +1,88 @@
+# سیمرغ: نقشهٔ ۱۰ مرحله‌ای تا جایگزینی Wine/Box
+
+> هدف کاربر: «هر بازی یا نرم‌افزار ویندوزی را قشنگ و روان بالا بیاورد؛ یک
+> چیزِ واحد، سریع و سبک با Rust — خسته از Wine و Box86/64.»
+> این سند مسیر را به ۱۰ مرحلهٔ قابل‌سنجش تقسیم می‌کند. هر مرحله با **تستِ پاس
+> و عددِ اندازه‌گیری‌شده** بسته می‌شود، نه ادعا. وضعیت: ✅ انجام / 🔄 جاری /  مانده.
+
+## اصل‌های طراحی (ثابت)
+- **یک crate واحدِ Rust، صفر وابستگی خارجی** (سبک، قابل‌حمل، بدون DLL میزبان).
+- **سرعت:** مسیر داغ روی JIT؛ مفسر فقط برای دستورهای نادر/پشتیبانی‌نشده.
+- **صداقت:** هر قابلیت = تست + عدد. هیچ «پشتیبانی کامل» بی‌سنجش.
+- **الگوگیری نه وابستگی:** معماری Wine/DXVK/FEX الگو است، پیاده‌سازی بومی می‌ماند.
+
+## مرحله‌ها
+
+### ۱) بارگذار DLL + پیوند پویا ✅ (v0.7.0)
+بارگذاری PEهای DLL، جدول export، `LoadLibraryA/W/Ex`, `GetProcAddress`,
+`FreeLibrary`, `GetModuleHandleEx`, حل وابستگی بازگشتی، relocation در base
+غیرترجیحی، فراخوانی `DllMain(PROCESS_ATTACH/DETACH)`. ماژول‌های داخلی
+(kernel32/user32/…) به thunkها نگاشت می‌شوند. **این پیش‌نیاز همهٔ مراحل بعدی است.**
+*معیار:* یک EXE که از DLL واقعی export صدا می‌زند end-to-end اجرا شود.
+**نتیجهٔ اندازه‌گیری‌شده:** جدول export در `pe.rs` (نام/ordinal/forwarder) +
+ماژول `loader.rs` (جدول ماژول‌ها، حل بازگشتی وابستگی از دیسک، relocation در
+base غیرترجیحی، `DllMain(ATTACH/DETACH)`، refcount) + thunkهای ۱۲۸–۱۳۸
+(`LoadLibraryA/W/Ex`, `GetProcAddress`, `FreeLibrary`, `GetModuleHandleA/W/Ex`,
+`GetModuleFileNameA/W`, `DisableThreadLibraryCalls`). تست integration:
+EXE ← IAT ← `mydll.dll` واقعیِ روی دیسک با relocation و DllMain؛ selftest:
+`LoadLibraryA` پویا + `GetProcAddress` → ۴۷. مجموع **۱۱۱ تست سبز**
+(۸۶ واحد + ۱۴ selftest + ۱۱ integration)؛ JIT بدون پس‌رفت: ۱۲۴۰ MIPS.
+
+### ۲) JIT ۳۲-بیتی 🔄
+گسترش dynarec به mode32 (ثبات‌های ۳۲-بیتی، پرچم‌ها، zext). بازی‌های قدیمی
+(IGI و هر exe سالِ ۲۰۰۰) ۳۲-بیتی‌اند؛ بدون این، روی مفسر ~۱۶ MIPS کنداند.
+*معیار:* ≥۵۰۰ MIPS روی کد ۳۲-بیتی؛ هم‌ارزی تفاضلی JIT↔مفسر.
+
+### ۳) SSE بسته‌ای + SSSE3/SSE4.1 ⬜
+`MULPS/ADDPS/SHUFPS/UNPCK/MOVAPS/CMPPS/PACKSS/PSLL/PSRL/PEXTRW/PINSRW/PSHUFB/
+PTEST` در مفسر و سپس JIT. رندر نرم‌افزاری و Havok به این‌ها نیاز دارند.
+*معیار:* تست‌های تفاضلی برای هر گروه؛ بدون fallback در حلقه‌های داغ.
+
+### ۴) GDI + DirectDraw + D3D7 نرم‌افزاری ⬜
+`gdi32` (BitBlt/StretchBlt/CreateDIBSection/TextOut)، `IDirectDraw7`
+(surface/flip/palette)، `IDirect3DDevice7` (DrawPrimitive/state/texture/light)
+با **رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده**. اولین پیکسلِ واقعیِ بازی.
+*معیار:* یک صحنهٔ D3D7 مثلث/بافت را روی نمایشگر رندر کند (تست تصویری).
+
+### ۵) D3D8/9 → رندرر + ترجمهٔ shader 
+`IDirect3DDevice9` (BeginScene/DrawPrimitiveUP/DrawIndexedPrimitive/
+SetTexture/SetRenderState/SetVertexShader/SetPixelShader)، ترجمهٔ SM2/SM3،
+surface/lock، swapchain. backend: نرم‌افزاری سپس Vulkan میزبان (اختیاری).
+*معیار:* اولین فریمِ یک بازیِ D3D9؛ بنچمارک FPS.
+
+### ۶) صدا ⬜
+`DirectSound`/`IDirectSoundBuffer`، `XAudio2`/`IXAudio2SourceVoice`،
+`WASAPI`/`IAudioClient` → بک‌اند صوتی میزبان (یا بافر بی‌صدا برای شروع).
+Wwise روی همین‌ها سوار است. *معیار:* پخش یک بافر PCM با زمان‌بندی درست.
+
+### ۷) ورودی ⬜
+`DirectInput8`/`IDirectInputDevice8`، `XInputGetState/SetState`،
+`RawInput`، ماوس/صفحه‌کلید/جوی‌استیک → ورودی میزبان (همان مسیر user32).
+*معیار:* یک بازی منو را با کیبورد/ماوس/گیم‌پد navigate کند.
+
+### ۸) گستردگی Win32 ⬜
+رجیستری (`RegOpenKeyEx/RegQueryValueEx`)، COM پایه (`CoInitialize/
+CoCreateInstance`)، shell (`SHGetFolderPath`)، common controls،
+user32/gdi32 کامل‌تر، memory-mapped files، heapهای متعدد.
+*معیار:* یک برنامهٔ GUI واقعی (نه بازی) بدون stub حیاتی بالا بیاید.
+
+### ۹) SEH x64 + بارگذار کامل ⬜
+SEH جدولی x64 (`.pdata`/unwind)، LDR واقعی (لیست ماژول‌ها در PEB)،
+TLS callbacks، delay-load imports، منابع PE (`.rsrc`: آیکون/منو/رشته/نسخه).
+*معیار:* یک برنامهٔ ۶۴-بیتیِ مدرن با exception و resource اجرا شود.
+
+### ۱۰) کارایی + تجربهٔ کاربری ⬜
+زمان‌بند موازی واقعی (چند ریسمان میزبان + حافظهٔ مشترک)، کش JIT مقیاس‌پذیر
+(eviction/بلوک‌های داغ)، پروفایلینگ (`simorgh profile`)، پروفایل هر برنامه،
+و UXِ «فقط `simorgh run anything.exe`». *معیار:* ≥۳۰ FPS پایدار روی یک بازیِ
+واقعیِ هدف؛ راه‌اندازی تک‌دستوری.
+
+## وابستگی‌ها
+۱ → (۲،۳،۴،۸،۹) ؛ ۴ → ۵ ؛ ۵+۶+۷ → تجربهٔ بازی ؛ ۲+۳+۱۰ → روانی.
+مرحلهٔ ۱ ✅ انجام شد (v0.7.0)؛ مرحلهٔ ۲ (JIT ۳۲-بیتی) گام بعدی است.
+
+## صداقتِ مسیر
+این یک **ماراتن** است (Wine سی سال کار کرده). اما هر مرحله یک گامِ واقعیِ
+اندازه‌گیری‌شده است و سیمرغ را از «دموی داخلی» به «اجراکنندهٔ واقعیِ برنامه‌های
+ویندوزی» نزدیک می‌کند. هدفِ نهاییِ کاربر — یک runtime واحدِ سریع و سبک —
+با همین انباشتِ تست‌شده شدنی است، نه با یک جهش.

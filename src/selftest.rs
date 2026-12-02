@@ -439,6 +439,122 @@ pub fn build_pe32(code: &[u8], msg: &[u8], imports: &[(&str, &[&str])]) -> (Vec<
     (raw, sec_rva, msg_off)
 }
 
+/// Build a minimal PE32 **DLL** with an export table, optional DllMain and
+/// HIGHLOW base relocations. `exports` are (name, code-offset) pairs; ordinals
+/// start at 1 in the given order. `entry_off` = DllMain code offset
+/// (u32::MAX = no entry). `reloc_offsets` = code offsets of absolute dwords.
+/// Preferred base defaults to 0x1000_0000; single `.text` section @0x1000.
+pub fn build_dll32(code: &[u8], exports: &[(&str, u32)], entry_off: u32,
+                   reloc_offsets: &[u32], base: u32) -> Vec<u8> {
+    let sec_rva: u32 = 0x1000;
+    let mut p = (code.len() + 3) & !3usize;
+    let ed_off = p;                       // export directory
+    let n = exports.len();
+    let eat_off = ed_off + 40;
+    let npt_off = eat_off + 4 * n;        // name pointer table
+    let ot_off = npt_off + 4 * n;         // ordinal table
+    let str_off = ot_off + 2 * n;
+    let mut blob: Vec<u8> = Vec::new();
+    let dll_name_off = str_off + blob.len();
+    blob.extend_from_slice(b"testdll.dll"); blob.push(0);
+    let mut name_offs = Vec::new();
+    for (name, _) in exports {
+        name_offs.push(str_off + blob.len());
+        blob.extend_from_slice(name.as_bytes()); blob.push(0);
+    }
+    let ed_end = str_off + blob.len();
+    let mut rp = (ed_end + 3) & !3usize;
+    let reloc_off = rp;
+    let mut reloc: Vec<u8> = Vec::new();
+    if !reloc_offsets.is_empty() {
+        let mut entries: Vec<u16> = Vec::new();
+        for &o in reloc_offsets { entries.push(0x3000 | (o as u16 & 0xFFF)); }
+        if entries.len() % 2 == 1 { entries.push(0); } // ABSOLUTE padding
+        let block_size = 8 + 2 * entries.len();
+        reloc.extend_from_slice(&sec_rva.to_le_bytes());       // page RVA
+        reloc.extend_from_slice(&(block_size as u32).to_le_bytes());
+        for e in entries { reloc.extend_from_slice(&e.to_le_bytes()); }
+    }
+    rp += reloc.len();
+    let total = rp;
+    let mut sec = vec![0u8; total];
+    sec[..code.len()].copy_from_slice(code);
+    sec[str_off..ed_end].copy_from_slice(&blob);
+    if !reloc.is_empty() { sec[reloc_off..reloc_off + reloc.len()].copy_from_slice(&reloc); }
+    // export directory (40 bytes)
+    let o = ed_off;
+    sec[o + 16..o + 20].copy_from_slice(&1u32.to_le_bytes());          // ordinal base
+    sec[o + 20..o + 24].copy_from_slice(&(n as u32).to_le_bytes());    // #functions
+    sec[o + 24..o + 28].copy_from_slice(&(n as u32).to_le_bytes());    // #names
+    sec[o + 28..o + 32].copy_from_slice(&(sec_rva + eat_off as u32).to_le_bytes());
+    sec[o + 32..o + 36].copy_from_slice(&(sec_rva + npt_off as u32).to_le_bytes());
+    sec[o + 36..o + 40].copy_from_slice(&(sec_rva + ot_off as u32).to_le_bytes());
+    for (i, (_, off)) in exports.iter().enumerate() {
+        let frva = sec_rva + off;
+        sec[eat_off + i * 4..eat_off + i * 4 + 4].copy_from_slice(&frva.to_le_bytes());
+        let np = sec_rva + name_offs[i] as u32;
+        sec[npt_off + i * 4..npt_off + i * 4 + 4].copy_from_slice(&np.to_le_bytes());
+        sec[ot_off + i * 2..ot_off + i * 2 + 2].copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let mut dos = vec![0u8; 0x80];
+    dos[0..2].copy_from_slice(b"MZ");
+    dos[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let mut coff = vec![0u8; 20];
+    coff[0..2].copy_from_slice(&0x014cu16.to_le_bytes());
+    coff[2..4].copy_from_slice(&1u16.to_le_bytes());
+    coff[16..18].copy_from_slice(&224u16.to_le_bytes());
+    coff[18..20].copy_from_slice(&0x2102u16.to_le_bytes());  // EXECUTABLE|32BIT|DLL
+    let mut opt = vec![0u8; 224];
+    opt[0..2].copy_from_slice(&0x10bu16.to_le_bytes());
+    let entry_rva = if entry_off == u32::MAX { 0 } else { sec_rva + entry_off };
+    opt[16..20].copy_from_slice(&entry_rva.to_le_bytes());
+    opt[28..32].copy_from_slice(&base.to_le_bytes());
+    opt[56..60].copy_from_slice(&(sec_rva + total as u32).to_le_bytes());
+    opt[68..70].copy_from_slice(&3u16.to_le_bytes());
+    opt[96..100].copy_from_slice(&(sec_rva + ed_off as u32).to_le_bytes());
+    opt[100..104].copy_from_slice(&((ed_end - ed_off) as u32).to_le_bytes());
+    if !reloc.is_empty() {
+        opt[96 + 40..96 + 44].copy_from_slice(&(sec_rva + reloc_off as u32).to_le_bytes());
+        opt[96 + 44..96 + 48].copy_from_slice(&(reloc.len() as u32).to_le_bytes());
+    }
+    let mut raw = dos;
+    raw.extend_from_slice(b"PE\0\0");
+    raw.extend_from_slice(&coff);
+    raw.extend_from_slice(&opt);
+    let mut sh = vec![0u8; 40];
+    sh[0..5].copy_from_slice(b".text");
+    sh[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+    sh[12..16].copy_from_slice(&sec_rva.to_le_bytes());
+    sh[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    sh[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+    sh[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    raw.extend_from_slice(&sh);
+    while raw.len() < 0x400 { raw.push(0); }
+    raw.extend_from_slice(&sec);
+    raw
+}
+
+/// x86 DLL fixture used by loader tests: `Add42(x)=x+42` @0 (stdcall),
+/// DllMain @10 writing 0xA7 (attach) / 0xD7 (detach) to [0x6000].
+pub fn dll32_fixture() -> Vec<u8> {
+    let mut code: Vec<u8> = vec![
+        0x8B, 0x44, 0x24, 0x04,             // mov eax,[esp+4]
+        0x83, 0xC0, 0x2A,                   // add eax,42
+        0xC2, 0x04, 0x00,                   // ret 4
+    ];
+    code.extend_from_slice(&[
+        0x8B, 0x44, 0x24, 0x08,             // mov eax,[esp+8] (reason)
+        0x83, 0xF8, 0x01,                   // cmp eax,DLL_PROCESS_ATTACH
+        0x75, 0x0C,                         // jne detach
+        0xC7, 0x05, 0x00, 0x60, 0x00, 0x00, 0xA7, 0x00, 0x00, 0x00, // [0x6000]=0xA7
+        0xEB, 0x0A,                         // jmp end
+        0xC7, 0x05, 0x00, 0x60, 0x00, 0x00, 0xD7, 0x00, 0x00, 0x00, // [0x6000]=0xD7
+        0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax,1
+        0xC2, 0x0C, 0x00,                   // ret 12
+    ]);
+    build_dll32(&code, &[("Add42", 0)], 10, &[], 0x1000_0000)
+}
+
 // ---- test 9: REP MOVSB copies a buffer, then WriteFile prints it ----
 fn string_rep() -> (bool, String) {
     let msg = b"REP MOVSB works!\n";
@@ -617,6 +733,46 @@ fn window_loop() -> (bool, String) {
 }
 
 /// Run every built-in self-test and return per-test results.
+// ---- test 14: dynamic DLL loading — LoadLibraryA + GetProcAddress + call ----
+fn dll_dynamic_load() -> (bool, String) {
+    // Write a real DLL to disk, then have guest code load it at runtime.
+    let dll_path = std::env::temp_dir().join(format!("simorgh-selftest-{}.dll", std::process::id()));
+    if let Err(e) = std::fs::write(&dll_path, dll32_fixture()) {
+        return (false, format!("write dll: {e}"));
+    }
+    // Wine-style Z: path maps to the host absolute path.
+    let guest_path = format!("Z:{}", dll_path.to_string_lossy());
+    let mut msg: Vec<u8> = Vec::new();
+    msg.extend_from_slice(guest_path.as_bytes()); msg.push(0);
+    let proc_off = msg.len();
+    msg.extend_from_slice(b"Add42"); msg.push(0);
+    let mut c = Vec::new();
+    let path_push = c.len() + 1; push32(&mut c, 0);          // path VA (patched)
+    call32(&mut c, win32::TH_LOADLIBRARYA, 0x40_1000);
+    c.extend_from_slice(&[0xA3, 0x00, 0x70, 0x00, 0x00]);    // hmod -> [0x7000]
+    let proc_push = c.len() + 1; push32(&mut c, 0);          // "Add42" VA (patched)
+    pushmem32(&mut c, 0x7000);
+    call32(&mut c, win32::TH_GETPROCADDRESS, 0x40_1000);
+    push32(&mut c, 5);
+    c.extend_from_slice(&[0xFF, 0xD0]);                      // call eax
+    c.push(0x50);                                            // push eax
+    call32(&mut c, win32::TH_EXITPROCESS, 0x40_1000);
+    let imports: &[(&str, &[&str])] = &[];
+    let (raw0, _, msg_off) = build_pe32(&c, &msg, imports);
+    let path_va = 0x40_0000 + 0x1000 + msg_off as u32;
+    c[path_push..path_push + 4].copy_from_slice(&path_va.to_le_bytes());
+    c[proc_push..proc_push + 4].copy_from_slice(&(path_va + proc_off as u32).to_le_bytes());
+    let (raw, _, _) = build_pe32(&c, &msg, imports);
+    let res = crate::run_pe_bytes(raw, false, 5_000_000);
+    let _ = std::fs::remove_file(&dll_path);
+    match res {
+        Ok(rep) if rep.exit_code == Some(47) =>
+            (true, "LoadLibraryA(disk) -> GetProcAddress(Add42) -> 5+42=47".into()),
+        Ok(rep) => (false, format!("exit={:?} unresolved={:?}", rep.exit_code, rep.unresolved_imports)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
 pub fn run_all() -> Vec<TestResult> {
     let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
         ("arith", arith),
@@ -632,6 +788,7 @@ pub fn run_all() -> Vec<TestResult> {
         ("pe32_stdcall", pe32_stdcall),
         ("threads_events", threads_events),
         ("window_loop", window_loop),
+        ("dll_dynamic_load", dll_dynamic_load),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();

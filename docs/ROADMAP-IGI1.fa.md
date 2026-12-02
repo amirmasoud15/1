@@ -52,7 +52,7 @@ integration با IAT واقعی این را ثابت می‌کنند).
 
 | # | شکاف | شدت | توضیح |
 |---|---|---|---|
-| ۱ | **بارگذاری DLL** | 🔴 | IGI به `d3d7.dll`/`ddraw.dll`/`dsound.dll`/`dinput.dll`/`mss32.dll`(احتمالی) وابسته است. بارگذار باید PEهای DLL را بار کند، exportها را resolve کند و relocation بزند. زیرساخت reloc آماده است. |
+| ۱ | **بارگذاری DLL** | ✅ v0.7 | `loader.rs`: PEهای DLL بار می‌شوند، exportها (نام/ordinal) resolve می‌شوند، reloc اعمال می‌شود، `DllMain` صدا زده می‌شود. تست end-to-end با DLL واقعی پاس. |
 | ۲ | **DirectDraw + Direct3D 7** | 🔴 | `DirectDrawCreateEx`/`IDirectDraw7` (surfaceها، flip، palette) و `IDirect3D7`/`IDirect3DDevice7` (DrawPrimitive، stateها، texture، light). نگاشت به گرافیک میزبان. |
 | ۳ | **گرافیک میزبان** | 🔴 | ترجمهٔ D3D7 → یک backend. گزینه‌ها: (الف) رندر نرم‌افزاری روی همان فریم‌بافرِ نمایشگر زنده (ساده‌ترین، بدون وابستگی)، (ب) OpenGL/Vulkan میزبان (سریع‌تر، نیاز به پل). برای شروع (الف) کافی است. |
 | ۴ | **DirectSound** | 🟠 | `DirectSoundCreate`/`IDirectSoundBuffer` (Play/Stop/Lock). نگاشت به بک‌اند صوتی میزبان یا stubِ بی‌صدا برای رسیدن به gameplay. |
@@ -65,9 +65,10 @@ integration با IAT واقعی این را ثابت می‌کنند).
 **فاز A — بالا آمدن (انجام شد ✅):** CPU/x87، حافظه/reloc، فایل، ریسمان،
 SEH/TEB، پنجره/پیام. *هدف:* exe crash نکند و به حلقهٔ اصلی برسد.
 
-**فاز B — بارگذار DLL:** بارگذاری DLLهای مهمان + resolve export + reloc +
-`LoadLibrary/GetProcAddress`. *هدف:* importهای IGI به DLLهای واقعی (یا
-thunkهای شبیه‌سازی‌شده) وصل شوند.
+**فاز B — بارگذار DLL (انجام شد ✅ در v0.7):** بارگذاری DLLهای مهمان +
+resolve export (نام/ordinal) + reloc + `LoadLibrary/GetProcAddress/FreeLibrary`
++ `DllMain`. importهای IGI حالا به DLLهای واقعیِ روی دیسک یا thunkهای
+شبیه‌سازی‌شده وصل می‌شوند (تست end-to-end با DLL واقعی پاس).
 
 **فاز C — اولین تصویر (D3D7 نرم‌افزاری):** پیاده‌سازی IDirectDraw7 +
 IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر نمایشگر زنده.
@@ -89,5 +90,6 @@ IDirect3DDevice7 با رندر نرم‌افزاری روی فریم‌بافر 
 - هر فاز یک آزمونِ end-to-end دارد (مثل selftestهای فعلی) تا پیشرفت
   **اندازه‌گیری‌شده** بماند، نه ادعا.
 
-**وضعیت فعلی:** زیرساختِ فاز A کامل و تست‌شده (۱۰۵ تست سبز). گام بعدیِ
-کدنویسی: **بارگذار DLL** (فاز B) — پیش‌نیازِ مستقیمِ گرافیکِ IGI.
+**وضعیت فعلی:** فاز A و B کامل و تست‌شده (۱۱۱ تست سبز، v0.7). گام
+بعدیِ کدنویسی: **JIT ۳۲-بیتی** (مرحلهٔ ۲ نقشهٔ ۱۰ مرحله‌ای) و سپس **D3D7
+نرم‌افزاری** (فاز C) — اولین تصویرِ واقعیِ IGI.

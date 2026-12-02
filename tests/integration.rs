@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 13);
+    assert_eq!(results.len(), 14);
 }
 
 /// End-to-end: a PE32 whose import table names the new thread/sync APIs
@@ -171,4 +171,89 @@ fn jit_matches_interpreter_on_hello() {
     assert_eq!(jit.exit_code, interp.exit_code);
     assert_eq!(jit.output, interp.output);
     assert_eq!(jit.output, b"Hello from Simorgh!\n");
+}
+
+// ---- Stage 1: EXE statically imports a real on-disk DLL (IAT + relocs) ----
+#[test]
+fn exe_imports_real_dll_via_iat() {
+    use simorgh::selftest::{build_dll32, build_pe32};
+    // DLL: Add42(x) @0 (10 bytes), GetBase @10 (mov eax,imm32+reloc; ret),
+    // DllMain @16 writing 0xA7 to [0x6000] on PROCESS_ATTACH.
+    let mut dcode: Vec<u8> = vec![
+        0x8B, 0x44, 0x24, 0x04, 0x83, 0xC0, 0x2A, 0xC2, 0x04, 0x00, // Add42
+        0xB8, 0x00, 0x10, 0x00, 0x10, 0xC3,                         // GetBase
+    ];
+    dcode.extend_from_slice(&[
+        0x8B, 0x44, 0x24, 0x08, 0x83, 0xF8, 0x01, 0x75, 0x0C,
+        0xC7, 0x05, 0x00, 0x60, 0x00, 0x00, 0xA7, 0x00, 0x00, 0x00,
+        0xEB, 0x0A,
+        0xC7, 0x05, 0x00, 0x60, 0x00, 0x00, 0xD7, 0x00, 0x00, 0x00,
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00,
+    ]);
+    let dll = build_dll32(&dcode, &[("Add42", 0), ("GetBase", 10)], 16, &[11], 0x1000_0000);
+    let dir = std::env::temp_dir().join(format!("simorgh-it-dll-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dll_path = dir.join("mydll.dll");
+    std::fs::write(&dll_path, dll).unwrap();
+    let guest_dll = format!("Z:{}", dll_path.to_string_lossy());
+
+    let imports: &[(&str, &[&str])] = &[
+        (&guest_dll, &["Add42", "GetBase"]),
+        ("kernel32.dll", &["GetModuleHandleA", "ExitProcess"]),
+    ];
+    let msg = b"mydll.dll\0";
+    let mut code = Vec::new();
+    let mut sites: Vec<usize> = Vec::new();
+    let mut call_iat = |code: &mut Vec<u8>, sites: &mut Vec<usize>| {
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+        sites.push(code.len() - 4);
+    };
+    let push = |code: &mut Vec<u8>, v: u32| { code.push(0x68); code.extend_from_slice(&v.to_le_bytes()); };
+    // eax = Add42(5) -> [0x7000]
+    push(&mut code, 5); call_iat(&mut code, &mut sites);
+    code.extend_from_slice(&[0xA3, 0x00, 0x70, 0x00, 0x00]);
+    // eax = GetBase() -> [0x7004]
+    call_iat(&mut code, &mut sites);
+    code.extend_from_slice(&[0xA3, 0x04, 0x70, 0x00, 0x00]);
+    // eax = GetModuleHandleA("mydll.dll") + 0x1000; must equal GetBase()
+    let name_push = code.len() + 1; push(&mut code, 0);
+    call_iat(&mut code, &mut sites);
+    code.extend_from_slice(&[0x05, 0x00, 0x10, 0x00, 0x00]);        // add eax,0x1000
+    code.extend_from_slice(&[0x3B, 0x05, 0x04, 0x70, 0x00, 0x00]);  // cmp eax,[0x7004]
+    let jne1 = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);              // jne fail
+    // DllMain(ATTACH) must have run: [0x6000] == 0xA7
+    code.extend_from_slice(&[0xA1, 0x00, 0x60, 0x00, 0x00]);        // mov eax,[0x6000]
+    code.extend_from_slice(&[0x3D, 0xA7, 0x00, 0x00, 0x00]);        // cmp eax,0xA7
+    let jne2 = code.len() + 2;
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);              // jne fail
+    code.push(0xFF); code.push(0x35);
+    code.extend_from_slice(&0x7000u32.to_le_bytes());               // push [0x7000]
+    call_iat(&mut code, &mut sites);                                // ExitProcess(47)
+    let fail_pos = 0x40_1000 + code.len() as u32;
+    push(&mut code, 99); call_iat(&mut code, &mut sites);           // fail: exit 99
+    // Patch IAT call sites + name pointer + conditional jumps.
+    let (raw0, _, msg_off) = build_pe32(&code, msg, imports);
+    let pe0 = simorgh::pe::PeFile::parse(raw0).unwrap();
+    let iat0 = pe0.image_base + pe0.imports[0].iat_rva as u64;
+    let iat1 = pe0.image_base + pe0.imports[1].iat_rva as u64;
+    let slot = |n: usize| -> u32 {
+        match n { 0 => iat0 as u32, 1 => (iat0 + 4) as u32,
+                  2 => iat1 as u32, _ => (iat1 + 4) as u32 }
+    };
+    for (n, &s) in sites.iter().enumerate() {
+        code[s..s + 4].copy_from_slice(&slot(n).to_le_bytes());
+    }
+    let name_va = 0x40_0000 + 0x1000 + msg_off as u32;
+    code[name_push..name_push + 4].copy_from_slice(&name_va.to_le_bytes());
+    for j in [jne1, jne2] {
+        let next = 0x40_1000 + j as u32 + 4;
+        code[j..j + 4].copy_from_slice(&fail_pos.wrapping_sub(next).to_le_bytes());
+    }
+    let (raw, _, _) = build_pe32(&code, msg, imports);
+    let rep = simorgh::run_pe_bytes(raw, false, 5_000_000).unwrap();
+    let _ = std::fs::remove_file(&dll_path);
+    let _ = std::fs::remove_dir(&dir);
+    assert!(rep.unresolved_imports.is_empty(), "unresolved: {:?}", rep.unresolved_imports);
+    assert_eq!(rep.exit_code, Some(47));
 }
