@@ -84,6 +84,7 @@ pub struct Cpu {
     pub display: Option<crate::display::Shared>,
     /// Open host files keyed by guest HANDLE (CreateFile/ReadFile/WriteFile).
     pub files: HashMap<u64, std::fs::File>,
+    pub finds: HashMap<u64, crate::fs::FindState>,
     /// Next file handle to hand out (starts above the std pseudo-handles).
     pub next_handle: u64,
     /// Guest command-line string pointer (GetCommandLineA).
@@ -175,7 +176,7 @@ impl Cpu {
             thunk_labels: HashMap::new(), warnings: Vec::new(),
             last_error: 0, alloc_brk: 0x2000_0000, image_base: 0,
             max_steps: 5_000_000, steps: 0, start: std::time::Instant::now(),
-            display: None, files: HashMap::new(), next_handle: 0x100, cmdline_ptr: 0, unhandled_filter: 0,
+            display: None, files: HashMap::new(), finds: HashMap::new(), next_handle: 0x100, cmdline_ptr: 0, unhandled_filter: 0,
             threads: Vec::new(), cur_thread: 0, sync_objs: HashMap::new(), crit_secs: HashMap::new(),
             tls_bitmap: 0, sched_quantum: 4, in_callback: 0,
             fs_base: 0, gs_base: 0, peb_base: 0, cur_seg: 0, redirect_rip: None,

@@ -383,3 +383,20 @@ GetDefaultAudioEndpoint` → `IMMDevice::Activate(IID_IAudioClient)` →
 (REFERENCE_TIME) دارد → ۸ اسلات dword (nargs=9 با this).
 **میکسر:** `sample_at` نمونه‌های ۸/۱۶/۲۴/۳۲-بیتی صحیح و float32 را می‌خواند
 (۲۴-بیتی sign-extend و >>8؛ float ×32767)؛ `Voice.float` برای shared-mode فلوت.
+
+### فایل‌سیستم + bound import + حمل‌پذیری (`src/fs.rs`/`src/pe.rs`) — مرحلهٔ ۱۲
+**fs.rs** شمارشِ دایرکتوری برای FindFirstFile/FindNextFile: `glob_match` یک
+تطبیق‌دهندهٔ iterative با backtracking برای `*`/`?` (بدون regex)، `*.*` را همه
+می‌گیرد؛ `enumerate` الگو را به (دایرکتوری، glob) می‌شکند، `.`/`..` را فقط در صورت
+تطابق می‌افزاید و بقیه را به‌ترتیب نام مرتب می‌کند. `FindState` یک snapshot + cursor
+است که در `cpu.finds` نگه داشته می‌شود؛ `write_find_data` ساختار ۳۱۸/۵۹۲ بایتی را
+پر می‌کند (FILETIME از `systemtime_to_ft`). thunkهای ۳۷۵–۳۹۲ در win32 به
+این ماژول و `std::fs` می‌روند (CreateDirectory/RemoveDirectory/DeleteFile/MoveFile/
+CopyFile/GetFileSizeEx/SetFilePointerEx/SetEndOfFile).
+**bound import:** pe.rs دایرکتوری ۱۱ را می‌خواند (`BoundImport {module, timestamp}`)؛
+descriptorها پیوسته‌اند و رشته‌ها بعدشان می‌آیند (OffsetModuleName نسبی به base).
+چون IAT با import معمولی bound است، binding یک passِ اعتبارسنجی است.
+**حمل‌پذیری:** مفسر روی x86/x64/ARM64 یکسان اجرا می‌شود؛ `Jit::new` استخر RWX را
+mmap می‌کند (قابل‌حمل) ولی CPUID stub و اجرای کد بومی پشت `cfg!(target_arch="x86_64")`
+است؛ روی ARM64/x86 `enabled=false` و `run_jit` به `cpu.run()` برمی‌گردد. تستِ
+هم‌ارزی مفسر/JIT این را اثبات می‌کند.

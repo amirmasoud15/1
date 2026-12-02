@@ -38,6 +38,7 @@ pub mod unwind;
 pub mod ldr;
 pub mod rsrc;
 pub mod parallel;
+pub mod fs;
 pub mod profile;
 pub mod appprofile;
 pub mod cpu;

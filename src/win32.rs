@@ -416,6 +416,25 @@ pub const TH_GETFILEVERSIONINFOA: u32 = 371;
 pub const TH_GETFILEVERSIONINFOW: u32 = 372;
 pub const TH_VERQUERYVALUEA: u32 = 373;
 pub const TH_VERQUERYVALUEW: u32 = 374;
+// Stage 12: filesystem enumeration / directory / 64-bit file APIs
+pub const TH_FINDFIRSTFILEA: u32 = 375;
+pub const TH_FINDFIRSTFILEW: u32 = 376;
+pub const TH_FINDNEXTFILEA: u32 = 377;
+pub const TH_FINDNEXTFILEW: u32 = 378;
+pub const TH_FINDCLOSE: u32 = 379;
+pub const TH_CREATEDIRECTORYA: u32 = 380;
+pub const TH_CREATEDIRECTORYW: u32 = 381;
+pub const TH_REMOVEDIRECTORYA: u32 = 382;
+pub const TH_REMOVEDIRECTORYW: u32 = 383;
+pub const TH_DELETEFILEA: u32 = 384;
+pub const TH_DELETEFILEW: u32 = 385;
+pub const TH_GETFILESIZEEX: u32 = 386;
+pub const TH_SETFILEPOINTEREX: u32 = 387;
+pub const TH_SETENDOFFILE: u32 = 388;
+pub const TH_MOVEFILEA: u32 = 389;
+pub const TH_MOVEFILEW: u32 = 390;
+pub const TH_COPYFILEA: u32 = 391;
+pub const TH_COPYFILEW: u32 = 392;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -816,6 +835,24 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_GETFILEVERSIONINFOW, "version!GetFileVersionInfoW"),
     (TH_VERQUERYVALUEA, "version!VerQueryValueA"),
     (TH_VERQUERYVALUEW, "version!VerQueryValueW"),
+    (TH_FINDFIRSTFILEA, "kernel32!FindFirstFileA"),
+    (TH_FINDFIRSTFILEW, "kernel32!FindFirstFileW"),
+    (TH_FINDNEXTFILEA, "kernel32!FindNextFileA"),
+    (TH_FINDNEXTFILEW, "kernel32!FindNextFileW"),
+    (TH_FINDCLOSE, "kernel32!FindClose"),
+    (TH_CREATEDIRECTORYA, "kernel32!CreateDirectoryA"),
+    (TH_CREATEDIRECTORYW, "kernel32!CreateDirectoryW"),
+    (TH_REMOVEDIRECTORYA, "kernel32!RemoveDirectoryA"),
+    (TH_REMOVEDIRECTORYW, "kernel32!RemoveDirectoryW"),
+    (TH_DELETEFILEA, "kernel32!DeleteFileA"),
+    (TH_DELETEFILEW, "kernel32!DeleteFileW"),
+    (TH_GETFILESIZEEX, "kernel32!GetFileSizeEx"),
+    (TH_SETFILEPOINTEREX, "kernel32!SetFilePointerEx"),
+    (TH_SETENDOFFILE, "kernel32!SetEndOfFile"),
+    (TH_MOVEFILEA, "kernel32!MoveFileA"),
+    (TH_MOVEFILEW, "kernel32!MoveFileW"),
+    (TH_COPYFILEA, "kernel32!CopyFileA"),
+    (TH_COPYFILEW, "kernel32!CopyFileW"),
 ];
 
 /// Register all built-in thunks on the CPU so direct calls work.
@@ -870,6 +907,17 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_SETFILEPOINTER => 4,
         TH_GETFILESIZE => 2,
         TH_CLOSEHANDLE => 1,
+        TH_FINDFIRSTFILEA | TH_FINDFIRSTFILEW => 2,
+        TH_FINDNEXTFILEA | TH_FINDNEXTFILEW => 2,
+        TH_FINDCLOSE => 1,
+        TH_CREATEDIRECTORYA | TH_CREATEDIRECTORYW => 2,
+        TH_REMOVEDIRECTORYA | TH_REMOVEDIRECTORYW => 1,
+        TH_DELETEFILEA | TH_DELETEFILEW => 1,
+        TH_GETFILESIZEEX => 2,
+        TH_SETFILEPOINTEREX => 5,
+        TH_SETENDOFFILE => 1,
+        TH_MOVEFILEA | TH_MOVEFILEW => 2,
+        TH_COPYFILEA | TH_COPYFILEW => 3,
         TH_FLUSHFILEBUFFERS => 1,
         TH_GETSYSTEMINFO => 1,
         TH_GETVERSIONEXA => 1,
@@ -1184,6 +1232,24 @@ pub(crate) fn builtin_id(func: &str) -> Option<u32> {
         "SetFilePointer" => TH_SETFILEPOINTER,
         "GetFileSize" => TH_GETFILESIZE,
         "CloseHandle" => TH_CLOSEHANDLE,
+        "FindFirstFileA" => TH_FINDFIRSTFILEA,
+        "FindFirstFileW" => TH_FINDFIRSTFILEW,
+        "FindNextFileA" => TH_FINDNEXTFILEA,
+        "FindNextFileW" => TH_FINDNEXTFILEW,
+        "FindClose" => TH_FINDCLOSE,
+        "CreateDirectoryA" => TH_CREATEDIRECTORYA,
+        "CreateDirectoryW" => TH_CREATEDIRECTORYW,
+        "RemoveDirectoryA" => TH_REMOVEDIRECTORYA,
+        "RemoveDirectoryW" => TH_REMOVEDIRECTORYW,
+        "DeleteFileA" => TH_DELETEFILEA,
+        "DeleteFileW" => TH_DELETEFILEW,
+        "GetFileSizeEx" => TH_GETFILESIZEEX,
+        "SetFilePointerEx" => TH_SETFILEPOINTEREX,
+        "SetEndOfFile" => TH_SETENDOFFILE,
+        "MoveFileA" => TH_MOVEFILEA,
+        "MoveFileW" => TH_MOVEFILEW,
+        "CopyFileA" => TH_COPYFILEA,
+        "CopyFileW" => TH_COPYFILEW,
         "FlushFileBuffers" => TH_FLUSHFILEBUFFERS,
         "GetSystemInfo" => TH_GETSYSTEMINFO,
         "GetVersionExA" => TH_GETVERSIONEXA,
@@ -1468,6 +1534,20 @@ fn env_strings(cpu: &mut Cpu, wide: bool) -> u64 {
         cpu.mem.write(p, &bytes);
         p
     }
+}
+
+/// Fill a WIN32_FIND_DATAA/W structure from a find entry.
+fn write_find_data(cpu: &mut Cpu, e: &crate::fs::FindEntry, buf: u64, wide: bool) {
+    if buf == 0 { return; }
+    let total = if wide { 592usize } else { 318 };
+    cpu.mem.write(buf, &vec![0u8; total]);
+    cpu.mem.w32(buf, e.attrs);
+    cpu.mem.w64(buf + 4, e.ft);
+    cpu.mem.w64(buf + 12, e.ft);
+    cpu.mem.w64(buf + 20, e.ft);
+    cpu.mem.w32(buf + 28, (e.size >> 32) as u32);
+    cpu.mem.w32(buf + 32, e.size as u32);
+    write_str(cpu, buf + 44, &e.name, wide);
 }
 
 fn file_attrs(path: &str) -> u32 {
@@ -2033,7 +2113,103 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
                 }
             } else { u64::MAX }
         }
-        TH_CLOSEHANDLE => { let h = arg(cpu, 0); cpu.files.remove(&h); 1 }
+        TH_CLOSEHANDLE => { let h = arg(cpu, 0); cpu.files.remove(&h); cpu.finds.remove(&h); 1 }
+        TH_FINDFIRSTFILEA | TH_FINDFIRSTFILEW => {
+            let wide = id == TH_FINDFIRSTFILEW;
+            let pattern = read_guest_str(cpu, arg(cpu, 0), wide);
+            let out = arg(cpu, 1);
+            let host = map_guest_path(&pattern);
+            let entries = crate::fs::enumerate(&host);
+            if entries.is_empty() { cpu.last_error = 2; return u64::MAX; }
+            let h = cpu.next_handle; cpu.next_handle += 1;
+            write_find_data(cpu, &entries[0], out, wide);
+            cpu.finds.insert(h, crate::fs::FindState { entries, idx: 1 });
+            cpu.last_error = 0;
+            h
+        }
+        TH_FINDNEXTFILEA | TH_FINDNEXTFILEW => {
+            let wide = id == TH_FINDNEXTFILEW;
+            let h = arg(cpu, 0); let out = arg(cpu, 1);
+            let next = cpu.finds.get_mut(&h).and_then(|st| {
+                if st.idx < st.entries.len() { let e = st.entries[st.idx].clone(); st.idx += 1; Some(e) } else { None }
+            });
+            match next {
+                Some(e) => { write_find_data(cpu, &e, out, wide); 1 }
+                None => { cpu.last_error = 18; 0 } // ERROR_NO_MORE_FILES
+            }
+        }
+        TH_FINDCLOSE => { let h = arg(cpu, 0); cpu.finds.remove(&h); 1 }
+        TH_CREATEDIRECTORYA | TH_CREATEDIRECTORYW => {
+            let p = read_guest_str(cpu, arg(cpu, 0), id == TH_CREATEDIRECTORYW);
+            let host = map_guest_path(&p);
+            match std::fs::create_dir(&host) {
+                Ok(_) => { cpu.last_error = 0; 1 }
+                Err(_) => { cpu.last_error = if std::path::Path::new(&host).exists() { 183 } else { 3 }; 0 }
+            }
+        }
+        TH_REMOVEDIRECTORYA | TH_REMOVEDIRECTORYW => {
+            let p = read_guest_str(cpu, arg(cpu, 0), id == TH_REMOVEDIRECTORYW);
+            let host = map_guest_path(&p);
+            match std::fs::remove_dir(&host) { Ok(_) => 1, Err(_) => { cpu.last_error = 2; 0 } }
+        }
+        TH_DELETEFILEA | TH_DELETEFILEW => {
+            let p = read_guest_str(cpu, arg(cpu, 0), id == TH_DELETEFILEW);
+            let host = map_guest_path(&p);
+            match std::fs::remove_file(&host) { Ok(_) => 1, Err(_) => { cpu.last_error = 2; 0 } }
+        }
+        TH_GETFILESIZEEX => {
+            let h = arg(cpu, 0); let out = arg(cpu, 1);
+            if let Some(f) = cpu.files.get(&h) {
+                if let Ok(m) = f.metadata() { if out != 0 { cpu.mem.w64(out, m.len()); } return 1; }
+            }
+            cpu.last_error = 6; 0
+        }
+        TH_SETFILEPOINTEREX => {
+            let h = arg(cpu, 0);
+            let (dist, out, method) = if cpu.mode == 32 {
+                let lo = arg(cpu, 1) as u32 as u64; let hi = arg(cpu, 2) as u32 as u64;
+                (((lo | (hi << 32)) as i64), arg(cpu, 3), arg(cpu, 4))
+            } else {
+                (arg(cpu, 1) as i64, arg(cpu, 2), arg(cpu, 3))
+            };
+            if let Some(f) = cpu.files.get_mut(&h) {
+                use std::io::Seek;
+                let whence = match method {
+                    1 => std::io::SeekFrom::Current(dist),
+                    2 => std::io::SeekFrom::End(dist),
+                    _ => std::io::SeekFrom::Start(dist.max(0) as u64),
+                };
+                if let Ok(pos) = f.seek(whence) { if out != 0 { cpu.mem.w64(out, pos); } return 1; }
+            }
+            cpu.last_error = 6; 0
+        }
+        TH_SETENDOFFILE => {
+            let h = arg(cpu, 0);
+            if let Some(f) = cpu.files.get_mut(&h) {
+                use std::io::Seek;
+                if let Ok(pos) = f.stream_position() { if f.set_len(pos).is_ok() { return 1; } }
+            }
+            cpu.last_error = 6; 0
+        }
+        TH_MOVEFILEA | TH_MOVEFILEW => {
+            let wide = id == TH_MOVEFILEW;
+            let from = read_guest_str(cpu, arg(cpu, 0), wide);
+            let to = read_guest_str(cpu, arg(cpu, 1), wide);
+            match std::fs::rename(map_guest_path(&from), map_guest_path(&to)) {
+                Ok(_) => 1, Err(_) => { cpu.last_error = 2; 0 }
+            }
+        }
+        TH_COPYFILEA | TH_COPYFILEW => {
+            let wide = id == TH_COPYFILEW;
+            let from = read_guest_str(cpu, arg(cpu, 0), wide);
+            let to = read_guest_str(cpu, arg(cpu, 1), wide);
+            let fail_if_exists = arg(cpu, 2) != 0;
+            let dst = map_guest_path(&to);
+            if fail_if_exists && std::path::Path::new(&dst).exists() { cpu.last_error = 80; return 0; }
+            match std::fs::copy(map_guest_path(&from), &dst) {
+                Ok(_) => 1, Err(_) => { cpu.last_error = 2; 0 }
+            }
+        }
         TH_FLUSHFILEBUFFERS => {
             let h = arg(cpu, 0);
             if let Some(f) = cpu.files.get_mut(&h) { use std::io::Write; let _ = f.flush(); }
@@ -2848,6 +3024,82 @@ mod tests {
     fn scall(c: &mut Cpu, id: u32, args: &[u64]) -> u64 {
         for (i, &v) in args.iter().enumerate() { c.mem.w32(c.r[RSP] + 4 + i as u64 * 4, v as u32); }
         dispatch_thunk(c, id)
+    }
+
+    #[test]
+    fn filesystem_find_create_delete_copy_move() {
+        let dir = std::env::temp_dir().join(format!("simorgh_winfs_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.txt"), b"AAAA").unwrap();
+        std::fs::write(dir.join("b.txt"), b"BB").unwrap();
+        let mut c = sys_cpu();
+        // FindFirstFileA("Z:\dir\*.txt", 0x5000)
+        let pat = format!("Z:\\{}\\*.txt", dir.display());
+        c.mem.write(0x4000, pat.as_bytes()); c.mem.w8(0x4000 + pat.len() as u64, 0);
+        let h = scall(&mut c, TH_FINDFIRSTFILEA, &[0x4000, 0x5000]);
+        assert!(h != u64::MAX && h != 0);
+        let mut names = Vec::new();
+        // first entry name at 0x5000+44
+        let read_name = |c: &Cpu| -> String {
+            let mut v = Vec::new();
+            for k in 0..260u64 { let b = c.mem.load8(0x5000 + 44 + k); if b == 0 { break; } v.push(b); }
+            String::from_utf8_lossy(&v).to_string()
+        };
+        names.push(read_name(&c));
+        loop {
+            let r = scall(&mut c, TH_FINDNEXTFILEA, &[h, 0x5000]);
+            if r == 0 { assert_eq!(c.last_error, 18); break; }
+            names.push(read_name(&c));
+            if names.len() > 10 { break; }
+        }
+        assert_eq!(names, vec!["a.txt", "b.txt"]);
+        assert_eq!(scall(&mut c, TH_FINDCLOSE, &[h]), 1);
+        // CreateDirectoryA / RemoveDirectoryA
+        let sub = format!("Z:\\{}\\sub", dir.display());
+        c.mem.write(0x4200, sub.as_bytes()); c.mem.w8(0x4200 + sub.len() as u64, 0);
+        assert_eq!(scall(&mut c, TH_CREATEDIRECTORYA, &[0x4200, 0]), 1);
+        assert!(dir.join("sub").is_dir());
+        assert_eq!(scall(&mut c, TH_CREATEDIRECTORYA, &[0x4200, 0]), 0); // already exists
+        assert_eq!(c.last_error, 183);
+        assert_eq!(scall(&mut c, TH_REMOVEDIRECTORYA, &[0x4200]), 1);
+        // CopyFileA(a.txt -> c.txt), MoveFileA(c.txt -> d.txt), DeleteFileA(d.txt)
+        let src = format!("Z:\\{}\\a.txt", dir.display());
+        let dst = format!("Z:\\{}\\c.txt", dir.display());
+        let dst2 = format!("Z:\\{}\\d.txt", dir.display());
+        c.mem.write(0x4300, src.as_bytes()); c.mem.w8(0x4300 + src.len() as u64, 0);
+        c.mem.write(0x4400, dst.as_bytes()); c.mem.w8(0x4400 + dst.len() as u64, 0);
+        c.mem.write(0x4500, dst2.as_bytes()); c.mem.w8(0x4500 + dst2.len() as u64, 0);
+        assert_eq!(scall(&mut c, TH_COPYFILEA, &[0x4300, 0x4400, 0]), 1);
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"AAAA");
+        assert_eq!(scall(&mut c, TH_MOVEFILEA, &[0x4400, 0x4500]), 1);
+        assert!(!dir.join("c.txt").exists() && dir.join("d.txt").exists());
+        assert_eq!(scall(&mut c, TH_DELETEFILEA, &[0x4500]), 1);
+        assert!(!dir.join("d.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filesystem_sizeex_pointerex_endoffile() {
+        let path = temp_path("sizeex");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut c = sys_cpu();
+        let gp = format!("Z:\\{}", path.display());
+        c.mem.write(0x4000, gp.as_bytes()); c.mem.w8(0x4000 + gp.len() as u64, 0);
+        let h = scall(&mut c, TH_CREATEFILEA, &[0x4000, 0xC000_0000, 0, 0, 3, 0, 0]);
+        assert!(h != u64::MAX);
+        // GetFileSizeEx -> 10
+        assert_eq!(scall(&mut c, TH_GETFILESIZEEX, &[h, 0x5000]), 1);
+        assert_eq!(c.mem.r64(0x5000), 10);
+        // SetFilePointerEx(h, dist=4 (lo,hi), &newpos, FILE_BEGIN=0) -> 4
+        assert_eq!(scall(&mut c, TH_SETFILEPOINTEREX, &[h, 4, 0, 0x5100, 0]), 1);
+        assert_eq!(c.mem.r64(0x5100), 4);
+        // SetEndOfFile truncates to current position (4)
+        assert_eq!(scall(&mut c, TH_SETENDOFFILE, &[h]), 1);
+        assert_eq!(scall(&mut c, TH_GETFILESIZEEX, &[h, 0x5000]), 1);
+        assert_eq!(c.mem.r64(0x5000), 4);
+        scall(&mut c, TH_CLOSEHANDLE, &[h]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

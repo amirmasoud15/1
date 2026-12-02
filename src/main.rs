@@ -244,16 +244,21 @@ fn cmd_doctor() -> ExitCode {
     println!("Simorgh {VERSION} — host readiness report");
     println!("  host OS:        {}", std::env::consts::OS);
     println!("  host arch:      {}", std::env::consts::ARCH);
-    println!("  guest support:  x64 + x86 interpreter (runs on any host arch, incl. ARM64)");
+    let jit_host = cfg!(target_arch = "x86_64");
+    println!("  execution:      {}", if jit_host { "block JIT (x86-64 host) + portable interpreter" }
+        else { "portable interpreter (JIT accelerates x86-64 hosts only)" });
+    println!("  guest support:  x64 + x86 guests on Linux x86 / x64 / ARM64 hosts");
+    println!("  portability:    identical interpreter semantics on every host arch (--no-jit)");
     println!("  dependencies:   none (std-only Rust, no Wine/Proton/external translator)");
     if let Ok(v) = std::fs::read_to_string("/proc/version") {
         println!("  kernel:         {}", v.trim());
     }
     println!("  host cores:     {} (rasterizer workers; SIMORGH_THREADS overrides)", simorgh::parallel::workers());
-    println!("  Win32 thunks:   374 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version)");
+    println!("  Win32 thunks:   392 implemented (kernel32/user32/gdi32/advapi32/ole32/shell32/ntdll/version)");
     println!("  subsystems:     GDI · DirectDraw/D3D7 · D3D9 (software) · DirectSound/XAudio2/winmm/WASAPI");
     println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH");
-    println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay-import · .rsrc resources");
+    println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay/bound-import · .rsrc resources");
+    println!("  filesystem:     CreateFile/read/write · FindFirst/Next · dirs · 64-bit size/pointer");
     println!("  acceleration:   block JIT (x64+x86+SSE) with hot-block cache eviction");
     println!("  parallelism:    host-worker framebuffer conversion (std::thread::scope)");
     println!();

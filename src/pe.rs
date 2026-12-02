@@ -64,6 +64,15 @@ pub struct DelayImport {
     pub hmod_rva: u32,
 }
 
+/// Bound import (directory 11): pre-bound module reference (stage 12). The IAT
+/// is already filled by normal import resolution, so binding is a validation
+/// pass; we expose the descriptors for diagnostics and loader completeness.
+#[derive(Debug, Clone)]
+pub struct BoundImport {
+    pub module: String,
+    pub timestamp: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Export {
     /// Empty for ordinal-only exports.
@@ -109,6 +118,8 @@ pub struct PeFile {
     pub rsrc_size: u32,
     /// Delay-load imports (stage 9).
     pub delay_imports: Vec<DelayImport>,
+    /// Bound imports (directory 11, stage 12).
+    pub bound_imports: Vec<BoundImport>,
     pub raw: Vec<u8>,
 }
 
@@ -282,6 +293,25 @@ impl PeFile {
             }
         }
 
+        // bound imports (directory 11)
+        let bound_rva = rd32(&raw, dd + 11 * 8);
+        let mut bound_imports = Vec::new();
+        if bound_rva != 0 {
+            if let Some(base_off) = rva_to_off(bound_rva) {
+                let mut off = base_off;
+                for _ in 0..4096 {
+                    if off + 8 > raw.len() { break; }
+                    let ts = rd32(&raw, off);
+                    let name_off = rd16(&raw, off + 4) as usize;
+                    let nrefs = rd16(&raw, off + 6) as usize;
+                    if ts == 0 && name_off == 0 && nrefs == 0 { break; }
+                    let module = read_cstr(&raw, Some(base_off + name_off));
+                    bound_imports.push(BoundImport { module, timestamp: ts });
+                    off += 8 + nrefs * 8; // skip IMAGE_BOUND_FORWARDER_REFs
+                }
+            }
+        }
+
         // imports
         let mut imports = Vec::new();
         if import_rva != 0 && import_size != 0 {
@@ -374,7 +404,7 @@ impl PeFile {
             size_of_image, sections, imports, exports, is_dll,
             reloc_rva, reloc_size, has_relocs,
             runtime_functions, tls_data_rva, tls_data_size, tls_index_rva,
-            tls_zero_fill, tls_callbacks, rsrc_rva, rsrc_size, delay_imports, raw,
+            tls_zero_fill, tls_callbacks, rsrc_rva, rsrc_size, delay_imports, bound_imports, raw,
         })
     }
 
@@ -578,6 +608,43 @@ mod tests {
         out.extend(coff);
         out.extend(opt);
         out
+    }
+
+    #[test]
+    fn bound_import_directory_parsed_and_runs() {
+        // xor ecx,ecx ; call [rip+IAT.ExitProcess] ; hlt
+        let mut code = vec![0x31, 0xC9];
+        let callpos = code.len();
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+        code.push(0xF4);
+        // msg blob: a bound import descriptor + module name + zero terminator.
+        let mut msg = Vec::new();
+        let bound_off = msg.len();
+        // Descriptors are contiguous (terminated by a zero entry); strings follow.
+        msg.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // TimeDateStamp
+        msg.extend_from_slice(&16u16.to_le_bytes());          // OffsetModuleName -> string area
+        msg.extend_from_slice(&0u16.to_le_bytes());           // NumberOfModuleForwarderRefs
+        msg.extend_from_slice(&[0u8; 8]);                     // terminator descriptor
+        msg.extend_from_slice(b"kernel32.dll\0");
+        let imports: &[(&str, &[&str])] = &[("kernel32.dll", &["ExitProcess"])];
+        let (raw0, sec_rva, msg_off) = crate::selftest::build_pe(&code, &msg, imports);
+        let pe0 = PeFile::parse(raw0).unwrap();
+        let iat = pe0.image_base + pe0.imports[0].iat_rva as u64;
+        let rip = pe0.image_base + sec_rva as u64 + callpos as u64 + 6;
+        code[callpos + 2..callpos + 6].copy_from_slice(&((iat as i64 - rip as i64) as i32 as u32).to_le_bytes());
+        let (mut raw, sec_rva, msg_off) = crate::selftest::build_pe(&code, &msg, imports);
+        // Patch data directory[11] (bound import): opt @ 0x98, dd = opt+112.
+        let dd = 0x98usize + 112;
+        let bound_rva = sec_rva + msg_off as u32 + bound_off as u32;
+        raw[dd + 88..dd + 92].copy_from_slice(&bound_rva.to_le_bytes());
+        raw[dd + 92..dd + 96].copy_from_slice(&16u32.to_le_bytes());
+        let pe = PeFile::parse(raw.clone()).unwrap();
+        assert_eq!(pe.bound_imports.len(), 1);
+        assert_eq!(pe.bound_imports[0].module, "kernel32.dll");
+        assert_eq!(pe.bound_imports[0].timestamp, 0x1234_5678);
+        // The image still loads and runs (IAT bound via the normal import dir).
+        let rep = crate::run_pe_bytes_opts(raw, false, 1_000_000, true).unwrap();
+        assert_eq!(rep.exit_code, Some(0));
     }
 
     #[test]

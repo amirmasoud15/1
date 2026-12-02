@@ -433,3 +433,29 @@ GetFileVersionInfo/VerQueryValue). thunkهای ۳۳۹–۳۷۴.
 WASAPI exclusive و pacing رویدادی به‌صورت shared-mode مدل شده‌اند؛ افکت‌های
 XAudio2 و DirectSound3D همچنان dry mix هستند. گام بعدی: Vulkan/SM2-SM3،
 C++ EH کامل، یا زمان‌بند موازی مهمان.
+
+## مرحلهٔ ۲۴ — فایل‌سیستم کامل + bound import + حمل‌پذیری سه‌معماری (v0.18) ✅
+
+### فایل‌سیستم (`src/fs.rs` + thunkهای ۳۷۵–۳۹۲)
+- `FindFirstFileA/W`/`FindNextFileA/W`/`FindClose`: شمارشِ دایرکتوری با globِ
+  case-insensitive (`*`/`?`، و `*.*` = همه)، ساختار `WIN32_FIND_DATA` (۳۱۸/۵۹۲ بایت)،
+  `.`/`..` فقط وقتی الگو مطابقت کند، مرتب‌سازی قطعی، `ERROR_NO_MORE_FILES`.
+- `CreateDirectory/RemoveDirectory/DeleteFile/MoveFile/CopyFile` (A/W).
+- `GetFileSizeEx/SetFilePointerEx/SetEndOfFile` (۶۴-بیتی؛ SetFilePointerEx در x86
+  دو dword برای فاصلهٔ i64 دارد).
+
+### bound import (pe.rs دایرکتوری ۱۱)
+- پارسِ `IMAGE_BOUND_IMPORT_DESCRIPTOR` (نام/مهر زمانی/forwarder refs)؛ IAT از قبل
+  با import معمولی bound است، پس این یک passِ اعتبارسنجی است. تست: PE با دایرکتوری
+  bound پارس می‌شود و اجرا exit 0 می‌دهد.
+
+### حمل‌پذیری x86/x64/ARM64
+- مفسر قابل‌حمل روی هر سه میزبان؛ JIT فقط x86-64 (CPUID stub و اجرا پشت
+  `cfg!(target_arch="x86_64")`). تستِ `portable_interpreter_matches_jit_on_all_demos`
+  هم‌ارزی خروجی مفسر/JIT را برای همهٔ دموها اثبات می‌کند. `doctor` معماری میزبان و
+  حالت اجرا را گزارش می‌دهد.
+
+### نتیجه
+۲۵۰ تست سبز (۲۰۷ واحد + ۲۷ integration + ۱۶ selftest). ۳۹۲ thunk.
+گام بعدی: C++ EH کامل (catch matching نوع RTTI)، JITِ AArch64 برای شتاب بومی روی
+ARM64، یا Vulkan/SM2-SM3.

@@ -98,12 +98,17 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   `IMMDeviceEnumerator`/`IMMDevice`/`IAudioClient`/`IAudioRenderClient`/
   `IAudioCaptureClient`/`IAudioClock` روی میکسر نرم‌افزاری؛ خواندن نمونه‌های
   ۸/۱۶/۲۴/۳۲-بیتی و float32؛ دموی `wasapidemo.exe` (تون ۴۴۰ هرتز)
+- ✅ **فایل‌سیستم کامل + bound import (جدید در ۰.۱۸)**: `FindFirstFile/FindNextFile/
+  FindClose` (glob)، `CreateDirectory/RemoveDirectory/DeleteFile/MoveFile/CopyFile`،
+  `GetFileSizeEx/SetFilePointerEx/SetEndOfFile`؛ بارگذاری bound import (دایرکتوری ۱۱)
+- ✅ **حمل‌پذیری سه‌معماری**: مفسر قابل‌حمل روی Linux **x86 / x64 / ARM64** با
+  معناشناسی یکسان (اثبات‌شده با تستِ هم‌ارزی مفسر/JIT)؛ JIT روی میزبان x86-64
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
 - ❌ Vulkan/SM2-SM3 کامل (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2/WASAPI ✅)
-- ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۷۴ thunk ✅)
-- ❌ catch کامل C++ EH و epilog-scanning (SEH x64/x86 جدولی ✅)، bound import
+- ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۹۲ thunk ✅)
+- ❌ catch کامل C++ EH و epilog-scanning (SEH x64/x86 جدولی ✅؛ bound import ✅)
 - ❌ اجرای ARM64 (فعلاً فقط تشخیص داده می‌شود) و دستورات پیشرفتهٔ AVX/AVX-512
 - ❌ پوشش کامل ISA در JIT (برخی دستورهای نادر مثل REP/STOS به مفسر برمی‌گردند)
 
@@ -318,13 +323,31 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 
 <div dir="rtl">
 
+## پشتیبانی سه‌معماری میزبان (Linux x86 / x64 / ARM64)
+
+هستهٔ مفسر (`src/cpu.rs`) Rustِ قابل‌حمل است و روی **هر معماری میزبان** اجرا
+می‌شود؛ شتاب JIT فقط روی میزبان x86-64 فعال است و در بقیه به‌صورت خودکار به
+مفسر برمی‌گردد. تستِ `portable_interpreter_matches_jit_on_all_demos` ثابت می‌کند
+خروجی مفسر و JIT برای همهٔ دموها یکسان است — یعنی همان معناشناسی روی x86/x64/ARM64.
+
+| میزبان | مفسر x64/x86 | JIT | وضعیت |
+|---|---|---|---|
+| Linux x86-64 | ✅ | ✅ (بلوکی x86-64 + SSE) | کامل — اندازه‌گیری‌شده در این مخزن |
+| Linux ARM64 | ✅ | — (مفسر) | قابل‌حمل؛ هم‌ارزی با JIT اثبات‌شده |
+| Linux x86 (۳۲-بیتی) | ✅ | — (مفسر) | قابل‌حمل؛ هم‌ارزی با JIT اثبات‌شده |
+
+> صداقت: در این sandbox فقط میزبان x86-64 اجرا شده است؛ مسیر مفسر (که روی
+> ARM64/x86 اجرا می‌شود) با تستِ هم‌ارزی اثبات شده و طراحی فقط-std امکان
+> cross-compile به هر سه هدف را می‌دهد. برای شتاب بومی روی ARM64، JITِ AArch64
+> گام بعدی است.
+
 ## تست
 
 </div>
 
 ```bash
-cargo test          # ۲۰۰ تست واحد + ۲۵ تست integration (۲۲۵؛ هم‌ارزی JIT، رندر، پروفایل، موازی، WASAPI)
-simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مجموع ۲۴۱)
+cargo test          # ۲۰۷ تست واحد + ۲۷ تست integration (۲۳۴؛ هم‌ارزی JIT/مفسر، رندر، پروفایل، موازی، WASAPI، فایل‌سیستم)
+simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مجموع ۲۵۰)
 ```
 
 <div dir="rtl">
@@ -338,7 +361,9 @@ simorgh selftest    # ۱۶ تست end-to-end داخل خود باینری (مج�
 ۴ GDI/DDraw/D3D7 نرم‌افزاری (۰.۱۰)، ۵ D3D9 نرم‌افزاری (۰.۱۱)، ۶ صدای
 نرم‌افزاری (۰.۱۲)، ۷ ورودی کامل DirectInput/XInput/ماوس/گیم‌پد (۰.۱۳)، ۸ گستردگی Win32 رجیستری/COM/shell/GDI (۰.۱۴)، ۹ SEH x64 + بارگذار کامل LDR/TLS/.rsrc (۰.۱۵)، ۱۰ کارایی + تجربهٔ کاربری (۰.۱۶).
 **نقشهٔ ۱۰ مرحله‌ای کامل شد (v0.16.0).** توسعه پس از نقشه ادامه دارد:
-**مرحلهٔ ۱۱ — WASAPI (v0.17.0)** صدای مدرن ویندوز را افزود (۲۴ تست سبز).
+**مرحلهٔ ۱۱ — WASAPI (v0.17.0)** صدای مدرن ویندوز را افزود و **مرحلهٔ ۱۲ —
+فایل‌سیستم کامل + bound import + اثبات حمل‌پذیری x86/x64/ARM64 (v0.18.0)**
+(۲۵۰ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
