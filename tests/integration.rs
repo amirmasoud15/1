@@ -11,7 +11,7 @@ fn all_selftests_pass() {
     for r in &results {
         assert!(r.passed, "selftest '{}' failed: {}", r.name, r.detail);
     }
-    assert_eq!(results.len(), 17);
+    assert_eq!(results.len(), 18);
 }
 
 /// End-to-end: a PE32 whose import table names the new thread/sync APIs
@@ -1094,4 +1094,42 @@ fn cxxeh_catch_object_marker_interpreter() {
     assert_eq!(cpu.exit_code, Some(0));
     assert!(unres.is_empty());
     assert_eq!(cpu.mem.r32(caught), 0x00C0_FFEE, "caught Base.value via PMD subobject + by-ref");
+}
+
+// ---------------------------------------------------------------------------
+// Stage 14: the AArch64 JIT backend, exercised portably via its mini-emulator
+// dispatcher, runs real demo PEs end-to-end through the full loader and matches
+// the interpreter. (The same emitted bytes were cross-validated on Unicorn/QEMU
+// ARM64 — see tools/a64_verify.rs + tools/a64_unicorn_check.py.)
+// ---------------------------------------------------------------------------
+fn run_a64_on_pe(raw: Vec<u8>, name: &str) -> (Option<u32>, Vec<u8>) {
+    let pe = simorgh::pe::PeFile::parse(raw).unwrap();
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = if pe.machine == 0x8664 { 64 } else { 32 };
+    win32::register_builtins(&mut cpu);
+    let entry = pe.load_into(&mut cpu.mem);
+    cpu.image_base = pe.image_base;
+    cpu.exe_path = name.into();
+    cpu.register_exe_module(name, pe.image_base, pe.size_of_image as u64, &pe);
+    win32::resolve_imports(&mut cpu, &pe);
+    cpu.mem.map(simorgh::STACK_TOP - 0x10_0000, 0x10_0000);
+    cpu.r[RSP] = simorgh::STACK_TOP;
+    cpu.rip = entry;
+    cpu.max_steps = 20_000_000;
+    cpu.init_process(pe.image_base);
+    cpu.init_tls_module(&pe, pe.image_base);
+    simorgh::jit_a64::run_a64_emu(&mut cpu).unwrap();
+    (cpu.exit_code, cpu.output.clone())
+}
+
+#[test]
+fn a64_backend_runs_demos_portably() {
+    for name in ["hello.exe", "hello32.exe"] {
+        let raw = std::fs::read(format!("examples/{name}")).unwrap_or_else(|_| panic!("missing {name}"));
+        let interp = simorgh::run_pe_named(raw.clone(), name, false, 20_000_000, false).unwrap();
+        let (a64_exit, a64_out) = run_a64_on_pe(raw, name);
+        assert_eq!(a64_exit, interp.exit_code, "{name}: a64 exit {:?} != interp {:?}", a64_exit, interp.exit_code);
+        assert_eq!(a64_exit, Some(0), "{name}: a64 exit {:?}", a64_exit);
+        assert_eq!(a64_out, interp.output, "{name}: output differs", );
+    }
 }

@@ -31,22 +31,22 @@ use crate::memory::GuestMemory;
 use crate::win32;
 
 // ---- JitCtx layout (offsets used by generated code) ----
-const CTX_FLAGS: i32 = 128;
-const CTX_RIP: i32 = 136;
-const CTX_STEPS: i32 = 144;
-const CTX_OPAQUE: i32 = 152;
-const CTX_LOAD8: i32 = 160;
-const CTX_LOAD16: i32 = 168;
-const CTX_LOAD32: i32 = 176;
-const CTX_LOAD64: i32 = 184;
-const CTX_STORE8: i32 = 192;
-const CTX_STORE16: i32 = 200;
-const CTX_STORE32: i32 = 208;
-const CTX_STORE64: i32 = 216;
-const CTX_BUDGET: i32 = 224;
-const CTX_LOAD128: i32 = 232;
-const CTX_STORE128: i32 = 240;
-const CTX_XMM: i32 = 256;
+pub(crate) const CTX_FLAGS: i32 = 128;
+pub(crate) const CTX_RIP: i32 = 136;
+pub(crate) const CTX_STEPS: i32 = 144;
+pub(crate) const CTX_OPAQUE: i32 = 152;
+pub(crate) const CTX_LOAD8: i32 = 160;
+pub(crate) const CTX_LOAD16: i32 = 168;
+pub(crate) const CTX_LOAD32: i32 = 176;
+pub(crate) const CTX_LOAD64: i32 = 184;
+pub(crate) const CTX_STORE8: i32 = 192;
+pub(crate) const CTX_STORE16: i32 = 200;
+pub(crate) const CTX_STORE32: i32 = 208;
+pub(crate) const CTX_STORE64: i32 = 216;
+pub(crate) const CTX_BUDGET: i32 = 224;
+pub(crate) const CTX_LOAD128: i32 = 232;
+pub(crate) const CTX_STORE128: i32 = 240;
+pub(crate) const CTX_XMM: i32 = 256;
 
 #[repr(C)]
 pub struct JitCtx {
@@ -82,7 +82,7 @@ extern "C" fn h_load128(o: *mut u8, a: u64, dst: *mut u8) { unsafe { std::ptr::w
 extern "C" fn h_store128(o: *mut u8, a: u64, src: *const u8) { unsafe { (*(o as *mut GuestMemory)).store128(a, std::ptr::read_unaligned(src as *const u128)); } }
 
 impl JitCtx {
-    fn new(mem: &mut GuestMemory) -> JitCtx {
+    pub fn new(mem: &mut GuestMemory) -> JitCtx {
         JitCtx {
             r: [0; 16], flags: 0x2, rip: 0, steps: 0,
             opaque: mem as *mut GuestMemory as *mut u8,
@@ -98,6 +98,9 @@ extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
 }
+// ARM64 requires an explicit instruction-cache flush after writing JIT code.
+#[cfg(target_arch = "aarch64")]
+extern "C" { fn __clear_cache(start: *mut u8, end: *mut u8); }
 
 struct ExecPool {
     base: *mut u8,
@@ -117,6 +120,8 @@ impl ExecPool {
         if align + code.len() > self.cap { return None; }
         let dst = unsafe { self.base.add(align) };
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len()); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { __clear_cache(dst, dst.add(code.len())); }
         self.used = align + code.len();
         Some(dst)
     }
@@ -281,20 +286,20 @@ impl Emitter {
 }
 
 #[derive(Clone)]
-enum Addr {
+pub(crate) enum Addr {
     Reg(usize),
     Mem { base: Option<usize>, index: Option<usize>, scale: u8, disp: i64, rip: Option<u64> },
 }
 
-struct Dec<'a> { cpu: &'a Cpu, rip: u64, m32: bool }
+pub(crate) struct Dec<'a> { pub(crate) cpu: &'a Cpu, pub(crate) rip: u64, pub(crate) m32: bool }
 impl<'a> Dec<'a> {
-    fn u8(&mut self) -> u8 { let v = self.cpu.mem.load8(self.rip); self.rip += 1; v }
-    fn i8(&mut self) -> i8 { self.u8() as i8 }
-    fn u16(&mut self) -> u16 { let v = self.cpu.mem.load16(self.rip); self.rip += 2; v }
-    fn u32(&mut self) -> u32 { let v = self.cpu.mem.load32(self.rip); self.rip += 4; v }
-    fn i32(&mut self) -> i32 { self.u32() as i32 }
-    fn u64(&mut self) -> u64 { let v = self.cpu.mem.load64(self.rip); self.rip += 8; v }
-    fn modrm(&mut self, rex: u8) -> (usize, Addr) {
+    pub(crate) fn u8(&mut self) -> u8 { let v = self.cpu.mem.load8(self.rip); self.rip += 1; v }
+    pub(crate) fn i8(&mut self) -> i8 { self.u8() as i8 }
+    pub(crate) fn u16(&mut self) -> u16 { let v = self.cpu.mem.load16(self.rip); self.rip += 2; v }
+    pub(crate) fn u32(&mut self) -> u32 { let v = self.cpu.mem.load32(self.rip); self.rip += 4; v }
+    pub(crate) fn i32(&mut self) -> i32 { self.u32() as i32 }
+    pub(crate) fn u64(&mut self) -> u64 { let v = self.cpu.mem.load64(self.rip); self.rip += 8; v }
+    pub(crate) fn modrm(&mut self, rex: u8) -> (usize, Addr) {
         let m = self.u8();
         let (mod_, reg, rm) = ((m >> 6) & 3, (m >> 3) & 7, m & 7);
         let reg = reg as usize + if rex & 4 != 0 { 8 } else { 0 };
@@ -1025,7 +1030,7 @@ impl Jit {
                 host.sse41 = out[0] & (1 << 19) != 0;
             }
         }
-        Jit { pool, blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64"), host, evictions: 0, max_blocks: 8192 }
+        Jit { pool, blocks: HashMap::new(), compiles: 0, hits: 0, fallbacks: 0, enabled: cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"), host, evictions: 0, max_blocks: 8192 }
     }
 
     /// Build a JIT with a custom block-cache capacity (tests / tuning).
@@ -1084,7 +1089,9 @@ impl Jit {
             self.blocks.remove(&rip);
         }
         // compile
-        let (code, n, byte_len) = match translate(cpu, rip, self.host) { Some(t) => t, None => { self.fallbacks += 1; return None; } };
+        let tr = if cfg!(target_arch = "aarch64") { crate::jit_a64::translate_a64(cpu, rip) }
+                 else { translate(cpu, rip, self.host) };
+        let (code, n, byte_len) = match tr { Some(t) => t, None => { self.fallbacks += 1; return None; } };
         if self.blocks.len() >= self.max_blocks || self.pool.used + code.len() + 64 > self.pool.cap {
             self.evict_cold();
         }

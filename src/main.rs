@@ -244,9 +244,11 @@ fn cmd_doctor() -> ExitCode {
     println!("Simorgh {VERSION} — host readiness report");
     println!("  host OS:        {}", std::env::consts::OS);
     println!("  host arch:      {}", std::env::consts::ARCH);
-    let jit_host = cfg!(target_arch = "x86_64");
-    println!("  execution:      {}", if jit_host { "block JIT (x86-64 host) + portable interpreter" }
-        else { "portable interpreter (JIT accelerates x86-64 hosts only)" });
+    let jit_x64 = cfg!(target_arch = "x86_64");
+    let jit_arm = cfg!(target_arch = "aarch64");
+    println!("  execution:      {}", if jit_x64 { "block JIT (x86-64 host) + portable interpreter" }
+        else if jit_arm { "block JIT (AArch64 host) + portable interpreter" }
+        else { "portable interpreter (JIT accelerates x86-64 / AArch64 hosts)" });
     println!("  guest support:  x64 + x86 guests on Linux x86 / x64 / ARM64 hosts");
     println!("  portability:    identical interpreter semantics on every host arch (--no-jit)");
     println!("  dependencies:   none (std-only Rust, no Wine/Proton/external translator)");
@@ -259,10 +261,10 @@ fn cmd_doctor() -> ExitCode {
     println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH · x64 C++ EH");
     println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay/bound-import · .rsrc resources");
     println!("  filesystem:     CreateFile/read/write · FindFirst/Next · dirs · 64-bit size/pointer");
-    println!("  acceleration:   block JIT (x64+x86+SSE) with hot-block cache eviction");
+    println!("  acceleration:   block JIT — x86-64 (x64/x86/SSE) + AArch64 (x64/x86 core), hot-block eviction");
     println!("  parallelism:    host-worker framebuffer conversion (std::thread::scope)");
     println!();
-    println!("  status: stages 1-13 complete (17 selftests) — run `simorgh selftest` to verify.");
+    println!("  status: stages 1-14 complete (18 selftests) — run `simorgh selftest` to verify.");
     println!("  scope:  not full Windows parity yet (Vulkan/D3D11 · .NET/CLR · C++ EH destructor replay are roadmap).");
     ExitCode::SUCCESS
 }

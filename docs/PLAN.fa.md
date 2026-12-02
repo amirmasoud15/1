@@ -226,7 +226,7 @@ MRUSTC_TARGET_VER=1.74 /tmp/mrustc/bin/mrustc tools/bench_jit.rs -o /tmp/bench \
 
 ## محدودیت‌های شناخته‌شده (نقشهٔ راه آینده)
 
-- JIT فقط روی میزبان x86-64 فعال است؛ روی ARM64 به مفسر قابل‌حمل برمی‌گردد.
+- JIT روی میزبان x86-64 و AArch64 فعال است (AArch64 از ۰.۲۰)؛ روی سایر میزبان‌ها به مفسر قابل‌حمل برمی‌گردد.
 - پوشش JIT هنوز زیرمجموعه‌ای از ISA است (مثلاً REP/STOS و شیفت‌های حافظه‌ای
   به مفسر برمی‌گردند)؛ بازی نمونه طوری طراحی شده که ۰ fallback داشته باشد.
 - زیرسیستم GUI/DirectX و syscallهای NT هنوز پیاده نشده‌اند.
@@ -450,7 +450,7 @@ C++ EH کامل، یا زمان‌بند موازی مهمان.
   bound پارس می‌شود و اجرا exit 0 می‌دهد.
 
 ### حمل‌پذیری x86/x64/ARM64
-- مفسر قابل‌حمل روی هر سه میزبان؛ JIT فقط x86-64 (CPUID stub و اجرا پشت
+- مفسر قابل‌حمل روی هر سه میزبان؛ JIT روی x86-64 و AArch64 (CPUID stub و اجرا پشت
   `cfg!(target_arch="x86_64")`). تستِ `portable_interpreter_matches_jit_on_all_demos`
   هم‌ارزی خروجی مفسر/JIT را برای همهٔ دموها اثبات می‌کند. `doctor` معماری میزبان و
   حالت اجرا را گزارش می‌دهد.
@@ -497,5 +497,48 @@ ARM64، یا Vulkan/SM2-SM3.
 ### صداقت
 حالت try فعال ردیابی نمی‌شود (همهٔ tryهای یک تابع در نظر گرفته می‌شوند) و
 بازپخش destructor/unwind-map بهترین-تلاش است؛ epilog-scanning (`UWOP_EPILOG`)
-هنوز اثری ندارد. گام بعدی: بازپخش destructor + epilog-scanning، JITِ AArch64،
-یا Vulkan/D3D11.
+هنوز اثری ندارد. گام بعدی: بازپخش destructor + epilog-scanning، یا Vulkan/D3D11.
+
+## مرحلهٔ ۲۶ — JIT بومیِ AArch64: شتابِ میزبانِ ARM64 (v۰.۲۰) ✅
+
+### هدف
+تا پیش از این، میزبان‌های ARM64 فقط مفسرِ قابل‌حمل (~۱۶ MIPS) داشتند و مسیرِ
+dynarec (~۱۲۲۰ MIPS) مختصِ x86-64 بود. این مرحله همان مسیرِ JIT بلوکی را برای
+میزبانِ **AArch64** می‌آورد تا بازی‌های x64/x86 روی Linuxِ ARM64 هم شتاب بگیرند.
+
+### backend (`src/jit_a64.rs`)
+- یک encoderِ کاملِ AArch64 (MOVZ/MOVK، ADD/SUB imm و shifted، logical، LDR/STR،
+  UBFM/SBFM برای شیفت و sign/zero-extend، MUL، CSEL/CSET، STP/LDP، TBZ/CBZ/B.cond/B،
+  BLR/RET) و یک translatorِ بلوکی که هستهٔ x64/x86 را به ARM64 برمی‌گرداند.
+- ثبات‌های میزبان: x19=ctx، A/B/R/FL برای عملوندها و پرچم‌های materialize‌شدهٔ x86.
+  پرچم‌ها (ZF/SF/PF/CF/OF) از نتیجه و عملوندها بازسازی می‌شوند؛ INC/DEC، CF را حفظ
+  می‌کنند و ADC/SBB به مفسر برمی‌گردند. حلقهٔ خود-زنجیر (self-chaining) با شمارشِ
+  گام و budget مثلِ backendِ x64 کار می‌کند.
+- پوشش: MOV/ALU/TEST/INC/DEC/NEG/NOT/LEA/PUSH/POP/CALL/RET/JMP/Jcc/SETcc/CMOVcc/
+  MOVZX/MOVSX (رجیستر و حافظهٔ ساده). SSE/x87/شیفت‌های متغیر/رشته‌ها → مفسر.
+
+### اثباتِ دوگانه (بدون سخت‌افزارِ ARM64 در sandbox)
+- **مفسرِ کوچکِ AArch64** (`src/a64emu.rs`): همان بایت‌های خروجی را روی هر میزبانی
+  اجرا می‌کند؛ ۱۰ تستِ هم‌ارزیِ تفاضلی با مفسرِ x86 (ALU، پرچم، حلقه، setcc/cmovcc،
+  push/pop/call/ret، حافظه، movzx/movsx، adc/sbb) همگی سبز.
+- **Unicorn (مدل CPUِ QEMU)**: ابزارِ `tools/a64_verify.rs` بلوک‌ها + ctx اولیه/نهایی
+  را dump می‌کند و `tools/a64_unicorn_check.py` همان بایت‌ها را روی ARM64ِ واقعیِ
+  QEMU اجرا می‌کند: **۸/۸ بلوک بایت-به-بایت یکسان** (شامل حلقهٔ خود-زنجیرِ sum ۱..۱۰).
+  این یعنی encodings و معناشناسیِ پرچم‌ها ARM64ِ genuine هستند، نه فقط یک مفسرِ خودساخته.
+
+### سیم‌کشیِ میزبان
+- `Jit::new` روی `aarch64` هم `enabled=true` می‌شود؛ `translate` بر اساسِ معماریِ
+  میزبان به `translate_a64` می‌رود؛ `ExecPool` پس از نوشتنِ کد، icache را با
+  `__clear_cache` فلاش می‌کند (لازمهٔ ARM64). دیسپچرِ بومی از همان thunkِ فراخوانیِ
+  بلوک استفاده می‌کند (AAPCS64: x0=ctx).
+
+### نتیجه
+- **۲۷۲ تست سبز** (۲۲۴ واحد + ۳۰ integration + ۱۸ selftest). ۳۹۳ thunk.
+- selftest هجدهم `a64_jit` + ۱۰ تست واحد backend + ۱ تست integration (دموهای واقعی
+  از مسیرِ loader با backendِ AArch64) + اثباتِ Unicorn ۸/۸.
+
+### صداقت
+در این sandbox فقط میزبانِ x86-64 اجرا شده؛ صحتِ ARM64 با مفسرِ AArch64 و Unicorn/QEMU
+اثبات شد ولی **اجرای بومی روی سخت‌افزارِ ARM64ِ واقعی و بنچمارکِ MIPS هنوز اندازه‌گیری
+نشده** است. پوششِ backend فعلاً هستهٔ x64/x86 است؛ SSE/x87/شیفت‌ها به مفسر برمی‌گردند.
+گام بعدی: گسترشِ پوششِ AArch64 (SSE/شیفت)، بنچمارکِ بومی روی ARM64، یا Vulkan/D3D11.

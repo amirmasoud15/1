@@ -51,6 +51,8 @@ pub mod seh;
 pub mod window;
 pub mod selftest;
 pub mod jit;
+pub mod jit_a64;
+pub mod a64emu;
 pub mod display;
 
 pub use error::{Error, Result};

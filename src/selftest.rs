@@ -1533,6 +1533,20 @@ fn cxxeh() -> (bool, String) {
     }
 }
 
+// Stage-14: the AArch64 JIT backend (run via its portable mini-emulator on any
+// host) must match the x86 interpreter. The same emitted bytes were verified on
+// Unicorn/QEMU ARM64 (tools/a64_verify.rs + tools/a64_unicorn_check.py).
+fn a64_jit() -> (bool, String) {
+    let code: &[u8] = &[0xB9,10,0,0,0, 0x31,0xC0, 0x01,0xC8, 0xFF,0xC9, 0x75,0xFA, 0xF4];
+    let mk = || { let mut c = Cpu::new(GuestMemory::new()); c.mem.write(0x1000, code); c.rip = 0x1000; c.r[RSP] = 0x80000; c };
+    let mut a = mk(); let mut b = mk();
+    if let Err(e) = a.run() { return (false, format!("interp: {}", e)); }
+    if let Err(e) = crate::jit_a64::run_a64_emu(&mut b) { return (false, format!("a64: {}", e)); }
+    let ok = a.r == b.r && (a.flags & 0xCD5) == (b.flags & 0xCD5) && b.r[0] == 55;
+    if ok { (true, "AArch64 JIT backend (portable): sum 1..10 = 55, flags match x86 interpreter".into()) }
+    else { (false, format!("a64 rax={} interp rax={} flags a={:#x} i={:#x}", b.r[0], a.r[0], b.flags & 0xCD5, a.flags & 0xCD5)) }
+}
+
 pub fn run_all() -> Vec<TestResult> {
     let tests: Vec<(&'static str, fn() -> (bool, String))> = vec![
         ("arith", arith),
@@ -1552,6 +1566,7 @@ pub fn run_all() -> Vec<TestResult> {
         ("seh_rsrc", seh_rsrc),
         ("wasapi", wasapi),
         ("cxxeh", cxxeh),
+        ("a64_jit", a64_jit),
     ];
     tests.into_iter().map(|(name, f)| {
         let (passed, detail) = f();
@@ -1582,5 +1597,12 @@ mod tests {
         let (ok, detail) = super::cxxeh();
         if !ok { eprintln!("CXXEH_DETAIL: {}", detail); }
         assert!(ok, "cxxeh selftest failed");
+    }
+
+    #[test]
+    fn a64_jit_acceptance() {
+        let (ok, detail) = super::a64_jit();
+        if !ok { eprintln!("A64_DETAIL: {}", detail); }
+        assert!(ok, "a64_jit selftest failed");
     }
 }

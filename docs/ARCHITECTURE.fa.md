@@ -249,7 +249,7 @@ artifact `examples/dsounddemo.wav` و تصویر `examples/dsounddemo_frame.png`
 ۱. گسترش سطح Win32 (فایل/حافظه/رجیستری/پردازش) به‌صورت بومی.
 ۲. گسترش پوشش JIT (REP/STOS، شیفت حافظه‌ای) برای fallback صفر — SSE بسته‌ای ✅ در v0.9.
 ۲.۵. لایهٔ گرافیک: GDI/DDraw/D3D7 نرم‌افزاری ✅ در v0.10؛ گام بعد D3D8/9 (مرحلهٔ ۵).
-۳. اجرای ARM64 روی میزبان ARM64 (مفسر قابل‌حمل + JIT بومی) و AVX/AVX-512.
+۳. شتابِ ARM64 روی میزبان ARM64 ✅ در v0.20 (JIT بومیِ AArch64)؛ گام بعد اجرای مهمانِ ARM64 و AVX/AVX-512.
 ۴. لایهٔ گرافیکیِ کامل: نگاشت DXGI/Direct3D به Vulkan میزبان.
 ۵. سطح کامل NT syscall و سازگاری با برنامه‌های پیچیده.
 
@@ -397,9 +397,11 @@ CopyFile/GetFileSizeEx/SetFilePointerEx/SetEndOfFile).
 descriptorها پیوسته‌اند و رشته‌ها بعدشان می‌آیند (OffsetModuleName نسبی به base).
 چون IAT با import معمولی bound است، binding یک passِ اعتبارسنجی است.
 **حمل‌پذیری:** مفسر روی x86/x64/ARM64 یکسان اجرا می‌شود؛ `Jit::new` استخر RWX را
-mmap می‌کند (قابل‌حمل) ولی CPUID stub و اجرای کد بومی پشت `cfg!(target_arch="x86_64")`
-است؛ روی ARM64/x86 `enabled=false` و `run_jit` به `cpu.run()` برمی‌گردد. تستِ
-هم‌ارزی مفسر/JIT این را اثبات می‌کند.
+mmap می‌کند (قابل‌حمل). اجرای کد بومی روی x86-64 (`cfg!(target_arch="x86_64")`) و
+AArch64 (`cfg!(target_arch="aarch64")`، از v0.20) فعال است؛ روی x86 (۳۲-بیتی)
+`enabled=false` و `run_jit` به `cpu.run()` برمی‌گردد. روی ARM64، `ExecPool` پس از
+نوشتنِ کد icache را با `__clear_cache` فلاش می‌کند. تستِ هم‌ارزی مفسر/JIT و اثباتِ
+Unicorn/QEMU این را تأیید می‌کنند.
 
 ### C++ EH (`src/cxxeh.rs` + `src/unwind.rs`) — مرحلهٔ ۱۳
 **cxxeh.rs** موتورِ تطبیق catch است. پرتاب C++ کد `۰xE۰۶D۷۳۶۳` دارد؛
@@ -423,3 +425,26 @@ pType RVA@۴، PMD mdisp@۸، size@۲۰، copyctor RVA@۲۴) می‌رسد. نا
 قرار می‌گیرد و `RIP=base+handler_rva`، `RSP=establisher` تنظیم می‌شود. thunkهای
 ۳۴۹/۳۵۰ فقط برای resolve import هستند. صداقت: try-state فعال ردیابی نمی‌شود و
 بازپخش destructor/unwind-map و epilog-scanning هنوز کامل نیست.
+
+
+### JIT بومیِ AArch64 (`src/jit_a64.rs` + `src/a64emu.rs`) — مرحلهٔ ۱۴ (v0.20)
+**هدف:** آوردنِ مسیرِ dynarec به میزبانِ ARM64 تا مهمانِ x64/x86 روی Linuxِ ARM64
+هم شتاب بگیرد (پیش از این فقط مفسرِ ~۱۶ MIPS داشت).
+**encoder:** یک emitterِ کاملِ AArch64 — MOVZ/MOVK (imm۶۴)، ADD/SUB imm و shifted،
+logical (AND/ORR/EOR/BIC/MVN)، LDR/STR unsigned-offset، UBFM/SBFM (LSL/LSR/ASR و
+sign/zero-extend)، MUL/MADD/MSUB، CSEL/CSET/CSINC، STP/LDP pre/post/offset،
+TBZ/TBNZ/CBZ/CBNZ/B.cond/B/BL/BLR/RET، و prologue/epilogue با `stp x19,x30`.
+**translator:** هستهٔ x64/x86 (MOV/ALU/TEST/INC/DEC/NEG/NOT/LEA/PUSH/POP/CALL/RET/
+JMP/Jcc/SETcc/CMOVcc/MOVZX/MOVSX، رجیستر و حافظهٔ ساده) به ARM64. ثبات‌های میزبان:
+x19=ctx، A=x9، B=x10، R=x11، FL=x12 (پرچم‌های materialize‌شدهٔ x86)، T0/T1/T2 scratch.
+پرچم‌ها از نتیجه و عملوندها بازسازی می‌شوند: ZF/SF/PF از R، CF با `cmp`+`cset`،
+OF از `(a^b)&(a^r)`؛ ماسکِ ادغام ۰x۸C۵ (۰x۸C۴ برای INC/DEC که CF را حفظ می‌کنند).
+حلقهٔ خود-زنجیر با شمارشِ گام و budget مثلِ backendِ x64. SSE/x87/شیفتِ متغیر/رشته‌ها
+به مفسر برمی‌گردند (fallback).
+**اثباتِ دوگانه:** (۱) مفسرِ کوچکِ AArch64 (`a64emu.rs`) همان بایت‌ها را روی هر میزبانی
+اجرا می‌کند و ۱۰ تستِ هم‌ارزیِ تفاضلی با مفسرِ x86 سبز است؛ (۲) `tools/a64_verify.rs`
+بلوک‌ها + ctx را dump و `tools/a64_unicorn_check.py` همان بایت‌ها را روی **Unicorn
+(مدل CPUِ QEMU)** اجرا می‌کند — **۸/۸ بلوک بایت-به-بایت یکسان** شامل حلقهٔ خود-زنجیر.
+این یعنی encodings و معناشناسیِ پرچم‌ها ARM64ِ genuine هستند.
+**صداقت:** در sandbox فقط x86-64 اجرا شده؛ صحتِ ARM64 با a64emu + Unicorn/QEMU اثبات
+شد ولی اجرای بومی روی سخت‌افزارِ ARM64ِ واقعی و بنچمارکِ MIPS هنوز اندازه‌گیری نشده.
