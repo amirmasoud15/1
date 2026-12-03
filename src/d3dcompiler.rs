@@ -26,7 +26,11 @@ fn ca(cpu: &Cpu, n: usize) -> u64 { crate::win32::arg(cpu, (n + 1) as u64) }
 fn pa(cpu: &Cpu, n: usize) -> u64 { crate::win32::arg(cpu, n as u64) }
 
 /// ID3D10Blob / ID3DBlob: GetBufferPointer, GetBufferSize on top of IUnknown.
-const BLOB_BASE: u32 = 8600;
+/// Blob COM thunks live *above* the whole D3D11 COM range. They used to sit at
+/// 8600, which is inside `COM11_BASE .. COM11_BASE + K_COUNT*COM11_STRIDE`, so
+/// `win32::dispatch_thunk` matched the D3D11 arm first and every ID3D11Blob call
+/// was routed to a texture method. Keep this above the D3D11 range.
+const BLOB_BASE: u32 = 11400;
 const BLOB_VTABLE: [u32; 5] = [0, 1, 2, 3, 4];
 
 fn make_blob(cpu: &mut Cpu, data: &[u8]) -> u64 {

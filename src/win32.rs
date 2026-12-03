@@ -1241,7 +1241,9 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
         id if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 => crate::dxgi::comx_nargs(id),
-        id if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 => crate::d3d11::com11_nargs(id),
+        id if id >= crate::d3d11::COM11_BASE
+            && id < crate::d3d11::COM11_BASE + crate::d3d11::K_COUNT * crate::d3d11::COM11_STRIDE =>
+            crate::d3d11::com11_nargs(id),
         id if id >= crate::d3dcompiler::BLOB_RANGE.0 && id < crate::d3dcompiler::BLOB_RANGE.1 =>
             crate::d3dcompiler::blob_nargs(id),
         _ => 0,
@@ -1257,7 +1259,8 @@ pub fn thunk_name(id: u32) -> String {
     if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 {
         return format!("dxgi!com{}", id - crate::dxgi::COMX_BASE);
     }
-    if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 {
+    if id >= crate::d3d11::COM11_BASE
+        && id < crate::d3d11::COM11_BASE + crate::d3d11::K_COUNT * crate::d3d11::COM11_STRIDE {
         return format!("d3d11!com{}", id - crate::d3d11::COM11_BASE);
     }
     for &(tid, name) in BUILTINS {
@@ -2928,7 +2931,9 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),
         id if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 => crate::dxgi::dispatch_comx(cpu, id),
-        id if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 => crate::d3d11::dispatch_com11(cpu, id),
+        id if id >= crate::d3d11::COM11_BASE
+            && id < crate::d3d11::COM11_BASE + crate::d3d11::K_COUNT * crate::d3d11::COM11_STRIDE =>
+            crate::d3d11::dispatch_com11(cpu, id),
         id if id >= crate::d3dcompiler::BLOB_RANGE.0 && id < crate::d3dcompiler::BLOB_RANGE.1 =>
             crate::d3dcompiler::dispatch_blob(cpu, id),
         _ => {

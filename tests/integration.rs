@@ -1624,3 +1624,286 @@ fn vulkan_instance_to_present_through_abi() {
     let p = call(&mut cpu, "vkGetDeviceProcAddr", &[dev, name]);
     assert!(p >= win32::THUNK_BASE, "proc addr must be a thunk");
 }
+
+// ---------------------------------------------------------------------------
+// stage 18: compute shaders + unordered-access views
+// ---------------------------------------------------------------------------
+
+/// D3D11 compute end-to-end through the COM ABI: CreateBuffer(structured) →
+/// CreateUnorderedAccessView → CreateComputeShader(DXBC) → CSSetShader →
+/// CSSetUnorderedAccessViews → Dispatch, then verify the buffer contents.
+#[test]
+fn d3d11_compute_dispatch_through_com() {
+    use simorgh::cpu::{RCX, RDX};
+    use simorgh::d3d11::{COM11_BASE, COM11_STRIDE, K_DEV, K_CTX};
+    const R8: usize = 8; const R9: usize = 9;
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x40_000);
+    cpu.mem.map(simorgh::STACK_TOP - 0x1000, 0x1000);
+    cpu.r[RSP] = simorgh::STACK_TOP - 0x100;
+    win32::register_builtins(&mut cpu);
+    let mut heap = 0x10_0000u64;
+    let mut alloc = |n: u64| -> u64 { let a = heap; heap += (n + 15) & !15; a };
+    let call = |c: &mut Cpu, id: u32, a: &[u64]| -> u64 {
+        let regs = [RCX, RDX, R8, R9];
+        for (i, &v) in a.iter().enumerate() {
+            if i < 4 { c.r[regs[i]] = v; }
+            else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+        }
+        simorgh::d3d11::dispatch_com11(c, id)
+    };
+    let dev = simorgh::d3d11::create_device11(&mut cpu, 0, 0xB000);
+    let ctx = cpu.gfx.devices11.get(&dev).unwrap().ctx;
+    let dev_id = COM11_BASE + K_DEV * COM11_STRIDE;
+    let ctx_id = COM11_BASE + K_CTX * COM11_STRIDE;
+
+    // structured buffer, stride 16, 64 bytes
+    let desc = alloc(32);
+    cpu.mem.w32(desc, 64);
+    cpu.mem.w32(desc + 8, 0x80);   // BIND_UNORDERED_ACCESS
+    cpu.mem.w32(desc + 16, 0x40);  // MISC_BUFFER_STRUCTURED
+    cpu.mem.w32(desc + 20, 16);    // StructureByteStride
+    let buf_p = alloc(8);
+    assert_eq!(call(&mut cpu, dev_id + 3, &[dev, desc, 0, buf_p]), 0);
+    let buf = cpu.mem.r64(buf_p);
+    let uav_p = alloc(8);
+    assert_eq!(call(&mut cpu, dev_id + 8, &[dev, buf, 0, uav_p]), 0);
+    let uav = cpu.mem.r64(uav_p);
+    assert!(uav != 0);
+
+    // CS: data[gid].x = gid.x ; data[gid].y = gid.x + 100
+    let tokw = |op: u32, words: &[u32]| -> Vec<u32> {
+        let mut v = vec![op | (((words.len() + 1) as u32) << 24)];
+        v.extend_from_slice(words); v
+    };
+    let uav_m = |n: u32, mask: u32| -> Vec<u32> { vec![3 | (mask << 4) | (30 << 12), n] };
+    let vx = || -> Vec<u32> { vec![3 | (1 << 2) | (1 << 12), 0] };
+    let tw = |n: u32, mask: u32| -> Vec<u32> { vec![3 | (mask << 4), n] };
+    let ry = || -> Vec<u32> { vec![3 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10), 0] };
+    let imm4 = |x: u32| -> Vec<u32> { vec![3 | (1 << 2) | (1 << 6) | (2 << 8) | (3 << 10) | (4 << 12), x, x, x, x] };
+    let mut t = Vec::new();
+    let mut d = vec![3 | (1 << 2) | (1 << 6) | (2 << 8) | (3 << 10) | (30 << 12), 0];
+    d.push(16); d.push(0);
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED, &d));
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_DCL_THREAD_GROUP, &[4, 1, 1]));
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_DCL_TEMPS, &[1]));
+    let mut w = tw(0, 1); w.extend_from_slice(&vx());
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_MOV, &w));
+    let mut w = uav_m(0, 1); w.extend_from_slice(&vx()); w.extend_from_slice(&imm4(0)); w.extend_from_slice(&tw(0, 1));
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_STORE_STRUCTURED, &w));
+    let mut w = tw(0, 2); w.extend_from_slice(&vx()); w.extend_from_slice(&imm4(100));
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_IADD, &w));
+    let mut w = uav_m(0, 1); w.extend_from_slice(&vx()); w.extend_from_slice(&imm4(4)); w.extend_from_slice(&ry());
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_STORE_STRUCTURED, &w));
+    t.extend_from_slice(&tokw(simorgh::dxbc::OP_RET, &[]));
+    let blob = simorgh::dxbc::wrap_dxbc_cs(&t, &simorgh::dxbc::build_sig(&[("SV_DispatchThreadID", 0, 0, 0x7)]));
+    let blob_p = alloc(blob.len() as u64 + 16);
+    for (i, b) in blob.iter().enumerate() { cpu.mem.w8(blob_p + i as u64, *b); }
+    let cs_p = alloc(8);
+    assert_eq!(call(&mut cpu, dev_id + 18, &[dev, blob_p, blob.len() as u64, 0, cs_p]), 0);
+    let cs = cpu.mem.r64(cs_p);
+    assert!(cs != 0);
+
+    assert_eq!(call(&mut cpu, ctx_id + 69, &[ctx, cs, 0, 0]), 0);
+    let uavs_p = alloc(8); cpu.mem.w64(uavs_p, uav);
+    assert_eq!(call(&mut cpu, ctx_id + 68, &[ctx, 0, 1, uavs_p, 0]), 0);
+    assert_eq!(call(&mut cpu, ctx_id + 41, &[ctx, 1, 1, 1]), 0);
+
+    let addr = cpu.gfx.buffers11.get(&buf).unwrap().addr;
+    for i in 0..4u64 {
+        assert_eq!(cpu.mem.r32(addr + i * 16), i as u32);
+        assert_eq!(cpu.mem.r32(addr + i * 16 + 4), i as u32 + 100);
+    }
+    let x = cpu.gfx.ctx11.get(&ctx).unwrap();
+    assert_eq!(x.dispatches, 1);
+    assert_eq!(x.cs_runs, 4);
+}
+
+/// Append/consume counters set through CSSetUnorderedAccessViews' initial
+/// counts, read back with CopyStructureCount, and ClearUnorderedAccessViewUint.
+#[test]
+fn d3d11_uav_counter_and_clear_through_com() {
+    use simorgh::cpu::{RCX, RDX};
+    use simorgh::d3d11::{COM11_BASE, COM11_STRIDE, K_DEV, K_CTX};
+    const R8: usize = 8; const R9: usize = 9;
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x40_000);
+    cpu.mem.map(simorgh::STACK_TOP - 0x1000, 0x1000);
+    cpu.r[RSP] = simorgh::STACK_TOP - 0x100;
+    win32::register_builtins(&mut cpu);
+    let mut heap = 0x10_0000u64;
+    let mut alloc = |n: u64| -> u64 { let a = heap; heap += (n + 15) & !15; a };
+    let call = |c: &mut Cpu, id: u32, a: &[u64]| -> u64 {
+        let regs = [RCX, RDX, R8, R9];
+        for (i, &v) in a.iter().enumerate() {
+            if i < 4 { c.r[regs[i]] = v; }
+            else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+        }
+        simorgh::d3d11::dispatch_com11(c, id)
+    };
+    let dev = simorgh::d3d11::create_device11(&mut cpu, 0, 0xB000);
+    let ctx = cpu.gfx.devices11.get(&dev).unwrap().ctx;
+    let dev_id = COM11_BASE + K_DEV * COM11_STRIDE;
+    let ctx_id = COM11_BASE + K_CTX * COM11_STRIDE;
+
+    // raw + append/consume buffer
+    let desc = alloc(32);
+    cpu.mem.w32(desc, 64);
+    cpu.mem.w32(desc + 8, 0x80);
+    cpu.mem.w32(desc + 16, 0x20 | 0x40000); // ALLOW_RAW | APPEND_CONSUME
+    let buf_p = alloc(8);
+    assert_eq!(call(&mut cpu, dev_id + 3, &[dev, desc, 0, buf_p]), 0);
+    let buf = cpu.mem.r64(buf_p);
+    let uav_p = alloc(8);
+    assert_eq!(call(&mut cpu, dev_id + 8, &[dev, buf, 0, uav_p]), 0);
+    let uav = cpu.mem.r64(uav_p);
+    let counter = cpu.gfx.uavs11.get(&uav).unwrap().counter;
+    assert!(counter != 0);
+
+    // CSSetUnorderedAccessViews with an explicit initial count of 5
+    let uavs_p = alloc(8); cpu.mem.w64(uavs_p, uav);
+    let counts = alloc(4); cpu.mem.w32(counts, 5);
+    assert_eq!(call(&mut cpu, ctx_id + 68, &[ctx, 0, 1, uavs_p, counts]), 0);
+    assert_eq!(cpu.mem.r32(counter), 5);
+
+    // CopyStructureCount into a second buffer
+    let dst = simorgh::d3d11::create_buffer(&mut cpu, dev, 16, 0x80, 0, 0, 0, 0);
+    assert_eq!(call(&mut cpu, ctx_id + 49, &[ctx, dst, 0, uav]), 0);
+    let daddr = cpu.gfx.buffers11.get(&dst).unwrap().addr;
+    assert_eq!(cpu.mem.r32(daddr), 5);
+
+    // ClearUnorderedAccessViewUint fills the raw view with a repeating pattern
+    let vals = alloc(16);
+    cpu.mem.w32(vals, 11); cpu.mem.w32(vals + 4, 22);
+    cpu.mem.w32(vals + 8, 33); cpu.mem.w32(vals + 12, 44);
+    assert_eq!(call(&mut cpu, ctx_id + 51, &[ctx, uav, vals]), 0);
+    let addr = cpu.gfx.buffers11.get(&buf).unwrap().addr;
+    assert_eq!(cpu.mem.r32(addr), 11);
+    assert_eq!(cpu.mem.r32(addr + 4), 22);
+    assert_eq!(cpu.mem.r32(addr + 16), 11);
+}
+
+/// Vulkan compute through the export ABI with vkCmdDispatchIndirect: the group
+/// counts come from a guest buffer, and the shader's atomic counter must equal
+/// the total invocation count.
+#[test]
+fn vulkan_compute_dispatch_indirect_through_abi() {
+    use simorgh::cpu::{RCX, RDX};
+    use simorgh::vulkan::{VkObj, alloc_handle_pub};
+    const R8: usize = 8; const R9: usize = 9;
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x40_000);
+    cpu.mem.map(simorgh::STACK_TOP - 0x1000, 0x1000);
+    cpu.r[RSP] = simorgh::STACK_TOP - 0x100;
+    win32::register_builtins(&mut cpu);
+    let mut heap = 0x10_0000u64;
+    let mut alloc = |n: u64| -> u64 { let a = heap; heap += (n + 15) & !15; a };
+    fn call(c: &mut Cpu, name: &str, a: &[u64]) -> u64 {
+        let regs = [RCX, RDX, R8, R9];
+        for (i, &v) in a.iter().enumerate() {
+            if i < 4 { c.r[regs[i]] = v; }
+            else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+        }
+        let idx = simorgh::vulkan::index_of(name).unwrap_or(9999);
+        simorgh::vulkan::dispatch(c, idx)
+    }
+    let dev = alloc_handle_pub(&mut cpu, VkObj::Device);
+    let q = alloc_handle_pub(&mut cpu, VkObj::Queue { family: 0 });
+
+    // data[gid.x] = gid.x + 1 ; atomicAdd(data[32], 1)
+    let code = spv_module(&[
+        (simorgh::spirv::SPV_CAPABILITY, vec![1]),
+        (simorgh::spirv::SPV_MEMORYMODEL, vec![0, 1]),
+        (simorgh::spirv::SPV_ENTRYPOINT, vec![5, 1, 0x6E69616D, 15]),
+        (simorgh::spirv::SPV_EXECUTIONMODE, vec![1, 17, 4, 1, 1]),
+        (simorgh::spirv::SPV_DECORATE, vec![15, 11, simorgh::spirv::BI_GLOBAL_INVOCATION_ID]),
+        (simorgh::spirv::SPV_DECORATE, vec![16, 34, 0]),
+        (simorgh::spirv::SPV_DECORATE, vec![16, 33, 0]),
+        (simorgh::spirv::SPV_DECORATE, vec![8, 2]),
+        (simorgh::spirv::SPV_DECORATE, vec![7, 6, 4]),
+        (simorgh::spirv::SPV_MEMBERDECORATE, vec![8, 0, 35, 0]),
+        (simorgh::spirv::SPV_TYPEVOID, vec![2]),
+        (simorgh::spirv::SPV_TYPEFUNCTION, vec![3, 2]),
+        (simorgh::spirv::SPV_TYPEINT, vec![4, 32, 0]),
+        (simorgh::spirv::SPV_TYPEVECTOR, vec![5, 4, 3]),
+        (simorgh::spirv::SPV_TYPEPOINTER, vec![6, 1, 5]),
+        (simorgh::spirv::SPV_TYPERUNTIMEARRAY, vec![7, 4]),
+        (simorgh::spirv::SPV_TYPESTRUCT, vec![8, 7]),
+        (simorgh::spirv::SPV_TYPEPOINTER, vec![9, 12, 8]),
+        (simorgh::spirv::SPV_TYPEPOINTER, vec![10, 12, 4]),
+        (simorgh::spirv::SPV_CONSTANT, vec![4, 11, 0]),
+        (simorgh::spirv::SPV_CONSTANT, vec![4, 12, 1]),
+        (simorgh::spirv::SPV_CONSTANT, vec![4, 14, 32]),
+        (simorgh::spirv::SPV_VARIABLE, vec![6, 15, 1]),
+        (simorgh::spirv::SPV_VARIABLE, vec![9, 16, 12]),
+        (simorgh::spirv::SPV_FUNCTION, vec![2, 1, 0, 3]),
+        (simorgh::spirv::SPV_LABEL, vec![20]),
+        (simorgh::spirv::SPV_LOAD, vec![5, 21, 15]),
+        (simorgh::spirv::SPV_COMPOSITEEXTRACT, vec![4, 22, 21, 0]),
+        (simorgh::spirv::SPV_IADD, vec![4, 23, 22, 12]),
+        (simorgh::spirv::SPV_ACCESSCHAIN, vec![10, 24, 16, 11, 22]),
+        (simorgh::spirv::SPV_STORE, vec![24, 23]),
+        (simorgh::spirv::SPV_ACCESSCHAIN, vec![10, 25, 16, 11, 14]),
+        (simorgh::spirv::SPV_ATOMICIADD, vec![4, 26, 25, 12, 11, 12]),
+        (simorgh::spirv::SPV_RETURN, vec![]),
+        (simorgh::spirv::SPV_FUNCTIONEND, vec![]),
+    ]);
+    let code_p = alloc(code.len() as u64 * 4);
+    for (i, &w) in code.iter().enumerate() { cpu.mem.w32(code_p + (i as u64) * 4, w); }
+    let sm_ci = alloc(48);
+    cpu.mem.w32(sm_ci, 16);
+    cpu.mem.w64(sm_ci + 24, code.len() as u64 * 4);
+    cpu.mem.w64(sm_ci + 32, code_p);
+    let sm_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateShaderModule", &[dev, sm_ci, 0, sm_p]), 0);
+    let sm = cpu.mem.r64(sm_p);
+    let layout = alloc_handle_pub(&mut cpu, VkObj::PipelineLayout { push_size: 0 });
+    let ci = alloc(96);
+    cpu.mem.w32(ci + 44, 0x20);
+    cpu.mem.w64(ci + 48, sm);
+    cpu.mem.w64(ci + 72, layout);
+    let pipe_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateComputePipelines", &[dev, 0, 1, ci, 0, pipe_p]), 0);
+    let pipe = cpu.mem.r64(pipe_p);
+
+    let data = alloc(256);
+    let mem = alloc_handle_pub(&mut cpu, VkObj::Memory { addr: data, size: 256 });
+    let buf = alloc_handle_pub(&mut cpu, VkObj::Buffer { size: 256, usage: 0x20, memory: mem, offset: 0 });
+    let set = alloc_handle_pub(&mut cpu, VkObj::DescriptorSet { buffers: Vec::new(), images: Vec::new() });
+    let bi = alloc(24);
+    cpu.mem.w64(bi, buf); cpu.mem.w64(bi + 16, 256);
+    let wr = alloc(64);
+    cpu.mem.w64(wr + 16, set);
+    cpu.mem.w32(wr + 32, 1);
+    cpu.mem.w32(wr + 36, 7);
+    cpu.mem.w64(wr + 48, bi);
+    assert_eq!(call(&mut cpu, "vkUpdateDescriptorSets", &[dev, 1, wr, 0, 0]), 0);
+
+    // indirect args: 3 groups x 1 x 1 = 12 invocations
+    let args = alloc(16);
+    cpu.mem.w32(args, 3); cpu.mem.w32(args + 4, 1); cpu.mem.w32(args + 8, 1);
+    let args_mem = alloc_handle_pub(&mut cpu, VkObj::Memory { addr: args, size: 16 });
+    let args_buf = alloc_handle_pub(&mut cpu, VkObj::Buffer { size: 16, usage: 0x20, memory: args_mem, offset: 0 });
+
+    let cb = alloc_handle_pub(&mut cpu, VkObj::CommandBuffer { cmds: Vec::new(), recording: false });
+    assert_eq!(call(&mut cpu, "vkBeginCommandBuffer", &[cb, 0]), 0);
+    assert_eq!(call(&mut cpu, "vkCmdBindPipeline", &[cb, 1, pipe]), 0);
+    let sets_p = alloc(8); cpu.mem.w64(sets_p, set);
+    assert_eq!(call(&mut cpu, "vkCmdBindDescriptorSets", &[cb, 1, layout, 0, 1, sets_p, 0, 0]), 0);
+    assert_eq!(call(&mut cpu, "vkCmdDispatchIndirect", &[cb, args_buf, 0]), 0);
+    assert_eq!(call(&mut cpu, "vkEndCommandBuffer", &[cb, 0]), 0);
+    let cbs_p = alloc(8); cpu.mem.w64(cbs_p, cb);
+    let si = alloc(72);
+    cpu.mem.w32(si + 40, 1);
+    cpu.mem.w64(si + 48, cbs_p);
+    assert_eq!(call(&mut cpu, "vkQueueSubmit", &[q, 1, si, 0]), 0);
+
+    for i in 0..12u32 {
+        assert_eq!(cpu.mem.r32(data + (i as u64) * 4), i + 1);
+    }
+    assert_eq!(cpu.mem.r32(data + 32 * 4), 12);
+    assert_eq!(cpu.vk.dispatches, 1);
+}

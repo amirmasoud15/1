@@ -22,7 +22,9 @@ use crate::cpu::Cpu;
 use crate::ddraw::{present_surface, Surface};
 use crate::dxbc::TexBind;
 use crate::gdi::{galloc, read_px, write_px, MASK_ARGB};
-use crate::spirv::{Spv, SpvBindings, SpvInputs, SpvVm, BI_FRAG_COORD, BI_POSITION};
+use crate::spirv::{Spv, SpvBindings, SpvInputs, SpvVm, BI_FRAG_COORD, BI_POSITION,
+                   BI_GLOBAL_INVOCATION_ID, BI_WORKGROUP_ID, BI_LOCAL_INVOCATION_ID,
+                   BI_NUM_WORKGROUPS, BI_LOCAL_INVOCATION_INDEX};
 
 pub const VK_TH_BASE: u32 = 500;
 
@@ -67,12 +69,14 @@ pub const EXPORTS: &[&str] = &[
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateInstanceLayerProperties",
     "vkEnumerateDeviceExtensionProperties", "vkCmdPushConstants",
     "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges",
+    "vkCreateComputePipelines", "vkCmdDispatch", "vkCmdDispatchIndirect",
 ];
 
 const NARGS: &[u64] = &[
     3,2,3,2,2,2,3,3,4,3,4,4,4,2,4,4,1,1,4,3,6,2,4,3,3,4,4,3,3,4,4,3,4,3,4,3,4,3,4,3,6,3,
     4,3,3,4,2,1,2,3,1,3,5,4,8,4,4,5,6,6,6,9,4,3,4,3,5,3,4,3,4,3,3,5,4,3,4,3,4,3,4,6,2,
     2,2,3,2,4,6,3,3,
+    6,4,4,
 ];
 
 /// Stack arguments the entry point cleans up (x86 stdcall). Vulkan exports are
@@ -113,6 +117,7 @@ pub struct VkImage {
 pub struct VkPipeline {
     pub vs: Option<Spv>,
     pub fs: Option<Spv>,
+    pub cs: Option<Spv>,
     pub layout: u64,
     pub render_pass: u64,
     pub topology: u32,
@@ -140,6 +145,8 @@ pub enum VkCmd {
     SetScissor { r: [i32; 4] },
     Draw { vc: u32, ic: u32, fv: u32, fi: u32 },
     DrawIndexed { ic: u32, inst: u32, fi: u32, vo: i32, fii: u32 },
+    Dispatch { x: u32, y: u32, z: u32 },
+    DispatchIndirect { buffer: u64, offset: u64 },
     ClearColorImage { image: u64, color: [f32; 4] },
     CopyBufferToImage { src: u64, dst: u64, w: u32, h: u32, off: u64, row_len: u32 },
     Barrier,
@@ -180,12 +187,13 @@ pub struct VkState {
     pub pixels: u64,
     pub submits: u64,
     pub presents: u64,
+    pub dispatches: u64,
 }
 
 impl VkState {
     pub fn new() -> VkState {
         VkState { objs: std::collections::HashMap::new(), next: 0x0B00_0000,
-                  ready: false, draws: 0, pixels: 0, submits: 0, presents: 0 }
+                  ready: false, draws: 0, pixels: 0, submits: 0, presents: 0, dispatches: 0 }
     }
 }
 
@@ -210,6 +218,11 @@ fn alloc_handle(cpu: &mut Cpu, obj: VkObj) -> u64 {
     cpu.vk.objs.insert(h, obj);
     h
 }
+
+/// Public allocator for integration tests that build Vulkan objects directly
+/// (the in-module tests use `alloc_handle`). Registers thunks like the internal
+/// path so handles behave identically.
+pub fn alloc_handle_pub(cpu: &mut Cpu, obj: VkObj) -> u64 { alloc_handle(cpu, obj) }
 
 fn obj(cpu: &Cpu, h: u64) -> Option<VkObj> { cpu.vk.objs.get(&h).cloned() }
 
@@ -722,6 +735,16 @@ pub fn dispatch(cpu: &mut Cpu, index: u32) -> u64 {
             VK_SUCCESS
         }
         89 | 90 => VK_SUCCESS,
+        91 => create_compute_pipelines(cpu),
+        92 => { // vkCmdDispatch(commandBuffer, x, y, z)
+            push_cmd(cpu, ca(cpu, 0), VkCmd::Dispatch {
+                x: ca(cpu, 1) as u32, y: ca(cpu, 2) as u32, z: ca(cpu, 3) as u32 });
+            VK_SUCCESS
+        }
+        93 => { // vkCmdDispatchIndirect(commandBuffer, buffer, offset)
+            push_cmd(cpu, ca(cpu, 0), VkCmd::DispatchIndirect { buffer: ca(cpu, 1), offset: ca(cpu, 2) });
+            VK_SUCCESS
+        }
         _ => VK_SUCCESS,
     }
 }
@@ -881,8 +904,37 @@ fn create_graphics_pipelines(cpu: &mut Cpu) -> u64 {
             let aa = rdptr(cpu, cbs + o(cpu, 40, 24));
             na > 0 && aa != 0 && cpu.mem.r32(aa + o(cpu, 16, 8)) != 0
         } else { false };
-        let p = VkPipeline { vs, fs, layout, render_pass: rp, topology, bindings, attrs,
+        let p = VkPipeline { vs, fs, cs: None, layout, render_pass: rp, topology, bindings, attrs,
                              cull, front_ccw, depth_test, depth_write, blend };
+        let h = alloc_handle(cpu, VkObj::Pipeline(p));
+        wrptr(cpu, out + (i as u64) * ptrsz(cpu), h);
+    }
+    VK_SUCCESS
+}
+
+/// vkCreateComputePipelines. VkComputePipelineCreateInfo carries a single
+/// shader stage (VK_SHADER_STAGE_COMPUTE_BIT = 0x20) and a pipeline layout.
+fn create_compute_pipelines(cpu: &mut Cpu) -> u64 {
+    let count = ca(cpu, 2) as u32;
+    let infos = ca(cpu, 3);
+    let out = ca(cpu, 5);
+    let stride = o(cpu, 96, 52);
+    let sstride = o(cpu, 48, 28);
+    for i in 0..count.min(16) {
+        let ci = infos + (i as u64) * stride;
+        let st = ci + o(cpu, 24, 12);
+        let layout = rdptr(cpu, ci + o(cpu, 72, 40));
+        let stage = cpu.mem.r32(st + o(cpu, 20, 12));
+        let module = rdptr(cpu, st + o(cpu, 24, 16));
+        let mut cs = None;
+        if stage & 0x20 != 0 {
+            if let Some(VkObj::ShaderModule { code }) = obj(cpu, module) {
+                cs = Spv::parse(&code);
+            }
+        }
+        let p = VkPipeline { vs: None, fs: None, cs, layout, render_pass: 0, topology: 0,
+                             bindings: Vec::new(), attrs: Vec::new(), cull: 0, front_ccw: false,
+                             depth_test: false, depth_write: false, blend: false };
         let h = alloc_handle(cpu, VkObj::Pipeline(p));
         wrptr(cpu, out + (i as u64) * ptrsz(cpu), h);
     }
@@ -1057,8 +1109,73 @@ fn replay(cpu: &mut Cpu, cmds: &[VkCmd]) {
             VkCmd::DrawIndexed { ic, inst, fi, vo, fii } => {
                 vk_draw(cpu, &mut st, *ic, *fi, *vo, *inst, *fii, true);
             }
+            VkCmd::Dispatch { x, y, z } => { vk_dispatch(cpu, &st, *x, *y, *z); }
+            VkCmd::DispatchIndirect { buffer, offset } => {
+                let a = buffer_addr(cpu, *buffer, *offset);
+                if a != 0 {
+                    let (x, y, z) = (cpu.mem.r32(a), cpu.mem.r32(a + 4), cpu.mem.r32(a + 8));
+                    vk_dispatch(cpu, &st, x, y, z);
+                }
+            }
         }
     }
+}
+
+/// Run a compute pipeline over `gx*gy*gz` workgroups. Like the D3D11 path,
+/// invocations execute sequentially to completion and each one's buffered
+/// storage-buffer stores are flushed before the next starts, which makes
+/// atomics and cross-invocation reads coherent without a barrier scheduler.
+fn vk_dispatch(cpu: &mut Cpu, st: &DrawState, gx: u32, gy: u32, gz: u32) {
+    let pipe = match obj(cpu, st.pipeline) { Some(VkObj::Pipeline(p)) => p, None => return };
+    let cs = match &pipe.cs { Some(c) => c.clone(), None => return };
+    let (gx, gy, gz) = (gx.max(1), gy.max(1), gz.max(1));
+    let gs = cs.local_size;
+    let groups = (gx as u64) * (gy as u64) * (gz as u64);
+    let per_group = (gs[0] as u64) * (gs[1] as u64) * (gs[2] as u64);
+    if per_group > 1024 || groups > 65536 || groups * per_group > 1_000_000 { return; }
+
+    let push_addr = if !st.push.is_empty() {
+        let a = galloc(cpu, (st.push.len() as u64) * 4 + 16);
+        for (i, &v) in st.push.iter().enumerate() { cpu.mem.w32(a + (i as u64) * 4, v); }
+        a
+    } else { 0 };
+    let (mut buffers, images) = gather_bindings(cpu, st, push_addr);
+    if push_addr != 0 { buffers.push(((0u32, 0u32), push_addr)); }
+    let bd = SpvBindings { buffers: &buffers, images: &images, push: push_addr };
+
+    for z in 0..gz {
+        for y in 0..gy {
+            for x in 0..gx {
+                for tz in 0..gs[2] {
+                    for ty in 0..gs[1] {
+                        for tx in 0..gs[0] {
+                            let gid = [x * gs[0] + tx, y * gs[1] + ty, z * gs[2] + tz];
+                            let lid = [tx, ty, tz];
+                            let lidx = (tz * gs[1] + ty) * gs[0] + tx;
+                            let inp = SpvInputs {
+                                loc: Vec::new(),
+                                builtin: vec![
+                                    (BI_GLOBAL_INVOCATION_ID, [gid[0], gid[1], gid[2], 0]),
+                                    (BI_WORKGROUP_ID, [x, y, z, 0]),
+                                    (BI_LOCAL_INVOCATION_ID, [lid[0], lid[1], lid[2], 0]),
+                                    (BI_NUM_WORKGROUPS, [gx, gy, gz, 0]),
+                                    (BI_LOCAL_INVOCATION_INDEX, [lidx, 0, 0, 0]),
+                                ],
+                                vertex_id: 0, instance_id: 0,
+                            };
+                            let mut vm = SpvVm::new(cpu, &cs, &bd, &inp);
+                            vm.compute = true;
+                            vm.run(&bd);
+                            let writes = std::mem::replace(&mut vm.writes, Vec::new());
+                            drop(vm);
+                            for &(a, v) in &writes { cpu.mem.w32(a, v); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cpu.vk.dispatches += 1;
 }
 
 fn clear_surface(cpu: &mut Cpu, s: &Surface, c: [f32; 4]) {
@@ -1429,5 +1546,146 @@ mod tests {
         let p2 = read_px(&c.mem, s.addr, s.pitch, 2, 1, s.bpp, s.masks, 0);
         assert_eq!(p0 & 0x00FF_FFFF, 0x00FF_0000); // red
         assert_eq!(p2 & 0x00FF_FFFF, 0x0000_00FF); // blue
+    }
+
+    // ---- stage 18: compute ----
+
+    fn spv_module(ins: &[(u32, Vec<u32>)]) -> Vec<u32> {
+        let mut v = vec![0x0723_0203u32, 0x0001_0000, 0, 64, 0];
+        for (op, w) in ins {
+            v.push(((w.len() as u32 + 1) << 16) | op);
+            v.extend_from_slice(w);
+        }
+        v
+    }
+
+    /// data[gid.x] = gid.x * 3 ; atomicAdd(data[16], 1)
+    fn compute_spv() -> Vec<u32> {
+        use crate::spirv::*;
+        spv_module(&[
+            (SPV_CAPABILITY, vec![1]),
+            (SPV_MEMORYMODEL, vec![0, 1]),
+            (SPV_ENTRYPOINT, vec![5, 1, 0x6E69616D, 15]),
+            (SPV_EXECUTIONMODE, vec![1, 17, 4, 1, 1]),
+            (SPV_DECORATE, vec![15, 11, BI_GLOBAL_INVOCATION_ID]),
+            (SPV_DECORATE, vec![16, 34, 0]),
+            (SPV_DECORATE, vec![16, 33, 0]),
+            (SPV_DECORATE, vec![8, 2]),
+            (SPV_DECORATE, vec![7, 6, 4]),
+            (SPV_MEMBERDECORATE, vec![8, 0, 35, 0]),
+            (SPV_TYPEVOID, vec![2]),
+            (SPV_TYPEFUNCTION, vec![3, 2]),
+            (SPV_TYPEINT, vec![4, 32, 0]),
+            (SPV_TYPEVECTOR, vec![5, 4, 3]),
+            (SPV_TYPEPOINTER, vec![6, 1, 5]),
+            (SPV_TYPERUNTIMEARRAY, vec![7, 4]),
+            (SPV_TYPESTRUCT, vec![8, 7]),
+            (SPV_TYPEPOINTER, vec![9, 12, 8]),
+            (SPV_TYPEPOINTER, vec![10, 12, 4]),
+            (SPV_CONSTANT, vec![4, 11, 0]),
+            (SPV_CONSTANT, vec![4, 12, 1]),
+            (SPV_CONSTANT, vec![4, 13, 3]),
+            (SPV_CONSTANT, vec![4, 14, 16]),
+            (SPV_VARIABLE, vec![6, 15, 1]),
+            (SPV_VARIABLE, vec![9, 16, 12]),
+            (SPV_FUNCTION, vec![2, 1, 0, 3]),
+            (SPV_LABEL, vec![20]),
+            (SPV_LOAD, vec![5, 21, 15]),
+            (SPV_COMPOSITEEXTRACT, vec![4, 22, 21, 0]),
+            (SPV_IMUL, vec![4, 23, 22, 13]),
+            (SPV_ACCESSCHAIN, vec![10, 24, 16, 11, 22]),
+            (SPV_STORE, vec![24, 23]),
+            (SPV_ACCESSCHAIN, vec![10, 25, 16, 11, 14]),
+            (SPV_ATOMICIADD, vec![4, 26, 25, 12, 11, 12]),
+            (SPV_RETURN, vec![]),
+            (SPV_FUNCTIONEND, vec![]),
+        ])
+    }
+
+    #[test]
+    fn vulkan_compute_dispatch_through_abi() {
+        use crate::cpu::{RCX, RDX, RSP};
+        const R8: usize = 8; const R9: usize = 9;
+        let mut c = Cpu::new(GuestMemory::new());
+        c.mode = 64;
+        c.mem.map(0x10_0000, 0x40_000);
+        c.mem.map(crate::STACK_TOP - 0x1000, 0x1000);
+        c.r[RSP] = crate::STACK_TOP - 0x100;
+        crate::win32::register_builtins(&mut c);
+        let mut heap = 0x10_0000u64;
+        let mut alloc = |n: u64| -> u64 { let a = heap; heap += (n + 15) & !15; a };
+
+        fn call(c: &mut Cpu, name: &str, a: &[u64]) -> u64 {
+            let regs = [RCX, RDX, R8, R9];
+            for (i, &v) in a.iter().enumerate() {
+                if i < 4 { c.r[regs[i]] = v; }
+                else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+            }
+            let idx = index_of(name).unwrap_or(9999);
+            dispatch(c, idx)
+        }
+
+        let dev = alloc_handle(&mut c, VkObj::Device);
+        let q = alloc_handle(&mut c, VkObj::Queue { family: 0 });
+
+        // shader module through the ABI
+        let code = compute_spv();
+        let code_p = alloc(code.len() as u64 * 4);
+        for (i, &w) in code.iter().enumerate() { c.mem.w32(code_p + (i as u64) * 4, w); }
+        let sm_ci = alloc(48);
+        c.mem.w32(sm_ci, 16);                       // sType
+        c.mem.w64(sm_ci + 24, code.len() as u64 * 4); // codeSize (repo layout)
+        c.mem.w64(sm_ci + 32, code_p);              // pCode (repo layout)
+        let sm_p = alloc(8);
+        assert_eq!(call(&mut c, "vkCreateShaderModule", &[dev, sm_ci, 0, sm_p]), 0);
+        let sm = c.mem.r64(sm_p);
+
+        // compute pipeline through the ABI
+        let layout = alloc_handle(&mut c, VkObj::PipelineLayout { push_size: 0 });
+        let ci = alloc(96);
+        c.mem.w32(ci + 24 + 20, 0x20);   // stage = COMPUTE
+        c.mem.w64(ci + 24 + 24, sm);     // module
+        c.mem.w64(ci + 72, layout);
+        let pipe_p = alloc(8);
+        assert_eq!(call(&mut c, "vkCreateComputePipelines", &[dev, 0, 1, ci, 0, pipe_p]), 0);
+        let pipe = c.mem.r64(pipe_p);
+        assert!(pipe != 0);
+
+        // storage buffer backed by guest memory
+        let data = alloc(256);
+        let mem = alloc_handle(&mut c, VkObj::Memory { addr: data, size: 256 });
+        let buf = alloc_handle(&mut c, VkObj::Buffer { size: 256, usage: 0x20, memory: mem, offset: 0 });
+        let set = alloc_handle(&mut c, VkObj::DescriptorSet { buffers: Vec::new(), images: Vec::new() });
+        let bi = alloc(24);
+        c.mem.w64(bi, buf); c.mem.w64(bi + 8, 0); c.mem.w64(bi + 16, 256);
+        let wr = alloc(64);
+        c.mem.w64(wr + 16, set);
+        c.mem.w32(wr + 24, 0);          // binding
+        c.mem.w32(wr + 32, 1);          // count
+        c.mem.w32(wr + 36, 7);          // STORAGE_BUFFER
+        c.mem.w64(wr + 48, bi);
+        assert_eq!(call(&mut c, "vkUpdateDescriptorSets", &[dev, 1, wr, 0, 0]), 0);
+
+        // record: bind pipeline + set, dispatch 2 groups, end
+        let cb = alloc_handle(&mut c, VkObj::CommandBuffer { cmds: Vec::new(), recording: false });
+        assert_eq!(call(&mut c, "vkBeginCommandBuffer", &[cb, 0]), 0);
+        assert_eq!(call(&mut c, "vkCmdBindPipeline", &[cb, 1, pipe]), 0);
+        let sets_p = alloc(8); c.mem.w64(sets_p, set);
+        assert_eq!(call(&mut c, "vkCmdBindDescriptorSets", &[cb, 1, layout, 0, 1, sets_p, 0, 0]), 0);
+        assert_eq!(call(&mut c, "vkCmdDispatch", &[cb, 2, 1, 1]), 0);
+        assert_eq!(call(&mut c, "vkEndCommandBuffer", &[cb, 0]), 0);
+
+        // submit
+        let cbs_p = alloc(8); c.mem.w64(cbs_p, cb);
+        let si = alloc(72);
+        c.mem.w32(si + 40, 1);
+        c.mem.w64(si + 48, cbs_p);
+        assert_eq!(call(&mut c, "vkQueueSubmit", &[q, 1, si, 0]), 0);
+
+        for i in 0..8u32 {
+            assert_eq!(c.mem.r32(data + (i as u64) * 4), i * 3);
+        }
+        assert_eq!(c.mem.r32(data + 16 * 4), 8); // eight atomic adds
+        assert_eq!(c.vk.dispatches, 1);
     }
 }

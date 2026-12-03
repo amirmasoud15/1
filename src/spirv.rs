@@ -12,7 +12,13 @@
 //! access-chain code serves both function-local storage and guest uniform
 //! buffers decorated with explicit offsets.
 //!
-//! Honest limits: 32-bit scalars only (no 64-bit or 16-bit types), no atomics,
+//! Compute entry points (stage 18) run with the same machinery: `LocalSize`
+//! and the compute builtins are parsed, storage-buffer stores are buffered in
+//! a per-invocation write log that the dispatcher flushes, and the integer
+//! atomics (`OpAtomicIAdd` & co.) operate on that log. Invocations execute
+//! sequentially to completion, so barriers are no-ops.
+//!
+//! Honest limits: 32-bit scalars only (no 64-bit or 16-bit types),
 //! no images with write access, no subgroup ops, no function pointers, and
 //! `OpExtInst` covers the common GLSL.std.450 math set. Anything unrecognised
 //! leaves the destination undefined rather than guessing.
@@ -50,6 +56,11 @@ pub const BI_VERTEX_INDEX: u32 = 42;
 pub const BI_INSTANCE_INDEX: u32 = 43;
 pub const BI_FRAG_COORD: u32 = 15;
 pub const BI_FRONT_FACING: u32 = 17;
+pub const BI_NUM_WORKGROUPS: u32 = 24;
+pub const BI_WORKGROUP_ID: u32 = 26;
+pub const BI_LOCAL_INVOCATION_ID: u32 = 27;
+pub const BI_GLOBAL_INVOCATION_ID: u32 = 28;
+pub const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
 
 #[derive(Clone)]
 pub struct Ty {
@@ -91,6 +102,8 @@ pub struct Spv {
     pub funcs: HashMap<u32, Func>,
     pub entry: u32,
     pub exec_model: u32,
+    /// ExecutionMode LocalSize (compute group dimensions)
+    pub local_size: [u32; 3],
     /// global variables: id -> (type id, storage class)
     pub vars: HashMap<u32, (u32, u32)>,
     pub loc: HashMap<u32, u32>,
@@ -114,7 +127,7 @@ impl Spv {
         let mut s = Spv {
             types: HashMap::new(), consts: HashMap::new(), ins: Vec::new(),
             labels: HashMap::new(), funcs: HashMap::new(), vars: HashMap::new(),
-            entry: 0, exec_model: 0,
+            entry: 0, exec_model: 0, local_size: [1, 1, 1],
             loc: HashMap::new(), builtin: HashMap::new(), binding: HashMap::new(),
             desc_set: HashMap::new(), offsets: HashMap::new(), strides: HashMap::new(),
             mat_strides: HashMap::new(), block: HashMap::new(), ext_inst: HashMap::new(),
@@ -171,6 +184,14 @@ impl Spv {
                 SPV_ENTRYPOINT => {
                     s.exec_model = w[0];
                     s.entry = w[1];
+                }
+                SPV_EXECUTIONMODE => {
+                    // 17 = LocalSize(x, y, z)
+                    if w.get(1) == Some(&17) {
+                        for k in 0..3usize {
+                            if let Some(&v) = w.get(2 + k) { s.local_size[k] = v.max(1); }
+                        }
+                    }
                 }
                 SPV_VARIABLE => {
                     // only global variables appear outside a function body
@@ -342,13 +363,18 @@ pub struct SpvVm<'a> {
     budget_hit: bool,
     /// writes aimed at read-only external storage (uniform / push constant)
     pub dropped_writes: u64,
+    /// compute mode: storage-buffer stores are buffered here and flushed by
+    /// the dispatcher after the invocation finishes
+    pub compute: bool,
+    pub writes: Vec<(u64, u32)>,
 }
 
 impl<'a> SpvVm<'a> {
     pub fn new(cpu: &'a Cpu, spv: &'a Spv, bd: &SpvBindings, inp: &SpvInputs) -> SpvVm<'a> {
         let mut vm = SpvVm { cpu, spv, vals: HashMap::new(), store: HashMap::new(),
                              ext: HashMap::new(), steps: 0, killed: false,
-                             budget_hit: false, dropped_writes: 0 };
+                             budget_hit: false, dropped_writes: 0,
+                             compute: false, writes: Vec::new() };
         for (id, v) in &spv.consts { vm.vals.insert(*id, v.clone()); }
         for (&id, &(ty, sc)) in &spv.vars {
             let n = spv.words_of(spv.types.get(&ty).map(|t| t.base).unwrap_or(ty)).max(1) as usize;
@@ -407,7 +433,13 @@ impl<'a> SpvVm<'a> {
 
     fn read_words(&self, var: u32, off: u32, n: usize) -> Vec<u32> {
         if let Some(&base) = self.ext.get(&var) {
-            (0..n).map(|k| self.cpu.mem.r32(base + off as u64 + (k as u64) * 4)).collect()
+            (0..n).map(|k| {
+                let a = base + off as u64 + (k as u64) * 4;
+                if self.compute {
+                    for &(wa, wv) in self.writes.iter().rev() { if wa == a { return wv; } }
+                }
+                self.cpu.mem.r32(a)
+            }).collect()
         } else {
             let s = self.store.get(&var);
             (0..n).map(|k| s.and_then(|v| v.get((off / 4) as usize + k)).copied().unwrap_or(0)).collect()
@@ -415,7 +447,16 @@ impl<'a> SpvVm<'a> {
     }
 
     fn write_words(&mut self, var: u32, off: u32, data: &[u32]) {
-        if self.ext.contains_key(&var) {
+        if let Some(&base) = self.ext.get(&var) {
+            if self.compute {
+                // storage buffers are writable: buffer the stores so the
+                // dispatcher can flush them through &mut guest memory
+                for (k, &v) in data.iter().enumerate() {
+                    if self.writes.len() >= 262_144 { self.dropped_writes += 1; continue; }
+                    self.writes.push((base + off as u64 + (k as u64) * 4, v));
+                }
+                return;
+            }
             // Uniform and push-constant blocks are read-only in this subset;
             // a shader store to one is counted and dropped rather than
             // silently corrupting guest memory through a shared reference.
@@ -432,6 +473,50 @@ impl<'a> SpvVm<'a> {
         let (var, off) = self.ptr(ptr_id);
         let n = self.spv.words_of(ty).max(1) as usize;
         Val { ty, w: self.read_words(var, off, n.min(4096)) }
+    }
+
+    /// One SPIR-V atomic on a (variable, offset) pointer. The read-modify-write
+    /// goes through the same buffered log as ordinary stores, so sequential
+    /// invocations observe each other's results after the dispatcher flushes.
+    fn atomic_op(&mut self, op: u32, w: &[u32]) {
+        // (pointer index, value index, result-id index, result-type index);
+        // 99 marks "absent"
+        let (pi, vi, ii, ti) = match op {
+            SPV_ATOMICSTORE => (0usize, 3usize, 99usize, 99usize),
+            SPV_ATOMICLOAD | SPV_ATOMICIINCREMENT | SPV_ATOMICIDECREMENT => (2, 99, 1, 0),
+            SPV_ATOMICCOMPAREEXCHANGE | SPV_ATOMICCOMPAREEXCHANGEWEAK => (2, 6, 1, 0),
+            _ => (2, 5, 1, 0),
+        };
+        let p = match w.get(pi) { Some(&p) => p, None => return };
+        let (var, off) = self.ptr(p);
+        let old = self.read_words(var, off, 1).first().copied().unwrap_or(0);
+        let val = if vi != 99 { self.word(w.get(vi).copied().unwrap_or(0)) } else { 0 };
+        let new = match op {
+            SPV_ATOMICLOAD => old,
+            SPV_ATOMICSTORE | SPV_ATOMICEXCHANGE => val,
+            SPV_ATOMICIINCREMENT => (old as i32).wrapping_add(1) as u32,
+            SPV_ATOMICIDECREMENT => (old as i32).wrapping_sub(1) as u32,
+            SPV_ATOMICIADD => (old as i32).wrapping_add(val as i32) as u32,
+            SPV_ATOMICISUB => (old as i32).wrapping_sub(val as i32) as u32,
+            SPV_ATOMICS_MIN => (old as i32).min(val as i32) as u32,
+            SPV_ATOMICU_MIN => old.min(val),
+            SPV_ATOMICS_MAX => (old as i32).max(val as i32) as u32,
+            SPV_ATOMICU_MAX => old.max(val),
+            SPV_ATOMICAND => old & val,
+            SPV_ATOMICOR => old | val,
+            SPV_ATOMICXOR => old ^ val,
+            SPV_ATOMICCOMPAREEXCHANGE | SPV_ATOMICCOMPAREEXCHANGEWEAK => {
+                let cmp = self.word(w.get(7).copied().unwrap_or(0));
+                if old == cmp { val } else { old }
+            }
+            _ => old,
+        };
+        if op != SPV_ATOMICLOAD { self.write_words(var, off, &[new]); }
+        if ii != 99 {
+            let ty = w.get(ti).copied().unwrap_or(0);
+            let id = w.get(ii).copied().unwrap_or(0);
+            self.vals.insert(id, Val { ty, w: vec![old] });
+        }
     }
 
     /// Run the entry point. Returns false when the step budget was exhausted.
@@ -508,6 +593,16 @@ impl<'a> SpvVm<'a> {
                     let (var, off) = self.ptr(p);
                     let v = self.val(src);
                     self.write_words(var, off, &v.w);
+                    pc += 1; continue;
+                }
+                SPV_CONTROLBARRIER | SPV_MEMORYBARRIER => { pc += 1; continue; }
+                SPV_ATOMICLOAD | SPV_ATOMICSTORE | SPV_ATOMICEXCHANGE
+                | SPV_ATOMICCOMPAREEXCHANGE | SPV_ATOMICCOMPAREEXCHANGEWEAK
+                | SPV_ATOMICIINCREMENT | SPV_ATOMICIDECREMENT
+                | SPV_ATOMICIADD | SPV_ATOMICISUB | SPV_ATOMICS_MIN | SPV_ATOMICU_MIN
+                | SPV_ATOMICS_MAX | SPV_ATOMICU_MAX | SPV_ATOMICAND | SPV_ATOMICOR
+                | SPV_ATOMICXOR => {
+                    self.atomic_op(ins.op, w);
                     pc += 1; continue;
                 }
                 SPV_COPYMEMORY => {
@@ -1113,5 +1208,82 @@ mod tests {
         assert!(vm.run(&bd));
         let p = vm.outputs().position.expect("pos");
         assert_eq!(p, [2.0, 3.0, 4.0, 1.0]);
+    }
+
+    // ---- stage 18: compute ----
+
+    /// layout(local_size_x=4) in; buffer Buf { uint data[]; };
+    /// data[gid.x] = gid.x * 2; atomicAdd(data[64], 1);
+    fn cs_module() -> Vec<u32> {
+        module(&[
+            (SPV_CAPABILITY, vec![1]),
+            (SPV_MEMORYMODEL, vec![0, 1]),
+            (SPV_ENTRYPOINT, vec![5, 1, 0x6E69616D, 15]),
+            (SPV_EXECUTIONMODE, vec![1, 17, 4, 1, 1]),
+            (SPV_DECORATE, vec![15, DEC_BUILTIN, BI_GLOBAL_INVOCATION_ID]),
+            (SPV_DECORATE, vec![16, DEC_DESC_SET, 0]),
+            (SPV_DECORATE, vec![16, DEC_BINDING, 0]),
+            (SPV_DECORATE, vec![8, DEC_BLOCK]),
+            (SPV_DECORATE, vec![7, DEC_ARRAY_STRIDE, 4]),
+            (SPV_MEMBERDECORATE, vec![8, 0, DEC_OFFSET, 0]),
+            (SPV_TYPEVOID, vec![2]),
+            (SPV_TYPEFUNCTION, vec![3, 2]),
+            (SPV_TYPEINT, vec![4, 32, 0]),
+            (SPV_TYPEVECTOR, vec![5, 4, 3]),
+            (SPV_TYPEPOINTER, vec![6, SC_INPUT, 5]),
+            (SPV_TYPERUNTIMEARRAY, vec![7, 4]),
+            (SPV_TYPESTRUCT, vec![8, 7]),
+            (SPV_TYPEPOINTER, vec![9, SC_STORAGE_BUFFER, 8]),
+            (SPV_TYPEPOINTER, vec![10, SC_STORAGE_BUFFER, 4]),
+            (SPV_CONSTANT, vec![4, 11, 0]),
+            (SPV_CONSTANT, vec![4, 12, 1]),
+            (SPV_CONSTANT, vec![4, 13, 2]),
+            (SPV_CONSTANT, vec![4, 14, 64]),
+            (SPV_VARIABLE, vec![6, 15, SC_INPUT]),
+            (SPV_VARIABLE, vec![9, 16, SC_STORAGE_BUFFER]),
+            (SPV_FUNCTION, vec![2, 1, 0, 3]),
+            (SPV_LABEL, vec![20]),
+            (SPV_LOAD, vec![5, 21, 15]),
+            (SPV_COMPOSITEEXTRACT, vec![4, 22, 21, 0]),
+            (SPV_IMUL, vec![4, 23, 22, 13]),
+            (SPV_ACCESSCHAIN, vec![10, 24, 16, 11, 22]),
+            (SPV_STORE, vec![24, 23]),
+            (SPV_ACCESSCHAIN, vec![10, 25, 16, 11, 14]),
+            (SPV_ATOMICIADD, vec![4, 26, 25, 12, 11, 12]),
+            (SPV_CONTROLBARRIER, vec![12, 12, 12]),
+            (SPV_RETURN, vec![]),
+            (SPV_FUNCTIONEND, vec![]),
+        ])
+    }
+
+    #[test]
+    fn spirv_compute_storage_and_atomic() {
+        let words = cs_module();
+        let s = Spv::parse(&words).expect("parse cs");
+        assert_eq!(s.exec_model, 5); // GLCompute
+        assert_eq!(s.local_size, [4, 1, 1]);
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.map(0x30_0000, 0x1000);
+        let buffers = vec![((0u32, 0u32), 0x30_0000u64)];
+        let images: Vec<((u32, u32), Option<TexBind>)> = Vec::new();
+        let bd = SpvBindings { buffers: &buffers, images: &images, push: 0 };
+        for t in 0..4u32 {
+            let inp = SpvInputs {
+                loc: Vec::new(),
+                builtin: vec![(BI_GLOBAL_INVOCATION_ID, [t, 0, 0, 0])],
+                vertex_id: 0, instance_id: 0,
+            };
+            let mut vm = SpvVm::new(&cpu, &s, &bd, &inp);
+            vm.compute = true;
+            assert!(vm.run(&bd));
+            let writes = std::mem::replace(&mut vm.writes, Vec::new());
+            assert_eq!(vm.dropped_writes, 0);
+            drop(vm);
+            for &(a, v) in &writes { cpu.mem.w32(a, v); }
+        }
+        for t in 0..4u32 {
+            assert_eq!(cpu.mem.r32(0x30_0000 + (t as u64) * 4), t * 2);
+        }
+        assert_eq!(cpu.mem.r32(0x30_0000 + 64 * 4), 4); // four atomic adds
     }
 }

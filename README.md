@@ -146,7 +146,7 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   شیدر → `Draw` → `Present` روی همان رسترizerِ نرم‌افزاری اجرا می‌شود. دموی
   `examples/d3d11demo.exe` یک مثلثِ گرادیانیِ RGB را با شیدرِ رأس/پیکسلِ واقعی
   رندر می‌کند (`examples/d3d11demo_frame.png`)
-- ✅ **Vulkan + مفسرِ SPIR-V (جدید در ۰.۲۳)**: `vulkan-1.dll` با **۹۱ export** —
+- ✅ **Vulkan + مفسرِ SPIR-V (جدید در ۰.۲۳)**: `vulkan-1.dll` با **۹۴ export** —
   instance/physical device/device/queue، حافظه و `MapMemory`، بافر/تصویر/view،
   swapchainِ ویندوزی (`vkCreateWin32SurfaceKHR`/`vkCreateSwapchainKHR`/
   `vkAcquireNextImageKHR`/`vkQueuePresentKHR`)، render pass/framebuffer،
@@ -159,12 +159,27 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   `D3DGetBlobPart` (ISGN/OSGN/PCSG/SHDR/STAT/RDEF) و `D3DStripShader` با
   بازنویسیِ درستِ سرایندِ DXBC. کامپایلِ HLSL (`D3DCompile`) هنوز پیاده نشده و
   **صادقانه `E_NOTIMPL` برمی‌گرداند** — شیدرها باید از پیش کامپایل‌شده باشند
+- ✅ **Compute shader + UAV (جدید در ۰.۲۴)**: مرحلهٔ ۱۸ مسیرِ **compute** را در
+  هر دو API افزود. در D3D11: `CreateComputeShader` (DXBCِ SM5 با program-type
+  `0x4353`)، `CreateUnorderedAccessView` (بافرِ typed/raw/structured و بافت)،
+  `CSSetShader`/`CSSetUnorderedAccessViews`/`CSSetShaderResources`/
+  `CSSetConstantBuffers`، `Dispatch`/`DispatchIndirect`، `ClearUnorderedAccessViewUint/Float`
+  و `CopyStructureCount` با شمارندهٔ پنهانِ append/consume. ماشینِ DXBC حالا
+  opcodeهای ۱۶۳..۱۹۰ را اجرا می‌کند: `ld/store` روی UAV، همهٔ ۲۱ فرمِ atomic،
+  append/consume، حافظهٔ مشترکِ گروه (TGSM) و `sync`؛ شناسه‌های
+  `SV_DispatchThreadID`/`SV_GroupThreadID`/`SV_GroupID`/`SV_GroupIndex` از امضای
+  ورودی می‌آیند. در Vulkan: `vkCreateComputePipelines`/`vkCmdDispatch`/
+  `vkCmdDispatchIndirect` (۹۴ export) و ماشینِ SPIR-V با `LocalSize`،
+  BuiltInهای compute، نوشتن روی storage buffer و atomicهای صحیح
+  (`OpAtomicIAdd` و غیره). invocationها به‌ترتیب و تا انتها اجرا می‌شوند و
+  نوشتن‌های هر کدام پیش از بعدی flush می‌شود، پس atomic و TGSM بدون
+  زمان‌بندِ barrier واقعی درست کار می‌کنند
 - ✅ **حمل‌پذیری سه‌معماری**: مفسر قابل‌حمل روی Linux **x86 / x64 / ARM64** با
   معناشناسی یکسان (اثبات‌شده با تستِ هم‌ارزی مفسر/JIT)؛ JIT روی میزبان x86-64 و AArch64
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
-- ❌ کامپایلِ HLSL و شیدرهای SM2/SM3 (DXBCِ SM4/SM5 ✅ در ۰.۲۳)؛ compute/geometry/tessellation و UAV/MSAA در D3D11 و Vulkan (مسیرِ گرافیکیِ core ✅ در ۰.۲۳)
+- ❌ کامپایلِ HLSL و شیدرهای SM2/SM3 (DXBCِ SM4/SM5 ✅ در ۰.۲۳)؛ geometry/hull/domain و MSAA/چند render target (compute و UAV ✅ در ۰.۲۴؛ مسیرِ گرافیکیِ core ✅ در ۰.۲۳)
 - ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۹۳ thunk ✅)
 - ❌ بازپخش destructor/unwind-map در C++ EH و epilog-scanning (catch کاملِ C++ EH ✅ در ۰.۱۹؛ SEH x64/x86 ✅)
 - ❌ اجرای مهمانِ ARM64 (فعلاً فقط تشخیص داده می‌شود؛ شتابِ میزبانِ ARM64 ✅ در ۰.۲۰) و دستورات پیشرفتهٔ AVX/AVX-512
@@ -334,7 +349,7 @@ simorgh run program.exe --no-jit   # اجرای فقط-مفسر (قابل‌حم
 simorgh game game.exe --port 8080  # اجرای بازی با نمایشگر زندهٔ مرورگر
 simorgh profile app.exe --top 10 # گزارش hotspotهای thunk/JIT یک اجرا
 simorgh profile app.exe --json   # همان گزارش به‌صورت JSON برای ابزارها
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۳۲)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۴۴)
 ```
 
 <div dir="rtl">
@@ -421,8 +436,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۲۷۹ تست واحد + ۳۵ تست integration (۳۱۴؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، DXBC/D3D11/DXGI، SPIR-V/Vulkan، رندر، WASAPI، فایل‌سیستم، C++ EH)
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۳۲)
+cargo test          # ۲۸۸ تست واحد + ۳۸ تست integration (۳۲۶؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، DXBC/D3D11/DXGI، compute/UAV، SPIR-V/Vulkan، رندر، WASAPI، فایل‌سیستم، C++ EH)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۴۴)
 ```
 
 <div dir="rtl">
@@ -442,14 +457,15 @@ simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مج�
 (v0.20.0)** و **مرحلهٔ ۱۵ — اجرای بومیِ ARM64 + کراس‌بیلد + پوششِ گسترده‌تر
 (v0.21.0)** و **مرحلهٔ ۱۶ — ALU هشت/شانزده-بیتی + هستهٔ SSE روی AArch64
 (v0.22.0)** و **مرحلهٔ ۱۷ — DXGI + Direct3D 11 + DXBC و Vulkan + SPIR-V
-(v0.23.0)** (مجموع ۳۳۲ تست سبز).
+(v0.23.0)** و **مرحلهٔ ۱۸ — compute shader + UAV در D3D11 و Vulkan (v0.24.0)**
+(مجموع ۳۴۴ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
 ۱. **گسترش سطح Win32** — فایل/حافظه/رجیستری/پردازش به‌صورت بومی در Rust.
 ۲. **گسترش پوشش JIT** — REP/STOS و شیفت‌های حافظه‌ای برای fallback صفر (SSE بسته‌ای ✅ در ۰.۹).
 ۳. **شتابِ ARM64** روی میزبان ARM64 ✅ در ۰.۲۰ (JIT بومیِ AArch64، اثبات روی Unicorn/QEMU)؛ گام بعد اجرای مهمانِ ARM64 و AVX/AVX-512.
-۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰، D3D9 ✅ در ۰.۱۱ و **DXGI/D3D11/DXBC + Vulkan/SPIR-V ✅ در ۰.۲۳** (نرم‌افزاری، بدون GPU میزبان)؛ گام بعد کامپایلِ HLSL، SM2/SM3 و compute/UAV/MSAA.
+۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰، D3D9 ✅ در ۰.۱۱، **DXGI/D3D11/DXBC + Vulkan/SPIR-V ✅ در ۰.۲۳** و **compute + UAV ✅ در ۰.۲۴** (نرم‌افزاری، بدون GPU میزبان)؛ گام بعد کامپایلِ HLSL، SM2/SM3، geometry/tessellation و MSAA.
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ و **WASAPI ✅ در ۰.۱۷** (IMMDeviceEnumerator/IAudioClient/render+capture) با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد افکت‌های XAudio2 و WASAPI exclusive.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.

@@ -18,7 +18,7 @@
 
 use crate::cpu::Cpu;
 use crate::ddraw::{ComObj, Surface, wptr, present_surface};
-use crate::dxbc::{self, Bindings, Shader, TexBind, Vm};
+use crate::dxbc::{self, Bindings, Shader, TexBind, UavBind, Vm, UAV_FLAG_RAW, UAV_FLAG_APPEND, UAV_FLAG_COUNTER};
 use crate::gdi::{galloc, read_px, write_px, MASK_ARGB, MASK_XRGB, MASK_565, MASK_555};
 
 pub const COM11_BASE: u32 = 8000;
@@ -39,7 +39,9 @@ pub const K_RAST: u32 = 11;
 pub const K_BLEND: u32 = 12;
 pub const K_DS: u32 = 13;
 pub const K_QUERY: u32 = 14;
-pub const K_COUNT: u32 = 15;
+pub const K_CS: u32 = 15;
+pub const K_UAV: u32 = 16;
+pub const K_COUNT: u32 = 17;
 
 pub const S_OK: u64 = 0;
 pub const S_FALSE: u64 = 1;
@@ -72,6 +74,30 @@ pub struct Buffer11 {
     pub usage: u32,
     pub stride: u32,
     pub cpu_flags: u32,
+    /// D3D11_RESOURCE_MISC flags (RAW / APPEND / STRUCTURED / COUNTER)
+    pub misc: u32,
+}
+
+/// D3D11_RESOURCE_MISC_BUFFER_* flags
+pub const MISC_BUFFER_ALLOW_RAW: u32 = 0x20;
+pub const MISC_BUFFER_STRUCTURED: u32 = 0x40;
+pub const MISC_BUFFER_APPEND_CONSUME: u32 = 0x40000;
+pub const MISC_BUFFER_RESOURCE_CLAMP: u32 = 0x80000;
+pub const BIND_UNORDERED_ACCESS: u32 = 0x80;
+
+/// One `ID3D11UnorderedAccessView`.
+#[derive(Clone)]
+pub struct Uav11 {
+    pub res: u64,
+    pub fmt: u32,
+    /// D3D11_UAV_DIMENSION: 1 buffer, 2 tex1d, 4 tex2d, 6 tex3d
+    pub dim: u32,
+    pub first: u32,
+    pub num: u32,
+    pub flags: u32,
+    pub mip: u32,
+    /// guest address of the hidden append/consume counter (0 = none)
+    pub counter: u64,
 }
 
 #[derive(Clone)]
@@ -184,6 +210,13 @@ pub struct Context11 {
     pub pixels: u64,
     pub vs_runs: u64,
     pub ps_runs: u64,
+    /// compute stage
+    pub cs: u64,
+    pub cs_cb: [u64; 16],
+    pub cs_srv: [u64; 16],
+    pub cs_uav: [u64; 8],
+    pub dispatches: u64,
+    pub cs_runs: u64,
 }
 
 impl Context11 {
@@ -199,6 +232,8 @@ impl Context11 {
             blend_factor: [0x3F80_0000; 4], stencil_ref: 0,
             zbuf: Vec::new(), zb_w: 0, zb_h: 0,
             draws: 0, pixels: 0, vs_runs: 0, ps_runs: 0,
+            cs: 0, cs_cb: [0; 16], cs_srv: [0; 16], cs_uav: [0; 8],
+            dispatches: 0, cs_runs: 0,
         }
     }
 }
@@ -310,7 +345,7 @@ pub fn com11_nargs(id: u32) -> u64 {
         K_BUF | K_TEX => RES.get(m).copied().unwrap_or(0),
         K_RTV | K_DSV | K_SRV | K_QUERY => VIEW.get(m).copied().unwrap_or(0),
         K_SAMP | K_RAST | K_BLEND | K_DS => STATE.get(m).copied().unwrap_or(0),
-        K_VS | K_PS | K_IL => CHILD.get(m).copied().unwrap_or(0),
+        K_VS | K_PS | K_IL | K_CS | K_UAV => CHILD.get(m).copied().unwrap_or(0),
         _ => 0,
     };
     1 + n
@@ -366,7 +401,8 @@ fn release11(cpu: &mut Cpu, this: u64, k: u32) {
         K_CTX => { cpu.gfx.ctx11.remove(&this); }
         K_BUF => { cpu.gfx.buffers11.remove(&this); }
         K_TEX => { cpu.gfx.surfaces.remove(&this); }
-        K_VS | K_PS => { cpu.gfx.shaders11.remove(&this); }
+        K_VS | K_PS | K_CS => { cpu.gfx.shaders11.remove(&this); }
+        K_UAV => { cpu.gfx.uavs11.remove(&this); }
         K_IL => { cpu.gfx.layouts11.remove(&this); }
         K_RTV | K_DSV | K_SRV => { cpu.gfx.views11.remove(&this); }
         K_SAMP => { cpu.gfx.samplers11.remove(&this); }
@@ -482,8 +518,9 @@ fn device_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
             let usage = cpu.mem.r32(desc + 4);
             let bind = cpu.mem.r32(desc + 8);
             let cpu_flags = cpu.mem.r32(desc + 12);
+            let misc = cpu.mem.r32(desc + 16);
             let stride = cpu.mem.r32(desc + 20);
-            let obj = create_buffer(cpu, this, size, bind, usage, stride, cpu_flags, init);
+            let obj = create_buffer_misc(cpu, this, size, bind, usage, stride, cpu_flags, misc, init);
             wptr(cpu, out, obj);
             S_OK
         }
@@ -532,9 +569,10 @@ fn device_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
             wptr(cpu, out, obj);
             S_OK
         }
-        8 => { // CreateUnorderedAccessView: accepted, not rasterized
-            let out = ca(cpu, 2);
-            let obj = make_com11(cpu, K_SRV, ca(cpu, 0));
+        8 => { // CreateUnorderedAccessView(res, desc, out)
+            let res = ca(cpu, 0); let desc = ca(cpu, 1); let out = ca(cpu, 2);
+            let obj = create_uav(cpu, this, res, desc);
+            if obj == 0 { return E_INVALIDARG; }
             wptr(cpu, out, obj);
             S_OK
         }
@@ -571,20 +609,21 @@ fn device_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
             wptr(cpu, out, obj);
             S_OK
         }
-        12 | 15 => { // CreateVertexShader / CreatePixelShader(blob, len, linkage, out)
+        12 | 15 | 18 => { // CreateVertexShader / CreatePixelShader / CreateComputeShader
             let blob = ca(cpu, 0); let len = ca(cpu, 1) as usize; let out = ca(cpu, 3);
             let bytes = if blob != 0 && len > 0 { cpu.mem.read(blob, len) } else { Vec::new() };
             let prog = Shader::parse(&bytes);
             if prog.is_none() { return E_INVALIDARG; }
             let pixel = m == 15;
-            let obj = make_com11(cpu, if pixel { K_PS } else { K_VS }, this);
+            let kind = if pixel { K_PS } else if m == 18 { K_CS } else { K_VS };
+            let obj = make_com11(cpu, kind, this);
             cpu.gfx.shaders11.insert(obj, Shader11 { pixel, prog, words: (len / 4) as u32 });
             wptr(cpu, out, obj);
             S_OK
         }
-        13 | 14 | 16 | 17 | 18 | 19 | 25 | 26 => {
-            // geometry / hull / domain / compute / class linkage / predicate /
-            // counter: object created so releases balance, but never executed
+        13 | 14 | 16 | 17 | 19 | 25 | 26 => {
+            // geometry / hull / domain / class linkage / predicate / counter:
+            // object created so releases balance, but never executed
             crate::win32::log_unimplemented(cpu, "d3d11", "unsupported shader stage object");
             let out = ca(cpu, 3);
             let obj = make_com11(cpu, K_VS, this);
@@ -694,6 +733,12 @@ fn device_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
 
 pub fn create_buffer(cpu: &mut Cpu, dev: u64, size: u32, bind: u32, usage: u32,
                      stride: u32, cpu_flags: u32, init: u64) -> u64 {
+    create_buffer_misc(cpu, dev, size, bind, usage, stride, cpu_flags, 0, init)
+}
+
+/// CreateBuffer with explicit D3D11_RESOURCE_MISC flags (raw/structured/append).
+pub fn create_buffer_misc(cpu: &mut Cpu, dev: u64, size: u32, bind: u32, usage: u32,
+                          stride: u32, cpu_flags: u32, misc: u32, init: u64) -> u64 {
     let size = size.max(4).min(64 * 1024 * 1024);
     let addr = galloc(cpu, size as u64);
     if init != 0 {
@@ -705,7 +750,7 @@ pub fn create_buffer(cpu: &mut Cpu, dev: u64, size: u32, bind: u32, usage: u32,
         }
     }
     let obj = make_com11(cpu, K_BUF, dev);
-    cpu.gfx.buffers11.insert(obj, Buffer11 { addr, size, bind, usage, stride, cpu_flags });
+    cpu.gfx.buffers11.insert(obj, Buffer11 { addr, size, bind, usage, stride, cpu_flags, misc });
     obj
 }
 
@@ -752,7 +797,10 @@ fn set_slots(cpu: &mut Cpu, this: u64, start: u32, count: u32, arr: u64, which: 
                 1 => c.ps_cb[idx] = v,
                 2 => c.vs_srv[idx] = v,
                 3 => c.ps_srv[idx] = v,
-                _ => c.ps_samp[idx] = v,
+                4 => c.ps_samp[idx] = v,
+                5 => c.cs_srv[idx] = v,
+                6 => c.cs_cb[idx] = v,
+                _ => {}
             }
         }
     }
@@ -900,7 +948,83 @@ fn context_method(cpu: &mut Cpu, this: u64, m: u32) -> u64 {
         }
         54 | 57 | 111 | 110 => S_OK, // GenerateMips / Resolve / Flush / ClearState
         58 => S_OK, // ExecuteCommandList (deferred contexts alias the immediate one)
-        41 | 42 => { crate::win32::log_unimplemented(cpu, "d3d11", "Dispatch"); S_OK }
+        41 => { // Dispatch(x, y, z)
+            let (x, y, z) = (ca(cpu, 0) as u32, ca(cpu, 1) as u32, ca(cpu, 2) as u32);
+            dispatch_compute(cpu, this, x, y, z);
+            S_OK
+        }
+        42 => { // DispatchIndirect(buffer, alignedByteOffset)
+            let buf = ca(cpu, 0); let off = ca(cpu, 1);
+            let base = cpu.gfx.buffers11.get(&buf).map(|b| b.addr).unwrap_or(0);
+            if base == 0 { return S_OK; }
+            let a = base + off;
+            let (x, y, z) = (cpu.mem.r32(a), cpu.mem.r32(a + 4), cpu.mem.r32(a + 8));
+            dispatch_compute(cpu, this, x, y, z);
+            S_OK
+        }
+        67 => { set_slots(cpu, this, ca(cpu, 0) as u32, ca(cpu, 1) as u32, ca(cpu, 2), 5); S_OK }
+        71 => { set_slots(cpu, this, ca(cpu, 0) as u32, ca(cpu, 1) as u32, ca(cpu, 2), 6); S_OK }
+        69 => { // CSSetShader(shader, classInstances, numInstances)
+            let s = ca(cpu, 0);
+            if let Some(c) = cpu.gfx.ctx11.get_mut(&this) { c.cs = s; }
+            S_OK
+        }
+        68 => { // CSSetUnorderedAccessViews(start, count, views, initialCounts)
+            let start = ca(cpu, 0) as u32; let n = ca(cpu, 1) as u32;
+            let arr = ca(cpu, 2); let counts = ca(cpu, 3);
+            let ps: u64 = if cpu.mode == 32 { 4 } else { 8 };
+            for i in 0..n.min(8) {
+                let idx = (start + i) as usize;
+                if idx >= 8 { break; }
+                let v = if arr == 0 { 0 } else if ps == 4 { cpu.mem.r32(arr + (i as u64) * 4) as u64 }
+                        else { cpu.mem.r64(arr + (i as u64) * 8) };
+                if let Some(c) = cpu.gfx.ctx11.get_mut(&this) { c.cs_uav[idx] = v; }
+                // an explicit initial count overrides the append/consume counter
+                if counts != 0 && v != 0 {
+                    let ic = cpu.mem.r32(counts + (i as u64) * 4);
+                    if ic != 0xFFFF_FFFF {
+                        let ctr = cpu.gfx.uavs11.get(&v).map(|u| u.counter).unwrap_or(0);
+                        if ctr != 0 { cpu.mem.w32(ctr, ic); }
+                    }
+                }
+            }
+            S_OK
+        }
+        49 => { // CopyStructureCount(dstBuffer, dstAlignedByteOffset, srcView)
+            let dst = ca(cpu, 0); let off = ca(cpu, 1) as u32; let view = ca(cpu, 2);
+            let base = cpu.gfx.buffers11.get(&dst).map(|b| b.addr).unwrap_or(0);
+            let ctr = cpu.gfx.uavs11.get(&view).map(|u| u.counter).unwrap_or(0);
+            if base != 0 {
+                let v = if ctr != 0 { cpu.mem.r32(ctr) } else { 0 };
+                cpu.mem.w32(base + off as u64, v);
+            }
+            S_OK
+        }
+        51 | 52 => { // ClearUnorderedAccessViewUint / Float(view, values[4])
+            let view = ca(cpu, 0); let vals = ca(cpu, 1);
+            let mut v = [0u32; 4];
+            if vals != 0 { for k in 0..4u64 { v[k as usize] = cpu.mem.r32(vals + k * 4); } }
+            clear_uav(cpu, view, v, m == 52);
+            S_OK
+        }
+        107 => { // CSGetShader(out, instances, count)
+            let out = ca(cpu, 0);
+            let s = cpu.gfx.ctx11.get(&this).map(|c| c.cs).unwrap_or(0);
+            wptr(cpu, out, s);
+            S_OK
+        }
+        109 => { // CSGetConstantBuffers(start, count, out)
+            let start = ca(cpu, 0) as u32; let n = ca(cpu, 1) as u32; let out = ca(cpu, 2);
+            let ps: u64 = if cpu.mode == 32 { 4 } else { 8 };
+            for i in 0..n.min(16) {
+                let idx = (start + i) as usize;
+                if idx >= 16 || out == 0 { break; }
+                let v = cpu.gfx.ctx11.get(&this).map(|c| c.cs_cb[idx]).unwrap_or(0);
+                if ps == 4 { cpu.mem.w32(out + (i as u64) * 4, v as u32); }
+                else { cpu.mem.w64(out + (i as u64) * 8, v); }
+            }
+            S_OK
+        }
         74 => { let p = cpu.gfx.ctx11.get(&this).map(|c| c.ps).unwrap_or(0); wptr(cpu, ca(cpu, 0), p); S_OK }
         76 => { let p = cpu.gfx.ctx11.get(&this).map(|c| c.vs).unwrap_or(0); wptr(cpu, ca(cpu, 0), p); S_OK }
         78 => { let p = cpu.gfx.ctx11.get(&this).map(|c| c.il).unwrap_or(0); wptr(cpu, ca(cpu, 0), p); S_OK }
@@ -1171,7 +1295,7 @@ fn run_vertex(cpu: &Cpu, c: &Context11, vs: &Shader, layout: &[Elem11],
         if n == "SV_VERTEXID" { vm.v[r][0] = vi; }
         else if n == "SV_INSTANCEID" { vm.v[r][0] = inst; }
     }
-    let bd = Bindings { cb, tex, cmp_ref: 0.5 };
+    let bd = Bindings { cb, tex, cmp_ref: 0.5, uav: &[], tgsm: 0 };
     vm.run(&bd);
     let mut pos = [0f32; 4];
     if let Some(pr) = vs.pos_out {
@@ -1224,6 +1348,210 @@ fn depth_pass(func: u32, z: f32, old: f32) -> bool {
 }
 
 /// One draw call: VS per vertex, primitive assembly, rasterization, PS per pixel.
+// ---------------------------------------------------------------------------
+// compute: unordered-access views and Dispatch
+// ---------------------------------------------------------------------------
+
+/// CreateUnorderedAccessView. `desc` is a D3D11_UNORDERED_ACCESS_VIEW_DESC:
+/// Format, ViewDimension, then the per-dimension union (Buffer: FirstElement,
+/// NumElements, Flags; Texture2D: MipSlice).
+pub fn create_uav(cpu: &mut Cpu, dev: u64, res: u64, desc: u64) -> u64 {
+    let (fmt, dim, first, num, flags, mip) = if desc == 0 {
+        (0u32, 1u32, 0u32, 0xFFFF_FFFFu32, 0u32, 0u32)
+    } else {
+        let f = cpu.mem.r32(desc);
+        let d = cpu.mem.r32(desc + 4);
+        if d == 1 || d == 0 {
+            (f, 1, cpu.mem.r32(desc + 8), cpu.mem.r32(desc + 12), cpu.mem.r32(desc + 16), 0)
+        } else {
+            (f, d, 0, 1, 0, cpu.mem.r32(desc + 8))
+        }
+    };
+    let is_buf = cpu.gfx.buffers11.contains_key(&res);
+    let is_tex = cpu.gfx.surfaces.contains_key(&res);
+    if !is_buf && !is_tex { return 0; }
+    let mut counter = 0u64;
+    if let Some(b) = cpu.gfx.buffers11.get(&res) {
+        if b.misc & MISC_BUFFER_APPEND_CONSUME != 0 || flags & 2 != 0 {
+            counter = galloc(cpu, 16);
+            cpu.mem.w32(counter, 0);
+        }
+    }
+    let obj = make_com11(cpu, K_UAV, dev);
+    cpu.gfx.uavs11.insert(obj, Uav11 { res, fmt, dim, first, num, flags, mip, counter });
+    obj
+}
+
+/// Resolve a bound UAV into the addresses the shader VM works with.
+pub fn uav_bind(cpu: &Cpu, view: u64) -> UavBind {
+    let u = match cpu.gfx.uavs11.get(&view) { Some(u) => u.clone(), None => return UavBind::empty() };
+    if u.dim != 1 {
+        // texture view: integer coordinates address the surface directly
+        let s = match cpu.gfx.surfaces.get(&u.res) { Some(s) => s.clone(), None => return UavBind::empty() };
+        let mut b = UavBind::buffer(s.addr, (s.pitch as u64) * (s.h as u64), 0, u.fmt, 0);
+        b.texture = true; b.w = s.w; b.h = s.h; b.pitch = s.pitch; b.bpp = s.bpp as u32;
+        b.count = s.w * s.h;
+        return b;
+    }
+    let buf = match cpu.gfx.buffers11.get(&u.res) { Some(b) => b.clone(), None => return UavBind::empty() };
+    let raw = buf.misc & MISC_BUFFER_ALLOW_RAW != 0 || u.flags & 1 != 0;
+    let structured = !raw && buf.misc & MISC_BUFFER_STRUCTURED != 0 && buf.stride > 0;
+    let stride = if structured { buf.stride } else { 0 };
+    let unit: u64 = if raw { 4 } else if structured { buf.stride as u64 }
+                    else { dxbc::typed_elem_size(u.fmt) as u64 };
+    let unit = unit.max(1);
+    let skip = (u.first as u64) * unit;
+    if skip >= buf.size as u64 { return UavBind::empty(); }
+    let mut size = (buf.size as u64) - skip;
+    if u.num != 0xFFFF_FFFF && u.num > 0 {
+        let want = (u.num as u64) * unit;
+        if want < size { size = want; }
+    }
+    let mut flags = 0u32;
+    if raw { flags |= UAV_FLAG_RAW; }
+    if buf.misc & MISC_BUFFER_APPEND_CONSUME != 0 || u.flags & 2 != 0 {
+        flags |= UAV_FLAG_APPEND | UAV_FLAG_COUNTER;
+    }
+    let mut b = UavBind::buffer(buf.addr + skip, size, stride, u.fmt, flags);
+    b.counter = u.counter;
+    b
+}
+
+/// ClearUnorderedAccessView{Uint,Float}: fill the view with a four-component
+/// value. Float values are quantised for UNORM formats, taken as bits for
+/// integer/raw/structured views.
+pub fn clear_uav(cpu: &mut Cpu, view: u64, v: [u32; 4], float: bool) {
+    let b = uav_bind(cpu, view);
+    if b.addr == 0 || b.size == 0 { return; }
+    if b.texture {
+        let q = |x: u32| -> u32 {
+            let t = if float { fb(x) * 255.0 } else { x as f32 };
+            if t <= 0.0 { 0 } else if t >= 255.0 { 255 } else { t as u32 }
+        };
+        let px = (q(v[3]) << 24) | (q(v[0]) << 16) | (q(v[1]) << 8) | q(v[2]);
+        let res = cpu.gfx.uavs11.get(&view).map(|u| u.res).unwrap_or(0);
+        let masks = match cpu.gfx.surfaces.get(&res) { Some(s) => s.masks.clone(), None => MASK_ARGB };
+        for y in 0..b.h {
+            for x in 0..b.w {
+                write_px(&mut cpu.mem, b.addr, b.pitch, x, y, b.bpp, masks, px);
+            }
+        }
+        return;
+    }
+    let words = (b.size / 4) as u64;
+    if b.stride == 0 && b.fmt == 0 {
+        // raw / byte-address: repeat the four dwords
+        for i in 0..words { cpu.mem.w32(b.addr + i * 4, v[(i % 4) as usize]); }
+        return;
+    }
+    let unit: u64 = if b.stride > 0 { b.stride as u64 } else { dxbc::typed_elem_size(b.fmt) as u64 };
+    let unit = unit.max(4);
+    let n = b.size / unit;
+    for i in 0..n {
+        let a = b.addr + i * unit;
+        let per = (unit / 4).min(4) as usize;
+        for k in 0..per { cpu.mem.w32(a + (k as u64) * 4, v[k]); }
+    }
+}
+
+/// Run a compute shader over `gx * gy * gz` thread groups.
+///
+/// Invocations execute sequentially to completion, one group at a time, and
+/// each invocation's buffered stores are flushed before the next one starts.
+/// That makes UAV atomics, append/consume counters and group-shared memory
+/// behave correctly without a real barrier scheduler; `sync` is therefore a
+/// no-op. Divergent-barrier semantics are not modelled.
+pub fn dispatch_compute(cpu: &mut Cpu, ctx: u64, gx: u32, gy: u32, gz: u32) {
+    let c = match cpu.gfx.ctx11.get(&ctx) { Some(c) => c.clone(), None => return };
+    let shobj = match cpu.gfx.shaders11.get(&c.cs) { Some(s) => s.clone(), None => {
+        crate::win32::log_unimplemented(cpu, "d3d11", "Dispatch without a compute shader");
+        return;
+    } };
+    let sh = match &shobj.prog { Some(p) => p.clone(), None => return };
+    let (gx, gy, gz) = (gx.max(1), gy.max(1), gz.max(1));
+    let gs = [sh.group_size[0].max(1), sh.group_size[1].max(1), sh.group_size[2].max(1)];
+    let per_group = (gs[0] as u64) * (gs[1] as u64) * (gs[2] as u64);
+    let groups = (gx as u64) * (gy as u64) * (gz as u64);
+    if per_group > 1024 || groups > 65536 || groups * per_group > 1_000_000 {
+        crate::win32::log_unimplemented(cpu, "d3d11", "Dispatch larger than the software budget");
+        return;
+    }
+    let cb: Vec<u64> = c.cs_cb.iter()
+        .map(|&h| cpu.gfx.buffers11.get(&h).map(|b| b.addr).unwrap_or(0)).collect();
+    let uavs: Vec<UavBind> = c.cs_uav.iter().map(|&h| uav_bind(cpu, h)).collect();
+    let mut tex: Vec<Option<TexBind>> = Vec::new();
+    for i in 0..16 {
+        let srv = c.cs_srv[i];
+        let mut bind = None;
+        if srv != 0 {
+            if let Some(v) = cpu.gfx.views11.get(&srv) {
+                if let Some(s) = cpu.gfx.surfaces.get(&v.res) {
+                    bind = Some(TexBind { surf: s.clone(), filter: 0, addr_u: 4, addr_v: 4, max_lod: 1e30 });
+                }
+            }
+        }
+        tex.push(bind);
+    }
+    let tgsm_bytes = sh.tgsm_bytes();
+    let tgsm = if tgsm_bytes > 0 { galloc(cpu, tgsm_bytes) } else { 0 };
+    let mut runs = 0u64;
+    let mut dropped = 0u64;
+    for z in 0..gz {
+        for y in 0..gy {
+            for x in 0..gx {
+                if tgsm != 0 {
+                    for k in 0..(tgsm_bytes / 4) { cpu.mem.w32(tgsm + k * 4, 0); }
+                }
+                for tz in 0..gs[2] {
+                    for ty in 0..gs[1] {
+                        for tx in 0..gs[0] {
+                            let tid = [x * gs[0] + tx, y * gs[1] + ty, z * gs[2] + tz];
+                            let gtid = [tx, ty, tz];
+                            let gid = [x, y, z];
+                            let gindex = (tz * gs[1] + ty) * gs[0] + tx;
+                            let mut vm = Vm::new(cpu, &sh, 32);
+                            vm.tgsm = tgsm;
+                            vm.thread_id = tid;
+                            vm.group_thread_id = gtid;
+                            vm.group_id = gid;
+                            vm.group_index = gindex;
+                            // compute system values arrive through the input
+                            // signature, exactly like vertex attributes
+                            for si in &sh.inputs {
+                                let n = si.name.to_ascii_uppercase();
+                                let r = si.reg as usize;
+                                if r >= vm.v.len() { continue; }
+                                let val: [u32; 4] = if n == "SV_DISPATCHTHREADID" { [tid[0], tid[1], tid[2], 1] }
+                                    else if n == "SV_GROUPTHREADID" { [gtid[0], gtid[1], gtid[2], 1] }
+                                    else if n == "SV_GROUPID" { [gid[0], gid[1], gid[2], 1] }
+                                    else if n == "SV_GROUPINDEX" { [gindex, 0, 0, 0] }
+                                    else { continue };
+                                for k in 0..4usize {
+                                    if si.mask & (1 << k) != 0 { vm.v[r][k] = val[k]; }
+                                }
+                            }
+                            let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &uavs, tgsm };
+                            vm.run(&bd);
+                            let writes = std::mem::replace(&mut vm.writes, Vec::new());
+                            dropped += vm.dropped_writes;
+                            drop(vm);
+                            for &(a, v) in &writes { cpu.mem.w32(a, v); }
+                            runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        crate::win32::log_unimplemented(cpu, "d3d11", "compute invocation exceeded the store budget");
+    }
+    if let Some(slot) = cpu.gfx.ctx11.get_mut(&ctx) {
+        slot.dispatches += 1;
+        slot.cs_runs += runs;
+    }
+}
+
 pub fn draw(cpu: &mut Cpu, ctx: u64, count: u32, start: u32, base: i32,
             inst_start: u32, inst_count: u32, indexed: bool) {
     let mut c = match cpu.gfx.ctx11.get(&ctx) { Some(c) => c.clone(), None => return };
@@ -1417,7 +1745,7 @@ fn raster_tri(cpu: &mut Cpu, c: &mut Context11, target: &Surface, ps: &Option<Sh
                         vm.v[reg][k] = tb(v);
                     }
                 }
-                let bd = Bindings { cb: pcb, tex, cmp_ref: 0.5 };
+                let bd = Bindings { cb: pcb, tex, cmp_ref: 0.5, uav: &[], tgsm: 0 };
                 vm.run(&bd);
                 c.ps_runs += 1;
                 if vm.discarded { continue; }
@@ -1605,6 +1933,16 @@ mod tests {
         let dev = COM11_BASE + K_DEV * COM11_STRIDE;
         assert_eq!(com11_nargs(dev + 3), 4);   // CreateBuffer(3)
         assert_eq!(com11_nargs(dev + 40), 2);  // GetImmediateContext(1)
+        // stage 18: compute + UAV methods
+        assert_eq!(com11_nargs(dev + 8), 4);   // CreateUnorderedAccessView(3)
+        assert_eq!(com11_nargs(dev + 18), 5);  // CreateComputeShader(4)
+        assert_eq!(com11_nargs(ctx + 41), 4);  // Dispatch(3)
+        assert_eq!(com11_nargs(ctx + 42), 3);  // DispatchIndirect(2)
+        assert_eq!(com11_nargs(ctx + 49), 4);  // CopyStructureCount(3)
+        assert_eq!(com11_nargs(ctx + 51), 3);  // ClearUnorderedAccessViewUint(2)
+        assert_eq!(com11_nargs(ctx + 68), 5);  // CSSetUnorderedAccessViews(4)
+        assert_eq!(com11_nargs(ctx + 69), 4);  // CSSetShader(3)
+        assert_eq!(com11_nargs(ctx + 71), 4);  // CSSetConstantBuffers(3)
     }
 
     #[test]
@@ -1692,5 +2030,118 @@ mod tests {
         assert!(!depth_pass(2, 0.5, 0.5));               // LESS
         assert!(depth_pass(8, 2.0, 0.0));                // ALWAYS
         assert!(!depth_pass(1, 0.0, 1.0));               // NEVER
+    }
+
+    // ---- stage 18: compute dispatch ----
+
+    fn tokw(op: u32, words: &[u32]) -> Vec<u32> {
+        let mut v = vec![op | (((words.len() + 1) as u32) << 24)];
+        v.extend_from_slice(words);
+        v
+    }
+    /// u# with a write mask
+    fn uav_m(n: u32, mask: u32) -> Vec<u32> {
+        vec![3 | (mask << 4) | (dxbc::T_UAV << 12), n]
+    }
+    /// v0.x replicated to every lane
+    fn vx() -> Vec<u32> { vec![3 | (1 << 2) | (dxbc::T_INPUT << 12), 0] }
+    /// rN with a write mask
+    fn tw(n: u32, mask: u32) -> Vec<u32> { vec![3 | (mask << 4) | (dxbc::T_TEMP << 12), n] }
+    /// r0.y replicated to every lane
+    fn ry() -> Vec<u32> {
+        vec![3 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (dxbc::T_TEMP << 12), 0]
+    }
+    fn imm4(x: u32, y: u32, z: u32, w: u32) -> Vec<u32> {
+        vec![3 | (1 << 2) | (1 << 6) | (2 << 8) | (3 << 10) | (dxbc::T_IMM32 << 12), x, y, z, w]
+    }
+
+    #[test]
+    fn d3d11_compute_dispatch_structured() {
+        let mut c = cpu();
+        let dev = create_device11(&mut c, 0, FL_11_0);
+        let ctx = c.gfx.devices11.get(&dev).unwrap().ctx;
+        let buf = create_buffer_misc(&mut c, dev, 64, BIND_UNORDERED_ACCESS, 0, 16, 0,
+                                     MISC_BUFFER_STRUCTURED, 0);
+        let uav = create_uav(&mut c, dev, buf, 0);
+        assert!(uav != 0);
+        assert_eq!(c.gfx.com.get(&uav).unwrap().kind, 70 + K_UAV);
+
+        // data[gid].x = gid.x ; data[gid].y = gid.x + 100
+        let mut t = Vec::new();
+        let mut d = vec![3 | (1 << 2) | (1 << 6) | (2 << 8) | (3 << 10) | (dxbc::T_UAV << 12), 0];
+        d.push(16); d.push(0);
+        t.extend_from_slice(&tokw(dxbc::OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED, &d));
+        t.extend_from_slice(&tokw(dxbc::OP_DCL_THREAD_GROUP, &[4, 1, 1]));
+        t.extend_from_slice(&tokw(dxbc::OP_DCL_TEMPS, &[1]));
+        let mut w = tw(0, 1); w.extend_from_slice(&vx());
+        t.extend_from_slice(&tokw(dxbc::OP_MOV, &w));
+        let mut w = uav_m(0, 1); w.extend_from_slice(&vx());
+        w.extend_from_slice(&imm4(0, 0, 0, 0)); w.extend_from_slice(&tw(0, 1));
+        t.extend_from_slice(&tokw(dxbc::OP_STORE_STRUCTURED, &w));
+        let mut w = tw(0, 2); w.extend_from_slice(&vx()); w.extend_from_slice(&imm4(100, 100, 100, 100));
+        t.extend_from_slice(&tokw(dxbc::OP_IADD, &w));
+        let mut w = uav_m(0, 1); w.extend_from_slice(&vx());
+        w.extend_from_slice(&imm4(4, 0, 0, 0)); w.extend_from_slice(&ry());
+        t.extend_from_slice(&tokw(dxbc::OP_STORE_STRUCTURED, &w));
+        t.extend_from_slice(&tokw(dxbc::OP_RET, &[]));
+        let blob = dxbc::wrap_dxbc_cs(&t, &dxbc::build_sig(&[("SV_DispatchThreadID", 0, 0, 0x7)]));
+        let cs = make_com11(&mut c, K_CS, dev);
+        c.gfx.shaders11.insert(cs, Shader11 { pixel: false, prog: Shader::parse(&blob),
+                                              words: (blob.len() / 4) as u32 });
+        if let Some(x) = c.gfx.ctx11.get_mut(&ctx) { x.cs = cs; x.cs_uav[0] = uav; }
+
+        dispatch_compute(&mut c, ctx, 1, 1, 1);
+
+        let addr = c.gfx.buffers11.get(&buf).unwrap().addr;
+        for i in 0..4u64 {
+            assert_eq!(c.mem.r32(addr + i * 16), i as u32);
+            assert_eq!(c.mem.r32(addr + i * 16 + 4), i as u32 + 100);
+        }
+        let x = c.gfx.ctx11.get(&ctx).unwrap();
+        assert_eq!(x.dispatches, 1);
+        assert_eq!(x.cs_runs, 4);
+    }
+
+    #[test]
+    fn d3d11_uav_clear_raw_and_counter() {
+        let mut c = cpu();
+        let dev = create_device11(&mut c, 0, FL_11_0);
+        let buf = create_buffer_misc(&mut c, dev, 64, BIND_UNORDERED_ACCESS, 0, 0, 0,
+                                     MISC_BUFFER_ALLOW_RAW | MISC_BUFFER_APPEND_CONSUME, 0);
+        let uav = create_uav(&mut c, dev, buf, 0);
+        let u = c.gfx.uavs11.get(&uav).unwrap().clone();
+        assert!(u.counter != 0, "append/consume buffer must get a hidden counter");
+        let b = uav_bind(&c, uav);
+        assert_eq!(b.flags & UAV_FLAG_RAW, UAV_FLAG_RAW);
+        assert_eq!(b.flags & UAV_FLAG_APPEND, UAV_FLAG_APPEND);
+        assert_eq!(b.counter, u.counter);
+        assert_eq!(c.mem.r32(u.counter), 0);
+
+        clear_uav(&mut c, uav, [7, 8, 9, 10], false);
+        let addr = c.gfx.buffers11.get(&buf).unwrap().addr;
+        assert_eq!(c.mem.r32(addr), 7);
+        assert_eq!(c.mem.r32(addr + 4), 8);
+        assert_eq!(c.mem.r32(addr + 12), 10);
+        assert_eq!(c.mem.r32(addr + 16), 7); // pattern repeats
+    }
+
+    #[test]
+    fn d3d11_uav_view_window() {
+        let mut c = cpu();
+        let dev = create_device11(&mut c, 0, FL_11_0);
+        let buf = create_buffer_misc(&mut c, dev, 64, BIND_UNORDERED_ACCESS, 0, 0, 0, 0, 0);
+        let addr = c.gfx.buffers11.get(&buf).unwrap().addr;
+        let desc = galloc(&mut c, 20);
+        c.mem.w32(desc, 43);      // DXGI_FORMAT_R32_UINT
+        c.mem.w32(desc + 4, 1);   // D3D11_UAV_DIMENSION_BUFFER
+        c.mem.w32(desc + 8, 2);   // FirstElement
+        c.mem.w32(desc + 12, 4);  // NumElements
+        c.mem.w32(desc + 16, 0);  // Flags
+        let uav = create_uav(&mut c, dev, buf, desc);
+        let b = uav_bind(&c, uav);
+        assert_eq!(b.addr, addr + 8);
+        assert_eq!(b.size, 16);
+        assert_eq!(b.count, 4);
+        assert_eq!(b.fmt, 43);
     }
 }

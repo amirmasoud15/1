@@ -780,3 +780,112 @@ SPIR-Vِ ۶۴/۱۶ بیتی، atomic و subgroup. هرکدام صریحاً `E_N
 `VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گردانند و در لاگ ثبت می‌شوند. گام بعدی:
 کامپایلِ HLSL یا SM2/SM3 برای بازی‌های قدیمی‌تر، یا compute، یا بازپخشِ
 دِستراکتورِ C++ EH.
+
+---
+
+## مرحلهٔ ۳۰ — Compute shader + UAV در D3D11 و Vulkan (v۰.۲۴) ✅
+
+### هدف
+مسیرِ گرافیکیِ مرحلهٔ ۲۹ فقط draw بود: رأس → پیکسل → فریم‌بافر. بازی‌ها و
+موتورهای مدرن از **compute shader** و **unordered-access view (UAV)** برای
+پردازشِ عمومی روی GPU استفاده می‌کنند — particle، skinning، culling،
+post-process، ساختِ بافرِ indirect. این مرحله همان زیرساختِ نرم‌افزاری را به
+یک مسیرِ computeِ واقعی گسترش می‌دهد، در هر دو API، بدون GPU میزبان.
+
+### کارِ انجام‌شده
+
+**۱. ماشینِ DXBC (`src/dxbc.rs`):**
+- `Stage::Compute` با program-type `0x4353` و `wrap_dxbc_cs`/`wrap_dxbc_stage`
+  که برای SM5 chunkِ **SHEX** می‌سازند (نه SHDR) و امضاهای خالی را حذف می‌کنند.
+- declarationهای تازه: `dcl_thread_group` (اندازهٔ گروه)،
+  `dcl_uav_typed/raw/structured`، `dcl_tgsm_raw/structured` و
+  `dcl_resource_raw/structured`. پارسر حالا declarationهای تک-رجیستری را
+  به‌صورتِ موقعیتی می‌خواند تا فیلدهای اختیاری (stride/flags) به operand list نشت نکنند.
+- `Bindings` دو فیلدِ تازه گرفت: `uav: &[UavBind]` و `tgsm: u64`.
+  `UavBind` آدرس/اندازه/stride/format/flags و آدرسِ شمارندهٔ append/consume را
+  نگه می‌دارد؛ دسترسیِ خارج از محدوده آدرسِ ۰ می‌دهد (خواندن ۰، نوشتن drop) —
+  دقیقاً قاعدهٔ D3D11.
+- opcodeهای **۱۶۳..۱۹۰** پیش از skipِ declarationها اجرا می‌شوند:
+  `ld/store` روی UAV (typed/raw/structured)، هر ۲۱ فرمِ atomic
+  (AND/OR/XOR/IADD/IMAX/IMIN/UMAX/UMIN/CMP_STORE و فرم‌های imm که مقدارِ قبلی
+  را برمی‌گردانند)، `imm_atomic_alloc/consume` روی شمارندهٔ پنهان، و `sync`.
+- حافظهٔ مشترکِ گروه (TGSM): هر رجیستر با offsetِ شانزده‌بایتی تراز می‌شود،
+  bounds-checked، و `Shader::tgsm_bytes()` کلِ موردنیاز را می‌دهد.
+- **مدلِ اجرا**: نوشتن‌ها در یک logِ بافری (`Vm.writes`) جمع می‌شوند (سقف
+  ۲۶۲٬۱۴۴ نوشتن در هر invocation) و `mem32` پیش از خواندن از حافظهٔ مهمان،
+  log را از آخر به اول می‌کاود. dispatcher پس از هر invocation log را flush
+  می‌کند. چون invocationها به‌ترتیب و تا انتها اجرا می‌شوند، `sync` یک no-op
+  است و atomic/TGSM بدون زمان‌بندِ barrier واقعی coherent می‌مانند.
+
+**۲. لایهٔ D3D11 (`src/d3d11.rs`):**
+- دو kindِ تازه: `K_CS` و `K_UAV` (مجموع ۱۷ kind). `CreateComputeShader`
+  (متد ۱۸ دستگاه) حالا یک شیءِ واقعیِ `K_CS` می‌سازد.
+- `Buffer11.misc` و پرچم‌های `MISC_BUFFER_ALLOW_RAW/STRUCTURED/APPEND_CONSUME`؛
+  `CreateBuffer` فیلدِ misc را از `desc+16` می‌خواند.
+- `create_uav` (متد ۸ دستگاه): بافرِ typed/raw/structured و بافتِ 2D، با
+  پنجرهٔ `FirstElement`/`NumElements` و تخصیصِ شمارندهٔ پنهان برای بافرِ
+  append/consume.
+- متدهای context: `CSSetShaderResources` (۶۷)، `CSSetUnorderedAccessViews`
+  (۶۸، با initial counts که شمارنده را override می‌کند)، `CSSetShader` (۶۹)،
+  `CSSetConstantBuffers` (۷۱)، `Dispatch` (۴۱)، `DispatchIndirect` (۴۲)،
+  `CopyStructureCount` (۴۹)، `ClearUnorderedAccessViewUint/Float` (۵۱/۵۲)،
+  `CSGetShader` (۱۰۷) و `CSGetConstantBuffers` (۱۰۹).
+- `dispatch_compute`: برای هر گروه TGSM تازه تخصیص می‌یابد، برای هر thread
+  شناسه‌های thread/group را ست می‌کند، شیدر را اجرا می‌کند و نوشتن‌ها را flush
+  می‌کند. سقفِ بودجه: ۱۰۲ thread در گروه، ۶۵٬۵۳۶ گروه، یک میلیون invocation.
+
+**۳. ماشینِ SPIR-V (`src/spirv.rs`):**
+- `ExecutionMode LocalSize` پارس می‌شود (`Spv.local_size`) و BuiltInهای
+  compute (`NumWorkgroups`/`WorkgroupId`/`LocalInvocationId`/`GlobalInvocationId`/
+  `LocalInvocationIndex`) به `SpvInputs.builtin` می‌آیند.
+- حالتِ `compute`: نوشتن روی storage buffer به‌جای drop شدن، در یک logِ
+  بافری جمع می‌شود و `read_words` آن را می‌کاود؛ dispatcher flush می‌کند.
+- **atomicهای صحیح** (`OpAtomicLoad/Store/Exchange/CompareExchange/IIncrement/
+  IDecrement/IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/Xor`) روی همان log کار
+  می‌کنند و مقدارِ قبلی را برمی‌گردانند. `OpControlBarrier`/`OpMemoryBarrier`
+  no-op هستند (مدلِ ترتیبی). شمارهٔ opcodeها از **SPIRV-Headersِ رسمیِ
+  Khronos** گرفته شد (نه حدس).
+
+**۴. لایهٔ Vulkan (`src/vulkan.rs`):**
+- سه exportِ تازه: `vkCreateComputePipelines` (۶ پارامتر)، `vkCmdDispatch`
+  (۴)، `vkCmdDispatchIndirect` (۴) — مجموع **۹۴ export**. جدولِ `NARGS` و
+  routingِ پویای win32 خودکار آن‌ها را پوشش می‌دهند.
+- `VkPipeline.cs` و `VkCmd::Dispatch/DispatchIndirect`؛ `create_compute_pipelines`
+  ساختارِ `VkComputePipelineCreateInfo` را با آفست‌های x64/x86 می‌خواند.
+- `vk_dispatch` در بازپخشِ command buffer: کارگرها را با BuiltInهای compute
+  اجرا می‌کند و نوشتن‌های storage buffer را flush می‌کند؛
+  `DispatchIndirect` شمارشِ گروه‌ها را از بافرِ مهمان می‌خواند.
+
+### یک باگِ واقعی که پیدا و رفع شد
+با افزودنِ `K_CS`/`K_UAV`، دامنهٔ COMِ لایهٔ D3D11 به
+`COM11_BASE .. COM11_BASE + 17*200` یعنی **۸۰۰۰..۱۱۴۰** رسید. پایهٔ
+COMِ blobِ d3dcompiler روی **۸۶۰۰** بود — داخلِ همان دامنه. در نتیجه
+`win32::dispatch_thunk` اول بازوی D3D11 را match می‌کرد و هر فراخوانیِ
+`ID3D11Blob` به یک متدِ بافت هدایت می‌شد. پایهٔ blob به **۱۱۴۰۰** (بالای کلِ
+دامنهٔ D3D11) منتقل شد و شرطِ routing در win32 حالا از خودِ
+`K_COUNT * COM11_STRIDE` مشتق می‌شود، نه یک عددِ جادوییِ ۳۰۰۰.
+
+### اثبات
+- **۳۴۴ تست سبز**: ۲۸۸ واحد (۹ تستِ تازه: چهار ماشینِ DXBCِ compute، سه
+  D3D11ِ compute/UAV، یک SPIR-Vِ compute، یک Vulkanِ compute) + ۳۸ integration
+  (۳ تستِ تازه) + ۱۸ selftest.
+- **D3D11 از ABIِ COM**: تستِ integration یک بافرِ structured می‌سازد،
+  UAV و شیدرِ computeِ SM5 را از متدهای واقعیِ دستگاه خلق می‌کند،
+  `CSSetShader`/`CSSetUnorderedAccessViews`/`Dispatch` را از RCX/RDX/R8/R9 +
+  پشتهٔ سایه صدا می‌زند و می‌سنجد که `data[gid].x = gid` و
+  `data[gid].y = gid + 100` شد؛ شمارندهٔ append/consume با initial count،
+  `CopyStructureCount` و `ClearUnorderedAccessViewUint` هم جداگانه سنجیده می‌شوند.
+- **Vulkan از ABIِ صادراتی**: یک تست dispatchِ مستقیم و یک تست
+  `vkCmdDispatchIndirect` (شمارشِ گروه از بافرِ مهمان)؛ هر دو می‌سنجد که
+  نوشتنِ storage buffer و **atomicِ شمارنده** درست است (مجموعِ invocationها).
+- تستِ نگهبانِ `d3d11_arg_counts_exports_vs_com` حالا متدهای compute/UAV را
+  هم قفل می‌کند و `vulkan_stdcall_cleanup_matches_signature` هر ۹۴ export را.
+
+### صداقت
+مسیرِ compute پیاده شده، نه کلِ API. آنچه هنوز نیست: geometry/hull/domain،
+MSAA، چند render target، derivativeها، subgroup، SPIR-Vِ ۶۴/۱۶ بیتی،
+secondary command buffer، sparse/timeline semaphore، و کامپایلِ HLSL/SM2/SM3.
+مدلِ اجرا ترتیبی است (نه موازیِ واقعی)، پس raceهای برنامه‌نویسی‌شده و
+divergent-barrier معناشناسیِ سخت‌گیرانهٔ GPU را مدل نمی‌کند؛ برای بارِ کاریِ
+درست‌نوشته‌شده نتیجه یکسان است. هرچه پیاده نشده صریحاً `E_NOTIMPL` یا
+`VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گرداند و در لاگ ثبت می‌شود.

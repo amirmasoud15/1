@@ -605,17 +605,45 @@ comps/swizzle/mask/file/index-representation. جدولِ ۲۸۶ opcode از
 **`E_NOTIMPL`** برمی‌گردانند و یک هشدارِ `log_unimplemented` ثبت می‌کنند؛ هیچ
 ادعای دروغینی در کار نیست.
 
-**اثبات:** ۳۳۲ تست سبز (۲۷۹ واحد + ۳۵ integration + ۱۸ selftest).
-پنج تستِ integrationِ تازه: رندرِ گرادیانیِ دموی D3D11 از IAT/COM (بیش از ۵۰۰
+**Compute (مرحلهٔ ۱۸ / v0.24):** همان ماشین‌های DXBC و SPIR-V حالا
+entry pointِ compute را هم اجرا می‌کنند. در DXBC، `Stage::Compute`
+(program-type `0x4353`)، اندازهٔ گروه (`dcl_thread_group`)، UAVهای
+typed/raw/structured، حافظهٔ مشترکِ گروه (TGSM) و opcodeهای ۱۶۳..۱۹۰
+(ld/store، هر ۲۱ فرمِ atomic، append/consume، sync) پیاده شده‌اند؛
+شناسه‌های thread/group از امضای ورودی (`SV_DispatchThreadID` و غیره) می‌آیند.
+در SPIR-V، `LocalSize`، BuiltInهای compute، نوشتن روی storage buffer و
+atomicهای صحیح (`OpAtomicIAdd` و غیره، با شمارهٔ opcode از SPIRV-Headersِ
+رسمیِ Khronos) اضافه شد. **مدلِ اجرا ترتیبی است**: هر invocation تا انتها
+می‌رود و نوشتن‌های بافری‌اش پیش از invocationِ بعدی در حافظهٔ مهمان flush
+می‌شود؛ به همین دلیل atomic و TGSM بدون زمان‌بندِ barrier واقعی coherent
+می‌مانند و `sync`/`OpControlBarrier` یک no-op هستند. دسترسیِ خارج از
+محدودهٔ UAV آدرسِ ۰ می‌دهد (خواندن ۰، نوشتن drop) — قاعدهٔ D3D11. لایهٔ
+D3D11 متدهای `CreateComputeShader`/`CreateUnorderedAccessView`/`CSSet*`/
+`Dispatch`/`DispatchIndirect`/`ClearUnorderedAccessView*`/`CopyStructureCount`
+را با شمارندهٔ پنهانِ append/consume دارد و Vulkan سه exportِ
+`vkCreateComputePipelines`/`vkCmdDispatch`/`vkCmdDispatchIndirect` (۹۴ export).
+پایهٔ COMِ blobِ d3dcompiler از ۸۶۰۰ به **۱۱۴۰۰** منتقل شد چون دامنهٔ
+۱۷-kindِ D3D11 (۸۰۰..۱۱۴۰۰) روی آن افتاده بود و هر فراخوانیِ `ID3D11Blob`
+را به متدِ بافت هدایت می‌کرد؛ شرطِ routing حالا از `K_COUNT*COM11_STRIDE`
+مشتق می‌شود.
+
+**اثبات:** ۳۴۴ تست سبز (۲۸۸ واحد + ۳۸ integration + ۱۸ selftest).
+تست‌های integrationِ مرحلهٔ ۱۷: رندرِ گرادیانیِ دموی D3D11 از IAT/COM (بیش از ۵۰۰
 رنگِ متمایز = شیدرِ رأس و پیکسل واقعاً اجرا شدند)، هم‌ارزیِ JIT/مفسر روی همان
 دمو، چرخشِ back bufferِ DXGI، round-tripِ blob/part/strip، و یک زنجیرهٔ کاملِ
 Vulkan از `vkCreateInstance` تا `vkQueuePresentKHR` که **از روی ABIِ واقعیِ
 x64** (RCX/RDX/R8/R9 + پشتهٔ سایه) صدا زده می‌شود و پیکسل‌های مثلث را می‌سنجد.
+سه تستِ integrationِ مرحلهٔ ۱۸: dispatchِ computeِ D3D11 از ABIِ COM
+(structured UAV، شمارندهٔ append/consume، CopyStructureCount، ClearUAVUint) و
+دو مسیرِ computeِ Vulkan (مستقیم و `DispatchIndirect`) که نوشتنِ storage
+buffer و atomicِ شمارنده را می‌سنجند.
 تصویرِ قابل‌راستی‌آزمایی: `examples/d3d11demo_frame.png`.
 
-**صداقت:** این یک پیاده‌سازیِ **نرم‌افزاریِ مسیرِ گرافیکی** است، نه یک درایورِ
-کاملِ D3D11/Vulkan. compute/geometry/hull/domain، UAV، MSAA، multi-RT،
-derivativeها، secondary command buffer، sparse/timeline semaphore،
-SPIR-Vِ ۶۴/۱۶ بیتی، atomic و subgroup هنوز پیاده نشده‌اند؛ کامپایلِ HLSL و
-شیدرهای SM2/SM3 هم همین‌طور. هرچه پیاده نشده، صریحاً `E_NOTIMPL` یا
+**صداقت:** این یک پیاده‌سازیِ **نرم‌افزاریِ مسیرِ گرافیکی و compute** است، نه یک
+درایورِ کاملِ D3D11/Vulkan. compute و UAV و atomic ✅ (مرحلهٔ ۱۸)؛ اما
+geometry/hull/domain، MSAA، multi-RT، derivativeها، secondary command buffer،
+sparse/timeline semaphore، SPIR-Vِ ۶۴/۱۶ بیتی و subgroup هنوز پیاده نشده‌اند؛
+کامپایلِ HLSL و شیدرهای SM2/SM3 هم همین‌طور. مدلِ اجرای compute ترتیبی است
+(نه موازیِ واقعی)، پس raceهای برنامه‌نویسی‌شده و divergent-barrier را مدل
+نمی‌کند. هرچه پیاده نشده، صریحاً `E_NOTIMPL` یا
 `VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گرداند.

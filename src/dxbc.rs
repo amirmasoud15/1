@@ -109,7 +109,77 @@ pub struct SigElem {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Stage { Vertex, Pixel, Other }
+pub enum Stage { Vertex, Pixel, Compute, Other }
+
+/// A declared thread-group-shared-memory register (`g#`).
+#[derive(Clone, Copy)]
+pub struct TgsmDecl {
+    pub reg: u32,
+    pub bytes: u32,
+    /// structured stride in bytes; 0 means raw (dword indexed)
+    pub stride: u32,
+}
+
+/// A declared unordered-access view (`u#`).
+#[derive(Clone, Copy)]
+pub struct UavDecl {
+    pub reg: u32,
+    /// 0 = typed, 1 = raw, 2 = structured
+    pub kind: u32,
+    pub stride: u32,
+    pub flags: u32,
+}
+
+/// D3D11_BUFFER_UAV_FLAGS
+pub const UAV_FLAG_RAW: u32 = 1;
+pub const UAV_FLAG_APPEND: u32 = 2;
+pub const UAV_FLAG_COUNTER: u32 = 4;
+
+/// One bound unordered-access view, resolved by the compute dispatcher from
+/// the guest's `ID3D11UnorderedAccessView`. `addr` is guest memory: the VM
+/// buffers its stores and the dispatcher flushes them, so a dispatch never
+/// needs a mutable borrow of the CPU while a shader is running.
+#[derive(Clone)]
+pub struct UavBind {
+    pub addr: u64,
+    /// total addressable bytes (bounds checks drop out-of-range accesses)
+    pub size: u64,
+    pub count: u32,
+    /// structured stride in bytes (0 for raw/typed)
+    pub stride: u32,
+    pub fmt: u32,
+    pub flags: u32,
+    pub texture: bool,
+    pub w: u32,
+    pub h: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    /// guest address of the hidden append/consume counter (0 = none)
+    pub counter: u64,
+}
+
+impl UavBind {
+    pub fn buffer(addr: u64, size: u64, stride: u32, fmt: u32, flags: u32) -> UavBind {
+        let unit = if stride > 0 { stride as u64 } else { 4 };
+        let count = (size / unit) as u32;
+        UavBind { addr, size, count, stride, fmt, flags, texture: false,
+                  w: 0, h: 0, pitch: 0, bpp: 32, counter: 0 }
+    }
+    pub fn empty() -> UavBind { UavBind::buffer(0, 0, 0, 0, 0) }
+}
+
+/// Byte size of one element of a typed view, from its DXGI format.
+pub fn typed_elem_size(fmt: u32) -> u32 {
+    match fmt {
+        2 | 3 | 4 => 16,
+        6 | 7 | 8 => 12,
+        10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 => 8,
+        41 | 42 | 43 | 28 | 29 | 30 | 31 | 32 | 87 | 88 | 91 => 4,
+        85 | 55 | 54 | 56 | 57 => 2,
+        61 | 62 | 65 => 1,
+        _ => 16,
+    }
+}
 
 #[derive(Clone)]
 pub struct Shader {
@@ -130,6 +200,10 @@ pub struct Shader {
     /// input register carrying SV_Position (pixel stage)
     pub pos_in: Option<u32>,
     pub uses_depth: bool,
+    /// `dcl_thread_group x, y, z` (compute)
+    pub group_size: [u32; 3],
+    pub tgsm: Vec<TgsmDecl>,
+    pub uavs: Vec<UavDecl>,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -174,6 +248,7 @@ impl Shader {
         let ptype = (ver >> 16) & 0xFFFF;
         let stage = if ptype == 0xFFFE { Stage::Vertex }
                     else if ptype == 0xFFFF { Stage::Pixel }
+                    else if ptype == 0x4353 { Stage::Compute }
                     else { Stage::Other };
         // token 1 is the program length in DWORDs; instructions follow it
         let ntok = rd32(body, 4) as usize;
@@ -187,12 +262,21 @@ impl Shader {
             temps: 0, indexable: Vec::new(), cb_sizes: Vec::new(),
             resources: Vec::new(), samplers: Vec::new(),
             pos_out: None, pos_mask: 0, pos_in: None, uses_depth: false,
+            group_size: [1, 1, 1], tgsm: Vec::new(), uavs: Vec::new(),
         };
         if let Some((d2, s2)) = isgn { sh.inputs = parse_sig(&blob[d2..d2 + s2]); }
         if let Some((d2, s2)) = osgn { sh.outputs = parse_sig(&blob[d2..d2 + s2]); }
         sh.collect_decls();
         sh.link();
         Some(sh)
+    }
+
+    /// Total thread-group-shared memory this shader declares, 16-byte aligned
+    /// per register so the dispatcher can lay the registers out in one block.
+    pub fn tgsm_bytes(&self) -> u64 {
+        let mut n = 0u64;
+        for d in &self.tgsm { n += ((d.bytes as u64) + 15) & !15; }
+        n
     }
 
     fn collect_decls(&mut self) {
@@ -217,6 +301,38 @@ impl Shader {
                 }
                 OP_DCL_SAMPLER => {
                     if let Some(o) = ins.ops.get(0) { self.samplers.push(o.idx[0].imm); }
+                }
+                OP_DCL_THREAD_GROUP => {
+                    for k in 0..3usize {
+                        self.group_size[k] = ins.extra.get(k).copied().unwrap_or(1).max(1);
+                    }
+                }
+                OP_DCL_UNORDERED_ACCESS_VIEW_TYPED | OP_DCL_UNORDERED_ACCESS_VIEW_RAW
+                | OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED => {
+                    if let Some(o) = ins.ops.get(0) {
+                        let kind = if ins.op == OP_DCL_UNORDERED_ACCESS_VIEW_RAW { 1 }
+                                   else if ins.op == OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED { 2 }
+                                   else { 0 };
+                        // structured: extra[0] = stride, extra[1] = flags
+                        // raw:        extra[0] = flags
+                        let stride = if kind == 2 { ins.extra.get(0).copied().unwrap_or(0) } else { 0 };
+                        let flags = if kind == 2 { ins.extra.get(1).copied().unwrap_or(0) }
+                                    else { ins.extra.get(0).copied().unwrap_or(0) };
+                        self.uavs.push(UavDecl { reg: o.idx[0].imm, kind, stride, flags });
+                    }
+                }
+                OP_DCL_THREAD_GROUP_SHARED_MEMORY_RAW => {
+                    if let Some(o) = ins.ops.get(0) {
+                        let bytes = ins.extra.get(0).copied().unwrap_or(0);
+                        self.tgsm.push(TgsmDecl { reg: o.idx[0].imm, bytes, stride: 0 });
+                    }
+                }
+                OP_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED => {
+                    if let Some(o) = ins.ops.get(0) {
+                        let n = ins.extra.get(0).copied().unwrap_or(0);
+                        let st = ins.extra.get(1).copied().unwrap_or(0);
+                        self.tgsm.push(TgsmDecl { reg: o.idx[0].imm, bytes: n * st, stride: st });
+                    }
                 }
                 _ => {}
             }
@@ -336,8 +452,16 @@ fn all_raw(op: u32) -> bool {
         | OP_DCL_MAX_OUTPUT_VERTEX_COUNT | OP_DCL_INPUT_CONTROL_POINT_COUNT
         | OP_DCL_OUTPUT_CONTROL_POINT_COUNT | OP_DCL_GS_INPUT_PRIMITIVE
         | OP_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY | OP_DCL_TESS_DOMAIN
-        | OP_DCL_TESS_PARTITIONING | OP_DCL_TESS_OUTPUT_PRIMITIVE | OP_DCL_RESOURCE_RAW
+        | OP_DCL_TESS_PARTITIONING | OP_DCL_TESS_OUTPUT_PRIMITIVE | OP_DCL_THREAD_GROUP
         | OP_HS_DECLS | OP_HS_CONTROL_POINT_PHASE | OP_HS_FORK_PHASE | OP_HS_JOIN_PHASE)
+}
+
+/// Declarations that take exactly one register operand (`u#`, `g#`, `t#`)
+/// followed by a variable number of raw DWORDs. Parsing them positionally keeps
+/// optional trailing fields (stride, flags, return types) out of the operand
+/// list even when a producer omits them.
+fn one_operand_decl(op: u32) -> bool {
+    op >= OP_DCL_UNORDERED_ACCESS_VIEW_TYPED && op <= OP_DCL_RESOURCE_STRUCTURED
 }
 
 /// Raw DWORDs that follow the operands (declaration system-value ids, resource
@@ -375,6 +499,13 @@ fn parse_stream(t: &[u32]) -> Option<Vec<Instr>> {
         let lead = raw_lead(op);
         for _ in 0..lead { if p < stop { extra.push(t[p]); p += 1; } }
         if all_raw(op) {
+            while p < stop { extra.push(t[p]); p += 1; }
+        } else if one_operand_decl(op) {
+            if p < stop {
+                let (o, np) = parse_operand(t, p, stop)?;
+                ops.push(o);
+                p = np;
+            }
             while p < stop { extra.push(t[p]); p += 1; }
         } else {
             let trail = raw_trail(op);
@@ -484,6 +615,10 @@ pub struct Bindings<'a> {
     pub tex: &'a [Option<TexBind>],
     /// comparison reference for sample_c
     pub cmp_ref: f32,
+    /// bound unordered-access views, indexed by `u#` register
+    pub uav: &'a [UavBind],
+    /// guest base address of this group's shared memory (0 = none)
+    pub tgsm: u64,
 }
 
 pub struct Vm<'a> {
@@ -501,6 +636,17 @@ pub struct Vm<'a> {
     pub vertex_id: u32,
     pub instance_id: u32,
     pub prim_id: u32,
+    /// compute system values (SV_DispatchThreadID / GroupID / GroupThreadID)
+    pub thread_id: [u32; 3],
+    pub group_id: [u32; 3],
+    pub group_thread_id: [u32; 3],
+    pub group_index: u32,
+    /// guest base of this group's shared memory (set by the dispatcher)
+    pub tgsm: u64,
+    /// buffered 32-bit stores (guest address, value); the dispatcher flushes
+    /// these after the invocation returns
+    pub writes: Vec<(u64, u32)>,
+    pub dropped_writes: u64,
     steps: u64,
 }
 
@@ -534,6 +680,8 @@ impl<'a> Vm<'a> {
             icb: Vec::new(),
             discarded: false, depth: None, coverage: 0xFFFF_FFFF,
             vertex_id: 0, instance_id: 0, prim_id: 0,
+            thread_id: [0; 3], group_id: [0; 3], group_thread_id: [0; 3], group_index: 0,
+            tgsm: 0, writes: Vec::new(), dropped_writes: 0,
             steps: 0,
         }
     }
@@ -595,6 +743,14 @@ impl<'a> Vm<'a> {
             T_PRIMID => [self.prim_id, 0, 0, 0],
             T_RASTERIZER => [0, 0, 0, 0],
             T_COVERAGE => [self.coverage, 0, 0, 0],
+            T_THREAD_ID => [self.thread_id[0], self.thread_id[1], self.thread_id[2], 1],
+            T_TGSM => {
+                let reg = self.index(&o.idx[0]);
+                let elem = self.index(&o.idx[1]);
+                let a = self.tgsm_addr(bd, reg as u32, elem as u32, 0);
+                if a == 0 { [0; 4] }
+                else { [self.mem32(a), self.mem32(a + 4), self.mem32(a + 8), self.mem32(a + 12)] }
+            }
             _ => [0; 4],
         };
         let mut out = [0u32; 4];
@@ -639,6 +795,16 @@ impl<'a> Vm<'a> {
             }
             T_OUT_DEPTH => { self.depth = Some(f(val[0])); }
             T_COVERAGE => { self.coverage = val[0]; }
+            T_TGSM => {
+                let reg = self.index(&o.idx[0]);
+                let elem = self.index(&o.idx[1]);
+                let a = self.tgsm_base(reg as u32, elem as u32);
+                if a != 0 {
+                    for k in 0..4usize {
+                        if o.mask & (1u8 << k) != 0 { self.store32(a + (k as u64) * 4, val[k]); }
+                    }
+                }
+            }
             T_NULL => {}
             _ => {}
         }
@@ -670,6 +836,224 @@ impl<'a> Vm<'a> {
     }
 
     /// Run the program. Returns false if the invocation hit the step budget.
+    /// Read a dword, seeing this invocation's own buffered stores first so
+    /// read-after-write inside one invocation behaves like real memory.
+    fn mem32(&self, a: u64) -> u32 {
+        for &(addr, v) in self.writes.iter().rev() {
+            if addr == a { return v; }
+        }
+        self.cpu.mem.r32(a)
+    }
+
+    fn store32(&mut self, a: u64, v: u32) {
+        if a == 0 { return; }
+        if self.writes.len() >= 262_144 { self.dropped_writes += 1; return; }
+        self.writes.push((a, v));
+    }
+
+    fn tgsm_at(&self, base: u64, reg: u32, elem: u32, byte: u32) -> u64 {
+        if base == 0 { return 0; }
+        let mut off = 0u64;
+        for d in &self.sh.tgsm {
+            if d.reg == reg {
+                let st = if d.stride > 0 { d.stride } else { 4 };
+                let a = base + off + (elem as u64) * (st as u64) + (byte as u64);
+                if a + 4 > base + off + (d.bytes as u64) { return 0; }
+                return a;
+            }
+            off += ((d.bytes as u64) + 15) & !15;
+        }
+        0
+    }
+
+    fn tgsm_base(&self, reg: u32, elem: u32) -> u64 { self.tgsm_at(self.tgsm, reg, elem, 0) }
+
+    fn tgsm_addr(&self, bd: &Bindings, reg: u32, elem: u32, byte: u32) -> u64 {
+        let base = if self.tgsm != 0 { self.tgsm } else { bd.tgsm };
+        self.tgsm_at(base, reg, elem, byte)
+    }
+
+    fn uav_of(&self, bd: &Bindings, o: &Operand) -> UavBind {
+        let slot = self.index(&o.idx[0]);
+        match bd.uav.get(slot) { Some(u) => u.clone(), None => UavBind::empty() }
+    }
+
+    /// Byte address of one UAV element. Out-of-range accesses return 0, which
+    /// makes reads yield zero and drops writes — the D3D11 rule.
+    fn uav_addr(&self, u: &UavBind, index: u32, byte: u32) -> u64 {
+        if u.addr == 0 || u.size == 0 { return 0; }
+        let off = if u.flags & UAV_FLAG_RAW != 0 {
+            (index as u64) + (byte as u64)
+        } else {
+            let st = if u.stride > 0 { u.stride } else { typed_elem_size(u.fmt) };
+            if u.count > 0 && index >= u.count { return 0; }
+            (index as u64) * (st as u64) + (byte as u64)
+        };
+        if off + 4 > u.size { return 0; }
+        u.addr + off
+    }
+
+    /// Address of a typed texture UAV element from integer coordinates.
+    fn uav_tex_addr(&self, u: &UavBind, x: i32, y: i32) -> u64 {
+        if u.addr == 0 || !u.texture { return 0; }
+        if x < 0 || y < 0 || x >= u.w as i32 || y >= u.h as i32 { return 0; }
+        u.addr + (y as u64) * (u.pitch as u64) + (x as u64) * ((u.bpp / 8) as u64)
+    }
+
+    fn uav_load(&self, u: &UavBind, a: u64) -> [u32; 4] {
+        if a == 0 { return [0; 4]; }
+        match u.fmt {
+            41 => [self.mem32(a), 0, 0, 0x3F80_0000],
+            42 | 43 => [self.mem32(a), 0, 0, 1],
+            28 | 87 | 88 => {
+                let p = self.mem32(a);
+                let (r, g, bl) = if u.fmt == 28 {
+                    ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
+                } else {
+                    (p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF)
+                };
+                [b(r as f32 / 255.0), b(g as f32 / 255.0), b(bl as f32 / 255.0),
+                 b(((p >> 24) & 0xFF) as f32 / 255.0)]
+            }
+            _ => [self.mem32(a), self.mem32(a + 4), self.mem32(a + 8), self.mem32(a + 12)],
+        }
+    }
+
+    fn uav_store(&mut self, u: &UavBind, a: u64, v: [u32; 4], mask: u8) {
+        if a == 0 { return; }
+        match u.fmt {
+            41 | 42 | 43 => { if mask & 1 != 0 { self.store32(a, v[0]); } }
+            28 | 87 | 88 => {
+                let q = |x: u32| -> u32 {
+                    let t = f(x) * 255.0;
+                    if t <= 0.0 { 0 } else if t >= 255.0 { 255 } else { t as u32 }
+                };
+                let mut p = self.mem32(a);
+                let order = if u.fmt == 28 { [16u32, 8, 0, 24] } else { [0u32, 8, 16, 24] };
+                for k in 0..4usize {
+                    if mask & (1 << k) != 0 {
+                        let sh = order[k];
+                        p = (p & !(0xFFu32 << sh)) | (q(v[k]) << sh);
+                    }
+                }
+                self.store32(a, p);
+            }
+            _ => {
+                for k in 0..4usize {
+                    if mask & (1 << k) != 0 { self.store32(a + (k as u64) * 4, v[k]); }
+                }
+            }
+        }
+    }
+
+    /// One dword read-modify-write. Invocations run to completion in order, so
+    /// the buffered store log gives every later invocation the updated value.
+    fn atomic(&mut self, a: u64, op: u32, val: u32, cmp: u32) -> u32 {
+        if a == 0 { return 0; }
+        let old = self.mem32(a);
+        let new = match op {
+            OP_ATOMIC_AND | OP_IMM_ATOMIC_AND => old & val,
+            OP_ATOMIC_OR | OP_IMM_ATOMIC_OR => old | val,
+            OP_ATOMIC_XOR | OP_IMM_ATOMIC_XOR => old ^ val,
+            OP_ATOMIC_IADD | OP_IMM_ATOMIC_IADD => (old as i32).wrapping_add(val as i32) as u32,
+            OP_ATOMIC_IMAX | OP_IMM_ATOMIC_IMAX => (old as i32).max(val as i32) as u32,
+            OP_ATOMIC_IMIN | OP_IMM_ATOMIC_IMIN => (old as i32).min(val as i32) as u32,
+            OP_ATOMIC_UMAX | OP_IMM_ATOMIC_UMAX => old.max(val),
+            OP_ATOMIC_UMIN | OP_IMM_ATOMIC_UMIN => old.min(val),
+            OP_IMM_ATOMIC_EXCH => val,
+            OP_ATOMIC_CMP_STORE | OP_IMM_ATOMIC_CMP_EXCH => { if old == cmp { val } else { old } }
+            _ => old,
+        };
+        self.store32(a, new);
+        old
+    }
+
+    fn imm_of(&self, o: &Operand, bd: &Bindings) -> u32 {
+        if o.file == T_IMM32 { o.imm.get(0).copied().unwrap_or(0) } else { self.src(o, bd, true)[0] }
+    }
+
+    /// Execute one UAV / atomic / sync instruction (opcodes 163..=190).
+    fn uav_op(&mut self, ins: &Instr, bd: &Bindings) {
+        let op = ins.op;
+        let ops = &ins.ops;
+        // Threads run sequentially to completion, so group-shared memory is
+        // already coherent at every barrier; nothing to synchronise.
+        if op == OP_SYNC { return; }
+        if ops.is_empty() { return; }
+        let ui = match ops.iter().position(|o| o.file == T_UAV) { Some(i) => i, None => return };
+        let u = self.uav_of(bd, &ops[ui]);
+        let last = ops.len() - 1;
+
+        // ---- append / consume: operate on the hidden counter ----
+        if op == OP_IMM_ATOMIC_ALLOC || op == OP_IMM_ATOMIC_CONSUME {
+            if u.counter == 0 { self.dst_write(&ops[0], [0; 4], false); return; }
+            let old = self.mem32(u.counter);
+            let (res, next) = if op == OP_IMM_ATOMIC_ALLOC {
+                (old, old.wrapping_add(1))
+            } else {
+                (old.wrapping_sub(1), old.wrapping_sub(1))
+            };
+            self.store32(u.counter, next);
+            self.dst_write(&ops[0], [res, 0, 0, 0], false);
+            return;
+        }
+
+        // ---- loads ----
+        if op == OP_LD_UAV_TYPED || op == OP_LD_RAW || op == OP_LD_STRUCTURED {
+            if ops.len() < 3 { return; }
+            let coord = self.src(&ops[1], bd, true);
+            let a = if u.texture {
+                self.uav_tex_addr(&u, coord[0] as i32, coord[1] as i32)
+            } else {
+                let byte = if ui >= 3 { self.imm_of(&ops[2], bd) }
+                           else if u.stride > 0 { coord[1] } else { 0 };
+                self.uav_addr(&u, coord[0], byte)
+            };
+            let v = self.uav_load(&u, a);
+            self.dst_write(&ops[0], v, false);
+            return;
+        }
+
+        // ---- stores ----
+        if op == OP_STORE_UAV_TYPED || op == OP_STORE_RAW || op == OP_STORE_STRUCTURED {
+            if ops.len() < 3 { return; }
+            let coord = self.src(&ops[1], bd, true);
+            let val = self.src(&ops[last], bd, false);
+            let a = if u.texture {
+                self.uav_tex_addr(&u, coord[0] as i32, coord[1] as i32)
+            } else {
+                let byte = if ops.len() >= 4 { self.imm_of(&ops[2], bd) }
+                           else if u.stride > 0 { coord[1] } else { 0 };
+                self.uav_addr(&u, coord[0], byte)
+            };
+            let mask = if ops[0].mask != 0 { ops[0].mask } else { 0xF };
+            self.uav_store(&u, a, val, mask);
+            return;
+        }
+
+        // ---- atomics ----
+        if ops.len() <= ui + 1 { return; }
+        let coord = self.src(&ops[ui + 1], bd, true);
+        let vi = ui + 2;
+        let byte = if u.stride > 0 { coord[1] } else { 0 };
+        let a = if u.texture {
+            self.uav_tex_addr(&u, coord[0] as i32, coord[1] as i32)
+        } else {
+            self.uav_addr(&u, coord[0], byte)
+        };
+        let is_cmp = op == OP_ATOMIC_CMP_STORE || op == OP_IMM_ATOMIC_CMP_EXCH;
+        let (cmp, val) = if is_cmp && ops.len() >= 2 {
+            let c = self.src(&ops[last - 1], bd, true);
+            let v = self.src(&ops[last], bd, true);
+            (c[0], v[0])
+        } else if vi <= last {
+            (0, self.src(&ops[vi], bd, true)[0])
+        } else { (0, 0) };
+        let old = self.atomic(a, op, val, cmp);
+        // the imm_atomic_* forms return the previous value in operand 0
+        if ui == 1 { self.dst_write(&ops[0], [old, 0, 0, 0], false); }
+    }
+
     pub fn run(&mut self, bd: &Bindings) -> bool {
         let n = self.sh.code.len();
         let mut pc = 0usize;
@@ -766,6 +1150,12 @@ impl<'a> Vm<'a> {
                 OP_ENDSWITCH => { cond.pop(); pc += 1; continue; }
                 OP_CASE | OP_DEFAULT => { pc += 1; continue; }
                 _ => {}
+            }
+            // UAV loads/stores, atomics and barriers are executable even though
+            // their opcode numbers sit above the declaration block
+            if op >= OP_LD_UAV_TYPED && op <= OP_SYNC {
+                if active && !self.discarded { self.uav_op(ins, bd); }
+                pc += 1; continue;
             }
             if op >= OP_DCL_RESOURCE {
                 if op == OP_DCL_CONSTANT_BUFFER && !ins.ops.is_empty() {
@@ -950,15 +1340,31 @@ pub fn sample_surface(cpu: &Cpu, s: &Surface, u: f32, v: f32, filter: u32,
 /// Build a minimal DXBC container around a raw SM4/SM5 token stream. Used by the
 /// demo generator and by the tests; real games supply blobs from D3DCompile.
 pub fn wrap_dxbc(stage_pixel: bool, tokens: &[u32], isgn: &[u8], osgn: &[u8]) -> Vec<u8> {
-    let mut shdr = Vec::new();
     let ptype: u32 = if stage_pixel { 0xFFFF_0000 } else { 0xFFFE_0000 };
-    let ver = ptype | 0x40; // SM4.0
+    wrap_dxbc_stage(ptype, 4, tokens, isgn, osgn)
+}
+
+/// Wrap a compute-shader (SM5) token stream. `isgn` carries the system-value
+/// inputs (SV_DispatchThreadID / SV_GroupThreadID / SV_GroupID / SV_GroupIndex);
+/// compute shaders have no output signature.
+pub fn wrap_dxbc_cs(tokens: &[u32], isgn: &[u8]) -> Vec<u8> {
+    wrap_dxbc_stage(0x4353_0000, 5, tokens, isgn, &[])
+}
+
+/// General DXBC container builder: `ptype` is the program-type halfword
+/// (0xFFFE vertex, 0xFFFF pixel, 0x4353 compute) and `major` the shader model.
+pub fn wrap_dxbc_stage(ptype: u32, major: u32, tokens: &[u32], isgn: &[u8], osgn: &[u8]) -> Vec<u8> {
+    let mut shdr = Vec::new();
+    let ver = ptype | ((major & 0xF) << 4);
     shdr.extend_from_slice(&ver.to_le_bytes());
     shdr.extend_from_slice(&((tokens.len() + 2) as u32).to_le_bytes());
     for t in tokens { shdr.extend_from_slice(&t.to_le_bytes()); }
-    let chunks: Vec<(&[u8], Vec<u8>)> = vec![
-        (b"ISGN", isgn.to_vec()), (b"OSGN", osgn.to_vec()), (b"SHDR", shdr),
-    ];
+    let mut chunks: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    if !isgn.is_empty() { chunks.push((b"ISGN", isgn.to_vec())); }
+    if !osgn.is_empty() { chunks.push((b"OSGN", osgn.to_vec())); }
+    // SM5 programs live in SHEX; SM4 in SHDR
+    let cc: &[u8] = if major >= 5 { b"SHEX" } else { b"SHDR" };
+    chunks.push((cc, shdr));
     let n = chunks.len();
     let mut out = Vec::new();
     out.extend_from_slice(b"DXBC");
@@ -1361,7 +1767,7 @@ mod tests {
         let cpu = Cpu::new(GuestMemory::new());
         let cb: Vec<u64> = Vec::new();
         let tex: Vec<Option<TexBind>> = Vec::new();
-        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5 };
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &[], tgsm: 0 };
         let mut vm = Vm::new(&cpu, &sh, 4);
         vm.v[0] = [0x4000_0000, 0x4040_0000, 0x4080_0000, 0x3F80_0000]; // 2,3,4,1
         assert!(vm.run(&bd));
@@ -1389,7 +1795,7 @@ mod tests {
         let cpu = Cpu::new(GuestMemory::new());
         let cb: Vec<u64> = Vec::new();
         let tex: Vec<Option<TexBind>> = Vec::new();
-        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5 };
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &[], tgsm: 0 };
         let mut vm = Vm::new(&cpu, &sh, 4);
         vm.v[0] = [0x3F80_0000; 4];
         vm.v[1] = [0x4000_0000; 4]; // dot = 8 -> saturated to 1
@@ -1426,7 +1832,7 @@ mod tests {
         let cpu = Cpu::new(GuestMemory::new());
         let cb: Vec<u64> = Vec::new();
         let tex: Vec<Option<TexBind>> = Vec::new();
-        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5 };
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &[], tgsm: 0 };
         let mut vm = Vm::new(&cpu, &sh, 4);
         vm.v[1] = [0x3F80_0000, 0, 0, 0];
         assert!(vm.run(&bd));
@@ -1435,5 +1841,185 @@ mod tests {
         vm2.v[1] = [0, 0, 0, 0];
         assert!(vm2.run(&bd));
         assert_eq!(f(vm2.r[0][0]), 12.0); // 9 + 3
+    }
+
+    // ---- stage 18: compute / UAV ----
+
+    /// `u#` operand, full swizzle (so the write mask reads as 0xF)
+    fn uavop(n: u32) -> Vec<u32> {
+        vec![3 | (SEL_SWIZZLE << 2) | (1 << 6) | (2 << 8) | (3 << 10)
+             | (T_UAV << 12) | (IX_IMM32 << 22), n]
+    }
+    /// `v0.x` — every lane reads component x
+    fn vx() -> Vec<u32> {
+        vec![3 | (SEL_SWIZZLE << 2) | (T_INPUT << 12) | (IX_IMM32 << 22), 0]
+    }
+    /// `rN` with a write mask
+    fn tw(n: u32, mask: u32) -> Vec<u32> {
+        vec![3 | (SEL_MASK << 2) | (mask << 4) | (T_TEMP << 12) | (IX_IMM32 << 22), n]
+    }
+
+    /// A compute shader that stores through a raw UAV and then atomically adds
+    /// to the same dword, checking that the atomic sees the earlier store.
+    #[test]
+    fn dxbc_compute_raw_uav_store_and_atomic() {
+        let mut t = Vec::new();
+        t.extend_from_slice(&tok(OP_DCL_UNORDERED_ACCESS_VIEW_RAW, 0, &uavop(0)));
+        t.extend_from_slice(&tok(OP_DCL_THREAD_GROUP, 0, &[4, 1, 1]));
+        t.extend_from_slice(&tok(OP_DCL_TEMPS, 0, &[2]));
+        // mov r0.x, v0.x ; iadd r0.x, r0.x, l(1)
+        let mut w = tw(0, 1); w.extend_from_slice(&vx());
+        t.extend_from_slice(&tok(OP_MOV, 0, &w));
+        let mut w = tw(0, 1); w.extend_from_slice(&tw(0, 1)); w.extend_from_slice(&imm4(1, 1, 1, 1));
+        t.extend_from_slice(&tok(OP_IADD, 0, &w));
+        // store_raw u0, v0.x, r0.x
+        let mut w = uavop(0); w.extend_from_slice(&vx()); w.extend_from_slice(&tw(0, 1));
+        t.extend_from_slice(&tok(OP_STORE_RAW, 0, &w));
+        // imm_atomic_iadd r1.x, u0, v0.x, l(2)
+        let mut w = tw(1, 1); w.extend_from_slice(&uavop(0)); w.extend_from_slice(&vx());
+        w.extend_from_slice(&imm4(2, 2, 2, 2));
+        t.extend_from_slice(&tok(OP_IMM_ATOMIC_IADD, 0, &w));
+        // store_raw u0, l(16), r1.x   (the value the atomic returned)
+        let mut w = uavop(0); w.extend_from_slice(&imm4(16, 0, 0, 0)); w.extend_from_slice(&tw(1, 1));
+        t.extend_from_slice(&tok(OP_STORE_RAW, 0, &w));
+        t.extend_from_slice(&tok(OP_SYNC, 0, &[]));
+        t.extend_from_slice(&tok(OP_RET, 0, &[]));
+
+        let isgn = build_sig(&[("SV_DispatchThreadID", 0, 0, 0x7)]);
+        let blob = wrap_dxbc_cs(&t, &isgn);
+        let sh = Shader::parse(&blob).expect("parse cs");
+        assert_eq!(sh.stage, Stage::Compute);
+        assert_eq!(sh.major, 5);
+        assert_eq!(sh.group_size, [4, 1, 1]);
+        assert_eq!(sh.uavs.len(), 1);
+        assert_eq!(sh.uavs[0].kind, 1);
+
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.map(0x20_0000, 0x1000);
+        let uavs = vec![UavBind::buffer(0x20_0000, 256, 0, 0, UAV_FLAG_RAW)];
+        let cb: Vec<u64> = Vec::new();
+        let tex: Vec<Option<TexBind>> = Vec::new();
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &uavs, tgsm: 0 };
+        let mut vm = Vm::new(&cpu, &sh, 4);
+        vm.v[0] = [8, 0, 0, 1];
+        assert!(vm.run(&bd));
+        let writes = std::mem::replace(&mut vm.writes, Vec::new());
+        assert_eq!(vm.dropped_writes, 0);
+        drop(vm);
+        for &(a, v) in &writes { cpu.mem.w32(a, v); }
+        assert_eq!(cpu.mem.r32(0x20_0000 + 8), 11);  // 8+1 then +2
+        assert_eq!(cpu.mem.r32(0x20_0000 + 16), 9);  // value the atomic returned
+    }
+
+    /// Structured UAV addressing uses the stride, and out-of-range stores are
+    /// dropped rather than corrupting neighbouring memory.
+    #[test]
+    fn dxbc_compute_structured_stride_and_bounds() {
+        let mut t = Vec::new();
+        let mut d = uavop(0); d.push(16); d.push(0);   // stride 16, no flags
+        t.extend_from_slice(&tok(OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED, 0, &d));
+        t.extend_from_slice(&tok(OP_DCL_THREAD_GROUP, 0, &[1, 1, 1]));
+        // store_structured u0, v0.x, l(4), l(0xAABBCCDD)
+        let mut w = uavop(0); w.extend_from_slice(&vx());
+        w.extend_from_slice(&imm4(4, 0, 0, 0));
+        w.extend_from_slice(&imm4(0xAABB_CCDD, 0, 0, 0));
+        t.extend_from_slice(&tok(OP_STORE_STRUCTURED, 0, &w));
+        t.extend_from_slice(&tok(OP_RET, 0, &[]));
+        let blob = wrap_dxbc_cs(&t, &build_sig(&[("SV_DispatchThreadID", 0, 0, 0x7)]));
+        let sh = Shader::parse(&blob).expect("parse");
+        assert_eq!(sh.uavs[0].kind, 2);
+        assert_eq!(sh.uavs[0].stride, 16);
+
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.map(0x20_0000, 0x1000);
+        // two elements of 16 bytes
+        let uavs = vec![UavBind::buffer(0x20_0000, 32, 16, 0, 0)];
+        let cb: Vec<u64> = Vec::new();
+        let tex: Vec<Option<TexBind>> = Vec::new();
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &uavs, tgsm: 0 };
+        for (idx, expect) in [(1u32, true), (5u32, false)] {
+            let mut vm = Vm::new(&cpu, &sh, 4);
+            vm.v[0] = [idx, 0, 0, 1];
+            assert!(vm.run(&bd));
+            let writes = std::mem::replace(&mut vm.writes, Vec::new());
+            drop(vm);
+            for &(a, v) in &writes { cpu.mem.w32(a, v); }
+            if expect {
+                assert_eq!(cpu.mem.r32(0x20_0000 + 16 + 4), 0xAABB_CCDD);
+            } else {
+                assert_eq!(writes.len(), 0, "out-of-range store must be dropped");
+            }
+        }
+    }
+
+    /// Append/consume counters live in guest memory and move monotonically.
+    #[test]
+    fn dxbc_compute_append_consume_counter() {
+        let mut t = Vec::new();
+        t.extend_from_slice(&tok(OP_DCL_UNORDERED_ACCESS_VIEW_RAW, 0, &uavop(0)));
+        t.extend_from_slice(&tok(OP_DCL_TEMPS, 0, &[1]));
+        // imm_atomic_alloc r0.x, u0
+        let mut w = tw(0, 1); w.extend_from_slice(&uavop(0));
+        t.extend_from_slice(&tok(OP_IMM_ATOMIC_ALLOC, 0, &w));
+        // store_raw u0, l(0), r0.x
+        let mut w = uavop(0); w.extend_from_slice(&imm4(0, 0, 0, 0)); w.extend_from_slice(&tw(0, 1));
+        t.extend_from_slice(&tok(OP_STORE_RAW, 0, &w));
+        t.extend_from_slice(&tok(OP_RET, 0, &[]));
+        let blob = wrap_dxbc_cs(&t, &build_sig(&[("SV_DispatchThreadID", 0, 0, 0x7)]));
+        let sh = Shader::parse(&blob).expect("parse");
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.map(0x20_0000, 0x1000);
+        cpu.mem.w32(0x20_0100, 0);
+        let mut u = UavBind::buffer(0x20_0000, 64, 0, 0, UAV_FLAG_RAW | UAV_FLAG_APPEND);
+        u.counter = 0x20_0100;
+        let uavs = vec![u];
+        let cb: Vec<u64> = Vec::new();
+        let tex: Vec<Option<TexBind>> = Vec::new();
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &uavs, tgsm: 0 };
+        for i in 0..3u32 {
+            let mut vm = Vm::new(&cpu, &sh, 4);
+            assert!(vm.run(&bd));
+            let writes = std::mem::replace(&mut vm.writes, Vec::new());
+            drop(vm);
+            for &(a, v) in &writes { cpu.mem.w32(a, v); }
+            assert_eq!(cpu.mem.r32(0x20_0000), i);
+        }
+        assert_eq!(cpu.mem.r32(0x20_0100), 3);
+    }
+
+    /// Group-shared memory is addressed per register with its declared size.
+    #[test]
+    fn dxbc_compute_tgsm_layout() {
+        let mut t = Vec::new();
+        let mut g = vec![3 | (SEL_SWIZZLE << 2) | (1 << 6) | (2 << 8) | (3 << 10)
+                         | (T_TGSM << 12) | (IX_IMM32 << 22), 0];
+        g.push(64);                                    // 64 bytes of raw TGSM
+        t.extend_from_slice(&tok(OP_DCL_THREAD_GROUP_SHARED_MEMORY_RAW, 0, &g));
+        t.extend_from_slice(&tok(OP_DCL_TEMPS, 0, &[1]));
+        // mov g0[1], l(7,7,7,7)
+        let mut dstg = vec![3 | (SEL_MASK << 2) | (0xF << 4) | (T_TGSM << 12)
+                            | (1 << 20) | (IX_IMM32 << 22) | (IX_IMM32 << 25), 0, 1];
+        dstg.extend_from_slice(&imm4(7, 7, 7, 7));
+        t.extend_from_slice(&tok(OP_MOV, 0, &dstg));
+        t.extend_from_slice(&tok(OP_RET, 0, &[]));
+        let blob = wrap_dxbc_cs(&t, &build_sig(&[("SV_GroupIndex", 0, 0, 0x1)]));
+        let sh = Shader::parse(&blob).expect("parse");
+        assert_eq!(sh.tgsm.len(), 1);
+        assert_eq!(sh.tgsm[0].bytes, 64);
+        assert_eq!(sh.tgsm_bytes(), 64);
+        let mut cpu = Cpu::new(GuestMemory::new());
+        cpu.mem.map(0x20_0000, 0x1000);
+        let cb: Vec<u64> = Vec::new();
+        let tex: Vec<Option<TexBind>> = Vec::new();
+        let uavs: Vec<UavBind> = Vec::new();
+        let bd = Bindings { cb: &cb, tex: &tex, cmp_ref: 0.5, uav: &uavs, tgsm: 0x20_0000 };
+        let mut vm = Vm::new(&cpu, &sh, 4);
+        vm.tgsm = 0x20_0000;
+        assert!(vm.run(&bd));
+        let writes = std::mem::replace(&mut vm.writes, Vec::new());
+        drop(vm);
+        for &(a, v) in &writes { cpu.mem.w32(a, v); }
+        assert_eq!(cpu.mem.r32(0x20_0000 + 4), 7);
+        assert_eq!(cpu.mem.r32(0x20_0000), 0);
     }
 }
