@@ -538,3 +538,84 @@ LSLV/LSRV/ASRV (`0x1AC02000`)، `HS` به‌جای `LO` پس از ADDS (C=۱ ی�
 است — `MIN/MAX` (تفاوتِ NaN/±۰)، `CVTxx2SI` با گرد کردنِ غیرِ truncate،
 shuffle/unpack، `PCMPEQ*`، `PSHUFD` و SSE3/SSSE3/SSE4 هنوز مفسری‌اند؛ x87 و
 رشته‌ها هم همین‌طور.
+
+
+### DXGI + D3D11 + DXBC و Vulkan + SPIR-V — مرحلهٔ ۱۷ (v0.23)
+
+**چرا یک لایه، نه دو:** هر دو API روی **همان** رسترizerِ نرم‌افزاری و همان
+فریم‌بافرِ `Gfx` می‌نشینند که D3D7/D3D9 از آن استفاده می‌کنند. هیچ GPUِ میزبان،
+هیچ Vulkanِ میزبان و هیچ وابستگیِ تازه‌ای در کار نیست؛ سطحِ نرم‌افزاریِ موجود
+فقط یک front-endِ مدرن گرفت.
+
+**فضاهای COM:** هر خانوادهٔ COM یک بازهٔ thunkِ جدا دارد تا شمارهٔ متدها
+برخور نکند: DDraw در ۲۰۰، D3D9 در ۳۰۰۰، صدا در ۵۰۰۰، ورودی در ۶۰۰،
+WASAPI در ۶۴۰۰، **DXGI در ۷۲۰۰ (گام ۱۰۰)**، **D3D11 در ۸۰۰۰ (گام ۲۰۰)** و
+**blob در ۸۶۰۰**. ترتیب و تعدادِ آرگومانِ هر متد از **`d3d11.idl`/`dxgi.idl`ِ
+Wine** گرفته شد (نه حدس): `ID3D11Device` ۴۳ متد، `ID3D11DeviceContext` ۱۱۵ متد،
+`IDXGIOutput1` ۲۳ و `IDXGISwapChain1` ۲۹. جدولِ `com11_nargs`/`comx_nargs` همان
+چیزی است که پاک‌سازیِ پشتهٔ stdcall را در x86 درست نگه می‌دارد.
+
+**درسِ ABI که این مرحله آموخت:** توابعِ **صادراتیِ ساده** (`D3D11CreateDevice*`,
+`CreateDXGIFactory*`, `D3DCompile`, همهٔ `vk*`) `this` ندارند، پس پارامترِ `n`
+دقیقاً آرگومانِ `n` است؛ ولی **متدهای COM** یک `this` جلوتر دارند. یک تابعِ
+`arg`ِ مشترک با انحرافِ ۱ برای هر دو، swapchain را در خانهٔ device می‌نوشت و
+مهمان به آدرسِ صفر می‌پرید. حالا `pa()` (صادراتی) و `ca()` (COM) جدا هستند.
+همین انحراف در **پاک‌سازیِ پشتهٔ stdcall** هم تکرار شده بود: `vulkan::nargs`
+یک `1 +` اضافه داشت، پس هر `vk*` در x86 یک dwordِ زیادی pop می‌کرد. دو تستِ
+نگهبان (`vulkan_stdcall_cleanup_matches_signature` برای هر ۹۱ export و
+`d3d11_arg_counts_exports_vs_com`) این کلاس از باگ را می‌بندند.
+
+**DXBC (`src/dxbc.rs`):** تجزیهٔ کانتینرِ DXBC (چهارCCهای ISGN/OSGN/SHDR/SHEX/
+RDEF/STAT)، سپس رمزگشاییِ توکن‌های SM4/SM5: شمارهٔ opcode در ۱۱ بیتِ پایین،
+طولِ دستور در ۸ بیتِ بالا، و برای هر عملوند یک توکنِ ۳۲ بیتی با
+comps/swizzle/mask/file/index-representation. جدولِ ۲۸۶ opcode از
+**`dxbc_bytecode.h`ِ RenderDoc** استخراج شد. ماشینِ مجازی چهار-لینِ `u32` است
+(بیت‌های float دست‌نخورده می‌مانند) و مقصد همیشه عملوندِ **صفر** است.
+`link()` پرش‌های `if/else/endif/loop` را به اندیسِ دستور حل می‌کند.
+
+**درسِ هندل در برابر آدرس:** اسلات‌های `VSSetConstantBuffers` یک
+**هندلِ `ID3D11Buffer`** نگه می‌دارند، نه آدرسِ داده. پاس دادنِ همان هندل به
+ماشینِ مجازی باعث می‌شد شیدر به‌جای داده، **vtable** را بخواند؛ موقعیتِ رأس
+صفر می‌شد و مثلث پیش از رسترization حذف می‌شد. حالا `draw()` هر هندل را از
+`buffers11` به `addr` ترجمه می‌کند.
+
+**درسِ winding:** مثلثِ (-۰٫۸,-۰٫۸) → (۰٫۸,-۰٫۸) → (۰,۰٫۸) در NDCِ D3D
+پادساعت‌گرد است و با حالتِ پیش‌فرضِ rasterizer (`FrontCounterClockwise=FALSE`,
+`CullMode=BACK`) **باید** حذف شود. رسترizer درست بود؛ دموی نمونه غلط بود و
+ترتیبِ رأس‌ها اصلاح شد. همین اختلاف در Vulkan برعکس است چون +Y آن به پایین است.
+
+**SPIR-V (`src/spirv.rs` + `src/spirv_opcodes.rs`):** ۱۲۹ ثابتِ opcode از
+**گرامرِ رسمیِ `SPIRV-Headers`** تولید شد. تجزیه دو-گذره است چون طولِ آرایه
+می‌تواند به ثابتی اشاره کند که **بعد** از `OpTypeArray` تعریف می‌شود. هر
+`OpVariable`ِ سراسری باید به‌صورت **اشاره‌گر** در جدولِ مقدارها بنشیند
+(`Val{ty, w: vec![id, 0]}`) وگرنه `OpLoad`/`OpAccessChain` صفر می‌خوانند.
+`SpvVm` با `budget_hit` و `dropped_writes` حلقه‌های بی‌پایان و نوشتن‌های
+نامعتبر را به‌جای hang، صادقانه گزارش می‌کند.
+
+**Vulkan (`src/vulkan.rs`):** ۹۱ export با شمارهٔ thunkِ ۵۰۰..۵۹۰. برخلاف COM،
+هندل‌ها اشاره‌گرِ مهمان‌اند و در `cpu.vk.objs` زندگی می‌کنند. command bufferها
+**ضبط** می‌شوند (`VkCmd`) و در `vkQueueSubmit` **بازپخش** می‌شوند — همان مدلِ
+یک درایورِ واقعی. `vkBindImageMemory` تصویر را روی حافظهٔ دستگاه alias می‌کند
+تا نوشتن از هر دو طرف دیده شود. `vkQueuePresentKHR` سطحِ تصویر را در
+`gfx.surfaces` ثبت و به `present_surface` می‌دهد تا نمایشگرِ زنده همان را blit کند.
+
+**d3dcompiler (`src/d3dcompiler.rs`):** `CreateBlob`/`GetBlobPart`/`StripShader`
+روی کانتینرِ DXBC واقعی کار می‌کنند و سرایند (تعدادِ chunk، آفست‌ها، اندازهٔ کل)
+را بازنویسی می‌کنند. `D3DCompile`/`D3DPreprocess`/`D3DReflect`/`D3DDisassemble`
+**`E_NOTIMPL`** برمی‌گردانند و یک هشدارِ `log_unimplemented` ثبت می‌کنند؛ هیچ
+ادعای دروغینی در کار نیست.
+
+**اثبات:** ۳۳۲ تست سبز (۲۷۹ واحد + ۳۵ integration + ۱۸ selftest).
+پنج تستِ integrationِ تازه: رندرِ گرادیانیِ دموی D3D11 از IAT/COM (بیش از ۵۰۰
+رنگِ متمایز = شیدرِ رأس و پیکسل واقعاً اجرا شدند)، هم‌ارزیِ JIT/مفسر روی همان
+دمو، چرخشِ back bufferِ DXGI، round-tripِ blob/part/strip، و یک زنجیرهٔ کاملِ
+Vulkan از `vkCreateInstance` تا `vkQueuePresentKHR` که **از روی ABIِ واقعیِ
+x64** (RCX/RDX/R8/R9 + پشتهٔ سایه) صدا زده می‌شود و پیکسل‌های مثلث را می‌سنجد.
+تصویرِ قابل‌راستی‌آزمایی: `examples/d3d11demo_frame.png`.
+
+**صداقت:** این یک پیاده‌سازیِ **نرم‌افزاریِ مسیرِ گرافیکی** است، نه یک درایورِ
+کاملِ D3D11/Vulkan. compute/geometry/hull/domain، UAV، MSAA، multi-RT،
+derivativeها، secondary command buffer، sparse/timeline semaphore،
+SPIR-Vِ ۶۴/۱۶ بیتی، atomic و subgroup هنوز پیاده نشده‌اند؛ کامپایلِ HLSL و
+شیدرهای SM2/SM3 هم همین‌طور. هرچه پیاده نشده، صریحاً `E_NOTIMPL` یا
+`VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گرداند.

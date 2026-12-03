@@ -127,6 +127,7 @@ pub struct Cpu {
     pub next_stub: u32,
     /// Graphics subsystem (GDI / DirectDraw / D3D7) — stage 4.
     pub gfx: crate::gdi::Gfx,
+    pub vk: crate::vulkan::VkState,
     pub audio: crate::audio::Audio,
     pub input: crate::input::Input,
     /// Stage 8: registry / COM / shell / file-mapping / env state.
@@ -190,6 +191,7 @@ impl Cpu {
             profiling: false, thunk_counts: HashMap::new(),
             modules: Vec::new(), builtin_modules: std::collections::HashMap::new(),
             gfx: crate::gdi::Gfx::new(),
+            vk: crate::vulkan::VkState::new(),
             audio: crate::audio::Audio::new(),
             input: crate::input::Input::new(),
             registry: crate::registry::Registry::new(),

@@ -86,6 +86,21 @@ pub struct Gfx {
     pub comc_ready: bool,
     pub fonts: HashMap<u64, Font>,
     pub pens: HashMap<u64, Pen>,
+    // DXGI + Direct3D 11 (stage 17)
+    pub swapchains: HashMap<u64, crate::dxgi::SwapChain>,
+    pub swap_rtvs: HashMap<u64, u64>,
+    pub devices11: HashMap<u64, crate::d3d11::Device11>,
+    pub ctx11: HashMap<u64, crate::d3d11::Context11>,
+    pub buffers11: HashMap<u64, crate::d3d11::Buffer11>,
+    pub shaders11: HashMap<u64, crate::d3d11::Shader11>,
+    pub layouts11: HashMap<u64, Vec<crate::d3d11::Elem11>>,
+    pub views11: HashMap<u64, crate::d3d11::View11>,
+    pub samplers11: HashMap<u64, crate::d3d11::Sampler11>,
+    pub rasts11: HashMap<u64, crate::d3d11::Rast11>,
+    pub blends11: HashMap<u64, crate::d3d11::Blend11>,
+    pub dstates11: HashMap<u64, crate::d3d11::DepthState11>,
+    pub comx_ready: bool,
+    pub com11_ready: bool,
 }
 
 impl Gfx {
@@ -99,6 +114,11 @@ impl Gfx {
             devices9: HashMap::new(), vb9: HashMap::new(), ib9: HashMap::new(),
             shaders9: HashMap::new(), com9_ready: false, coma_ready: false, comw_ready: false, comi_ready: false, comc_ready: false,
             fonts: HashMap::new(), pens: HashMap::new(),
+            swapchains: HashMap::new(), swap_rtvs: HashMap::new(),
+            devices11: HashMap::new(), ctx11: HashMap::new(), buffers11: HashMap::new(),
+            shaders11: HashMap::new(), layouts11: HashMap::new(), views11: HashMap::new(),
+            samplers11: HashMap::new(), rasts11: HashMap::new(), blends11: HashMap::new(),
+            dstates11: HashMap::new(), comx_ready: false, com11_ready: false,
         }
     }
 }

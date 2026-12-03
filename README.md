@@ -136,12 +136,35 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   جذرِ **مقصد** را می‌گرفت نه **منبع**. هر دو با تستِ رگرسیونِ اختصاصی پوشش داده شدند.
   اختلافِ NaNِ منفی بین x86 و ARM (`FSQRT` مقدارِ +NaN می‌دهد) نیز با انتقالِ بیتِ علامت
   از منبع به نتیجه رفع شد
+- ✅ **DXGI + Direct3D 11 + مفسرِ DXBC (جدید در ۰.۲۳)**: بزرگ‌ترین جهشِ گرافیکیِ
+  پروژه — `dxgi.dll` (کارخانه/آداپتور/خروجی/swapchain با `Present`/`ResizeBuffers`/
+  `GetDesc1`)، `d3d11.dll` (`ID3D11Device` با ۴۳ متد و `ID3D11DeviceContext` با
+  ۱۱۵ متد، بافر/بافت/view/input-layout/sampler/blend/rasterizer/depth-stencil) و
+  یک **مفسرِ بایت‌کدِ DXBC (SM4/SM5)** با ۲۸۶ opcode: حساب، منطق، مقایسه،
+  جریانِ کنترل (if/else/loop/switch)، نمونه‌گیریِ بافت، constant bufferها و
+  امضاهای ISGN/OSGN. مسیرِ کاملِ `D3D11CreateDeviceAndSwapChain` → بافر رأس →
+  شیدر → `Draw` → `Present` روی همان رسترizerِ نرم‌افزاری اجرا می‌شود. دموی
+  `examples/d3d11demo.exe` یک مثلثِ گرادیانیِ RGB را با شیدرِ رأس/پیکسلِ واقعی
+  رندر می‌کند (`examples/d3d11demo_frame.png`)
+- ✅ **Vulkan + مفسرِ SPIR-V (جدید در ۰.۲۳)**: `vulkan-1.dll` با **۹۱ export** —
+  instance/physical device/device/queue، حافظه و `MapMemory`، بافر/تصویر/view،
+  swapchainِ ویندوزی (`vkCreateWin32SurfaceKHR`/`vkCreateSwapchainKHR`/
+  `vkAcquireNextImageKHR`/`vkQueuePresentKHR`)، render pass/framebuffer،
+  pipeline layout و graphics pipeline، descriptor setها و push constantها، و
+  ضبط/بازپخشِ command buffer (`vkCmdDraw`/`DrawIndexed`/`CopyBufferToImage`/
+  `Clear*`). شیدرها با یک **ماشینِ مجازیِ SPIR-V** اجرا می‌شوند (۱۲۹ opcode:
+  حسابِ float/int، تبدیل‌ها، access chain، composite، کنترلِ جریان، تصویر و
+  BuiltInها). خروجی روی همان فریم‌بافرِ نرم‌افزاری present می‌شود
+- ✅ **d3dcompiler (جدید در ۰.۲۳)**: `D3DCreateBlob`/`ID3D11Blob`،
+  `D3DGetBlobPart` (ISGN/OSGN/PCSG/SHDR/STAT/RDEF) و `D3DStripShader` با
+  بازنویسیِ درستِ سرایندِ DXBC. کامپایلِ HLSL (`D3DCompile`) هنوز پیاده نشده و
+  **صادقانه `E_NOTIMPL` برمی‌گرداند** — شیدرها باید از پیش کامپایل‌شده باشند
 - ✅ **حمل‌پذیری سه‌معماری**: مفسر قابل‌حمل روی Linux **x86 / x64 / ARM64** با
   معناشناسی یکسان (اثبات‌شده با تستِ هم‌ارزی مفسر/JIT)؛ JIT روی میزبان x86-64 و AArch64
 
 آنچه هنوز کار **نمی‌کند** (نقشهٔ راه):
 
-- ❌ Vulkan/SM2-SM3 کامل (گرافیک/صدای نرم‌افزاریِ GDI/DDraw/D3D7/D3D9/DirectSound/XAudio2/WASAPI ✅)
+- ❌ کامپایلِ HLSL و شیدرهای SM2/SM3 (DXBCِ SM4/SM5 ✅ در ۰.۲۳)؛ compute/geometry/tessellation و UAV/MSAA در D3D11 و Vulkan (مسیرِ گرافیکیِ core ✅ در ۰.۲۳)
 - ❌ سطح کامل syscallهای NT و پوشش صددرصدیِ همهٔ توابع kernel32/user32/gdi32 (۳۹۳ thunk ✅)
 - ❌ بازپخش destructor/unwind-map در C++ EH و epilog-scanning (catch کاملِ C++ EH ✅ در ۰.۱۹؛ SEH x64/x86 ✅)
 - ❌ اجرای مهمانِ ARM64 (فعلاً فقط تشخیص داده می‌شود؛ شتابِ میزبانِ ARM64 ✅ در ۰.۲۰) و دستورات پیشرفتهٔ AVX/AVX-512
@@ -188,6 +211,11 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
 | `tools/arm64_run.py` | اجراکنندهٔ user-modeٔ ARM64 روی Unicorn (بارگذار ELF + syscallهای لینوکس) |
 | `src/unwind.rs`/`src/cxxeh.rs`/`src/ldr.rs`/`src/rsrc.rs` | SEH x64 جدولی + C++ EH (تطبیق catch)، ماژول‌های LDR/PEB، منابع `.rsrc`/رشته/آیکون/version |
 | `src/parallel.rs` | تبدیل موازی فریم‌بافر به RGBA روی ریسمان‌های میزبان (snapshot + باندهای سطری) |
+| `src/dxgi.rs`/`src/d3d11.rs` | DXGI (کارخانه/آداپتور/swapchain) و Direct3D 11 (device/context/بافر/بافت/view/state) روی رسترizer نرم‌افزاری |
+| `src/dxbc.rs` | مفسرِ بایت‌کدِ DXBC (SM4/SM5، ۲۸۶ opcode) با امضاها، constant buffer و نمونه‌گیریِ بافت |
+| `src/vulkan.rs` | Vulkan 1.x: ۹۱ export، شیء/دستگاه/swapchain/pipeline/command buffer و بازپخشِ draw |
+| `src/spirv.rs` | تجزیه و ماشینِ مجازیِ SPIR-V (۱۲۹ opcode) برای شیدرهای Vulkan |
+| `src/d3dcompiler.rs` | blob/part/strip روی کانتینرِ DXBC (کامپایلِ HLSL هنوز `E_NOTIMPL`) |
 | `src/audio.rs` | میکسر نرم‌افزاری DirectSound8/XAudio2/winmm/WASAPI (۸/۱۶/۲۴/۳۲-بیتی + float) |
 | `src/profile.rs`/`src/appprofile.rs` | پروفایل hotspot (`simorgh profile`) و پروفایل هر برنامه (`<exe>.simorgh`) |
 | `src/display.rs` | نمایشگر زندهٔ فریم‌بافر نرم‌افزاری + سرور HTTP فقط-std (canvas مرورگر، ورودی) |
@@ -306,7 +334,7 @@ simorgh run program.exe --no-jit   # اجرای فقط-مفسر (قابل‌حم
 simorgh game game.exe --port 8080  # اجرای بازی با نمایشگر زندهٔ مرورگر
 simorgh profile app.exe --top 10 # گزارش hotspotهای thunk/JIT یک اجرا
 simorgh profile app.exe --json   # همان گزارش به‌صورت JSON برای ابزارها
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۰۱)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۳۲)
 ```
 
 <div dir="rtl">
@@ -323,6 +351,7 @@ simorgh run examples/hello32.exe   # برنامهٔ ۳۲ بیتی (stdcall) → 
 simorgh game examples/game.exe --port 8080   # بازی Pong روی ۱۲۰ FPS (نمایشگر زنده)
 simorgh run examples/wasapidemo.exe --echo   # صدای WASAPI → WASAPI OK (تون ۴۴۰ هرتز)
 simorgh run examples/cxxehdemo.exe --echo    # پرتاب/گرفتن C++ → CXX EH OK (catch کلاس پایه)
+simorgh run examples/d3d11demo.exe --echo    # D3D11 + DXGI + DXBC → مثلثِ گرادیانی (۳۲۰×۲۴۰)
 ```
 
 <div dir="rtl">
@@ -392,8 +421,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۲۵۳ تست واحد + ۳۰ تست integration (۲۸۳؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، شیفت/IMUL/ADC، رندر، پروفایل، موازی، WASAPI، فایل‌سیستم، C++ EH)
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۰۱)
+cargo test          # ۲۷۹ تست واحد + ۳۵ تست integration (۳۱۴؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، DXBC/D3D11/DXGI، SPIR-V/Vulkan، رندر، WASAPI، فایل‌سیستم، C++ EH)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۳۲)
 ```
 
 <div dir="rtl">
@@ -412,19 +441,20 @@ simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مج�
 **مرحلهٔ ۱۳ — C++ EH کاملِ catch (v0.19.0)** و **مرحلهٔ ۱۴ — JIT بومیِ AArch64
 (v0.20.0)** و **مرحلهٔ ۱۵ — اجرای بومیِ ARM64 + کراس‌بیلد + پوششِ گسترده‌تر
 (v0.21.0)** و **مرحلهٔ ۱۶ — ALU هشت/شانزده-بیتی + هستهٔ SSE روی AArch64
-(v0.22.0)** (مجموع ۳۰۱ تست سبز).
+(v0.22.0)** و **مرحلهٔ ۱۷ — DXGI + Direct3D 11 + DXBC و Vulkan + SPIR-V
+(v0.23.0)** (مجموع ۳۳۲ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
 ۱. **گسترش سطح Win32** — فایل/حافظه/رجیستری/پردازش به‌صورت بومی در Rust.
 ۲. **گسترش پوشش JIT** — REP/STOS و شیفت‌های حافظه‌ای برای fallback صفر (SSE بسته‌ای ✅ در ۰.۹).
 ۳. **شتابِ ARM64** روی میزبان ARM64 ✅ در ۰.۲۰ (JIT بومیِ AArch64، اثبات روی Unicorn/QEMU)؛ گام بعد اجرای مهمانِ ARM64 و AVX/AVX-512.
-۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰ و D3D9 ✅ در ۰.۱۱؛ گام بعد ترجمهٔ کاملِ SM2/SM3 و نگاشت DXGI/Direct3D به Vulkan میزبان.
+۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰، D3D9 ✅ در ۰.۱۱ و **DXGI/D3D11/DXBC + Vulkan/SPIR-V ✅ در ۰.۲۳** (نرم‌افزاری، بدون GPU میزبان)؛ گام بعد کامپایلِ HLSL، SM2/SM3 و compute/UAV/MSAA.
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ و **WASAPI ✅ در ۰.۱۷** (IMMDeviceEnumerator/IAudioClient/render+capture) با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد افکت‌های XAudio2 و WASAPI exclusive.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.
 ۸. **SEH x64 + بارگذار کامل** — جدول `.pdata/.xdata`/raise64/DispatchException، LDR/PEB، TLS و callbackها، delay-import و منابع `.rsrc` ✅ در ۰.۱۵؛ C++ EH کاملِ catch ✅ در ۰.۱۹ و bound import ✅ در ۰.۱۸؛ گام بعد بازپخش destructor و epilog-scanning.
-۹. **کارایی + تجربهٔ کاربری** — رسترizer موازی میزبان، کش JIT با eviction داغ/سرد، `simorgh profile`، پروفایل هر برنامه و UX تک‌دستوری ✅ در ۰.۱۶؛ گام بعد زمان‌بند موازی مهمان و Vulkan.
+۹. **کارایی + تجربهٔ کاربری** — رسترizer موازی میزبان، کش JIT با eviction داغ/سرد، `simorgh profile`، پروفایل هر برنامه و UX تک‌دستوری ✅ در ۰.۱۶؛ Vulkan ✅ در ۰.۲۳؛ گام بعد زمان‌بند موازی مهمان.
 ۱۰. **سطح کامل NT syscall** و سازگاری با برنامه‌های پیچیده‌تر.
 
 هر مرحله، همان مدل حافظه و همان لایهٔ thunk را حفظ می‌کند — این یعنی

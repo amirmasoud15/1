@@ -641,7 +641,7 @@ ARM64؛ پس MIPSِ واقعیِ سخت‌افزار نیستند و فقط نس
 - **مارشالینگِ مشترک**: `ctx_load`/`ctx_store` حالا تنها راهِ ورود/خروجِ وضعیت
   هستند و هر دو مسیرِ بومی و emulated از آن استفاده می‌کنند.
 
-### سه باگِ واقعی که پیدا و رفع شد
+### چهار باگِ واقعی که پیدا و رفع شد
 1. **`CF` در `SHL` مفسرِ x86 یک بیت جابه‌جا بود**: فرمول بیتِ `bits-cnt+1` را
    می‌آزمود نه `bits-cnt`. نمونه: `shl eax,1` روی ``0x80000001`` باید CF=۱ بدهد و
    CF=۰ می‌داد. JITِ x64 چون شیفتِ بومی emit می‌کند درست بود، پس دو مسیر با هم
@@ -683,4 +683,100 @@ ARM64؛ پس MIPSِ واقعیِ سخت‌افزار نیستند و فقط نس
 با گرد کردنِ غیرِ truncate (به حالتِ گرد کردنِ مهمان بستگی دارد)، shuffle/unpack،
 مقایسه‌های بسته‌ای (`PCMPEQ*`)، `PSHUFD`، و SSE3/SSSE3/SSE4 همچنان به مفسر
 برمی‌گردند. x87 و عملیاتِ رشته‌ای هم هنوز مفسری‌اند. گام بعدی: بنچمارک روی
-سخت‌افزارِ واقعیِ ARM64، یا Vulkan/DXGI/D3D11، یا replayِ دِستراکتورِ C++ EH.
+سخت‌افزارِ واقعیِ ARM64، یا replayِ دِستراکتورِ C++ EH (Vulkan/DXGI/D3D11 در
+مرحلهٔ ۲۹ انجام شد — زیر).
+
+
+---
+
+## مرحلهٔ ۲۹ — DXGI + Direct3D 11 + DXBC و Vulkan + SPIR-V (v۰.۲۳) ✅
+
+### هدف
+بازی‌های ویندوزیِ پس از ۲۰۱۰ تقریباً همه روی D3D11 یا Vulkan اجرا می‌شوند. تا
+پیش از این مرحله سقفِ گرافیکیِ سیمرغ D3D9 بود. هدف: یک front-endِ مدرن روی
+**همان** رسترizerِ نرم‌افزاری — بدون GPUِ میزبان و بدون وابستگیِ تازه.
+
+### کارِ انجام‌شده
+- **`src/dxgi.rs`** — کارخانه (`CreateDXGIFactory`/`1`/`2`)، آداپتور، خروجی،
+  swapchain (`Present`/`Present1`/`GetBuffer`/`ResizeBuffers`/`GetDesc1`) و
+  `IDXGIDevice1`. بازهٔ thunkِ ۷۲۰۰ با گامِ ۱۰۰؛ ۵ نوع شیء.
+- **`src/d3d11.rs`** — `ID3D11Device` (۴۳ متد) و `ID3D11DeviceContext`
+  (۱۱۵ متد): بافر، بافتِ ۱D/۲D/۳D، SRV/RTV/DSV/UAV، input layout، شیدرهای
+  VS/PS/GS/HS/DS/CS (فقط VS/PS اجرا می‌شوند)، sampler، blend/rasterizer/
+  depth-stencil state، `Draw`/`DrawIndexed`/`DrawInstanced`،
+  `UpdateSubresource`/`Map`/`Unmap`/`CopyResource`، viewport/scissor،
+  `ClearRenderTargetView`/`ClearDepthStencilView`. بازهٔ ۸۰۰۰ با گامِ ۲۰۰.
+- **`src/dxbc.rs`** — مفسرِ بایت‌کدِ SM4/SM5 با **۲۸۶ opcode** (جدول از
+  RenderDoc)، تجزیهٔ عملوند (swizzle/mask/index-relative/modifier)،
+  امضاهای ISGN/OSGN، constant buffer، نمونه‌گیریِ بافت با فیلتر و address mode،
+  و جریانِ کنترلِ if/else/loop/switch.
+- **`src/spirv.rs` + `src/spirv_opcodes.rs`** — تجزیه و ماشینِ مجازیِ SPIR-V
+  با **۱۲۹ opcode** (از گرامرِ رسمیِ Khronos): انواع، ثابت‌ها، اشاره‌گرها و
+  access chain، حسابِ float/int، تبدیل‌ها، composite، کنترلِ جریان، تصویر،
+  BuiltInها (Position/FragCoord/VertexIndex/InstanceIndex) و `discard`.
+- **`src/vulkan.rs`** — **۹۱ export**: instance/device/queue، حافظه،
+  بافر/تصویر/view، surface و swapchainِ ویندوزی، render pass/framebuffer،
+  pipeline layout و graphics pipeline، descriptor set/push constant،
+  ضبط و بازپخشِ command buffer، `vkQueueSubmit`/`vkQueuePresentKHR` و
+  `vkGet*ProcAddr` که واقعاً thunk برمی‌گرداند.
+- **`src/d3dcompiler.rs`** — blob/part/strip با بازنویسیِ سرایندِ DXBC؛
+  کامپایلِ HLSL صادقانه `E_NOTIMPL`.
+- **`tools/gen_d3d11demo.rs` → `examples/d3d11demo.exe`** — یک PE32 واقعی
+  (۲۷۱۹ بایت) که از IAT، `D3D11CreateDeviceAndSwapChain` را صدا می‌زند،
+  بافر رأس و constant buffer می‌سازد، شیدرِ رأس/پیکسلِ SM4 را از blob
+  بار می‌کند و ۸ فریم `Clear` + `Draw(3,0)` + `Present(1,0)` می‌زند.
+
+### سه باگِ واقعی که پیدا و رفع شد
+1. **انحرافِ ۱ در ABIِ صادراتی در برابر COM**: یک تابعِ آرگومانِ مشترک برای
+   هر دو استفاده می‌شد. متدهای COM یک `this` اضافه دارند ولی
+   `D3D11CreateDeviceAndSwapChain` نه؛ نتیجه این بود که swapchain در خانهٔ
+   device نوشته می‌شد، `ppImmediateContext` مقدارِ feature level می‌گرفت و
+   مهمان با اولین `GetBuffer` به آدرسِ **صفر** می‌پرید (`opcode 0x16 at
+   0x4000D1` — راه رفتن روی سرایندِ PE از آدرسِ صفر). حالا `pa()` و `ca()` جدا هستند.
+2. **هندلِ بافر به‌جای آدرسِ داده**: `VSSetConstantBuffers` هندلِ
+   `ID3D11Buffer` را ذخیره می‌کند؛ ماشینِ مجازیِ DXBC همان را آدرسِ حافظه
+   می‌گرفت و به‌جای داده، vtable را می‌خواند. `w` خروجیِ رأس ≈ ۰ می‌شد و
+   مثلث در مرحلهٔ clip حذف می‌شد. `draw()` حالا هندل‌ها را به `addr` ترجمه می‌کند.
+3. **آفستِ IAT در مولدِ دمو**: آرایه‌های اشاره‌گر **بعد** از اولین
+   `build_pe32` ساخته می‌شدند، پس RVAی IAT در passِ دوم ۱۲ بایت جابه‌جا می‌شد
+   و `call [iat]` به خانهٔ صفر می‌رفت. حالا همهٔ داده‌ها پیش از اولین build
+   تخصیص می‌یابند.
+
+4. **پاک‌سازیِ پشتهٔ stdcall در Vulkan یک واحد زیاد بود**: جدولِ `NARGS`
+   تعدادِ پارامترهای واقعیِ هر export را درست داشت، ولی `nargs()` مثلِ مسیرِ
+   COM یک `1 +` رویش می‌گذاشت. در x86 یعنی هر `vk*` یک dwordِ اضافه از پشته
+   برمی‌داشت و پشتهٔ مهمان را خراب می‌کرد. Vulkan `this` ندارد — device/queue/
+   command buffer خودش پارامترِ صفر است. حالا `nargs()` دقیقاً همان تعدادِ
+   پارامتر است و تستِ `vulkan_stdcall_cleanup_matches_signature` برای **هر ۹۱
+   export** این برابری را با `win32::stdcall_nargs` می‌سنجد. دو شمارندهٔ
+   صادراتیِ دیگر هم اصلاح شد: `D3DPreprocess` (۹→۷) و
+   `D3D11On12CreateDevice` (۹→۱۰). تستِ `d3d11_arg_counts_exports_vs_com`
+   تفاوتِ «صادراتی در برابر COM» را برای همیشه قفل می‌کند.
+
+### یک «باگ» که باگ نبود
+مثلثِ دمو در NDC پادساعت‌گرد بود و رسترizer آن را درست **cull** می‌کرد
+(`CullMode=BACK`, `FrontCounterClockwise=FALSE`). رفتارِ سیمرغ با D3D11ِ واقعی
+یکی است؛ ترتیبِ رأس‌های دمو اصلاح شد، نه رسترizer.
+
+### اثبات
+- **۳۳۲ تست سبز**: ۲۷۹ واحد (۲۲ تستِ تازه برای d3d11/dxgi/spirv/vulkan/d3dcompiler)
+  + ۳۵ integration (۵ تستِ تازه) + ۱۸ selftest.
+- **دموی D3D11 از IAT/COM**: ۳ فریمِ ۳۲۰×۲۴۰، بیش از ۵۰۰ رنگِ متمایز در
+  فریم‌بافر (یعنی شیدرِ رأس، درون‌یابیِ رسترizer و شیدرِ پیکسل هر سه اجرا
+  شدند)، خروجیِ ۰، و **هم‌ارزیِ کاملِ JIT و مفسر**.
+- **زنجیرهٔ کاملِ Vulkan از ABIِ واقعی**: تستِ integration همهٔ ساختارها را
+  با آفست‌های **x64** می‌چیند و از RCX/RDX/R8/R9 + پشتهٔ سایه صدا می‌زند:
+  instance → physical device → device → queue → surface → swapchain →
+  image view → render pass → framebuffer → دو ماژولِ SPIR-V → pipeline →
+  command buffer → submit → present؛ سپس پیکسل‌های مثلثِ نارنجی و رنگِ clear
+  را در تصویرِ present‌شده می‌شمارد.
+- تصویرِ قابل‌راستی‌آزمایی: `examples/d3d11demo_frame.png`.
+
+### صداقت
+مسیرِ **گرافیکیِ** core پیاده شده، نه کلِ API. آنچه هنوز نیست: کامپایلِ HLSL،
+شیدرهای SM2/SM3، compute/geometry/hull/domain، UAV، MSAA، چند render target،
+derivative، secondary command buffer، sparse binding، timeline semaphore،
+SPIR-Vِ ۶۴/۱۶ بیتی، atomic و subgroup. هرکدام صریحاً `E_NOTIMPL` یا
+`VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گردانند و در لاگ ثبت می‌شوند. گام بعدی:
+کامپایلِ HLSL یا SM2/SM3 برای بازی‌های قدیمی‌تر، یا compute، یا بازپخشِ
+دِستراکتورِ C++ EH.

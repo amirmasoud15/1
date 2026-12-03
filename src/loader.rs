@@ -32,6 +32,8 @@ const BUILTIN_DLLS: &[&str] = &[
     "bcrypt.dll", "setupapi.dll", "imm32.dll", "uxtheme.dll", "dwmapi.dll",
     "opengl32.dll", "glu32.dll", "mss32.dll", "binkw32.dll", "userenv.dll",
     "netapi32.dll", "iphlpapi.dll", "dnsapi.dll", "rasapi32.dll", "wintrust.dll",
+    "vulkan-1.dll", "d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll",
+    "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "dxcore.dll",
 ];
 
 #[derive(Clone)]

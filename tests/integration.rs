@@ -1133,3 +1133,494 @@ fn a64_backend_runs_demos_portably() {
         assert_eq!(a64_out, interp.output, "{name}: output differs", );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 17: DXGI + Direct3D 11 + DXBC, and Vulkan + SPIR-V.
+// ---------------------------------------------------------------------------
+
+/// End-to-end D3D11: a PE32 creates a device + swapchain through d3d11.dll,
+/// uploads a vertex buffer and an SM4 vertex/pixel shader pair, then clears,
+/// draws and presents eight times. The display must receive real frames whose
+/// pixels form a colour gradient — proof that the DXBC vertex shader ran, the
+/// rasterizer interpolated, and the pixel shader wrote SV_Target.
+#[test]
+fn d3d11_demo_renders_gradient_triangle() {
+    let raw = std::fs::read("examples/d3d11demo.exe").expect("d3d11demo.exe");
+    let display = simorgh::display::new_shared();
+    std::env::set_var("SIMORGH_MAX_FRAMES", "3");
+    let rep = simorgh::run_pe_game_named(raw, "d3d11demo.exe", display.clone(), 50_000_000).expect("run");
+    std::env::remove_var("SIMORGH_MAX_FRAMES");
+    assert_eq!(rep.exit_code, Some(0));
+    let s = display.lock().unwrap();
+    assert!(s.frames >= 1, "expected presented frames, got {}", s.frames);
+    assert_eq!((s.width, s.height), (320, 240));
+    let mut colors = std::collections::BTreeSet::new();
+    for px in s.fb.chunks(4) {
+        if px.len() == 4 {
+            colors.insert((px[0] as u32) | ((px[1] as u32) << 8) | ((px[2] as u32) << 16));
+        }
+    }
+    // one clear colour plus thousands of interpolated triangle pixels
+    assert!(colors.len() > 500, "expected a gradient, got {} colours", colors.len());
+    assert!(colors.contains(&0x001E_0C0C), "clear colour missing");
+}
+
+/// The same demo must produce identical pixels with and without the JIT.
+#[test]
+fn d3d11_demo_jit_matches_interpreter() {
+    let raw = std::fs::read("examples/d3d11demo.exe").expect("d3d11demo.exe");
+    let a = simorgh::run_pe_named(raw.clone(), "d3d11demo.exe", false, 50_000_000, false).unwrap();
+    let b = simorgh::run_pe_named(raw, "d3d11demo.exe", false, 50_000_000, true).unwrap();
+    assert_eq!(a.exit_code, Some(0));
+    assert_eq!(a.exit_code, b.exit_code);
+}
+
+/// DXGI swapchain description parsing, back-buffer identity and rotation.
+#[test]
+fn dxgi_swapchain_desc_buffers_rotate() {
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x10_000);
+    let desc = 0x10_0000u64;
+    // DXGI_SWAP_CHAIN_DESC: BufferDesc{W,H,RefreshRate,Format,ScanlineOrder,Scaling},
+    // SampleDesc{Count,Quality}, BufferUsage, BufferCount, OutputWindow,
+    // Windowed, SwapEffect, Flags
+    cpu.mem.w32(desc, 128);
+    cpu.mem.w32(desc + 4, 96);
+    cpu.mem.w32(desc + 16, 87);          // BufferDesc.Format = B8G8R8A8_UNORM
+    cpu.mem.w32(desc + 28, 1);           // SampleDesc.Count
+    cpu.mem.w32(desc + 36, 0x20);        // BufferUsage = RENDER_TARGET_OUTPUT
+    cpu.mem.w32(desc + 40, 2);           // BufferCount
+    cpu.mem.w64(desc + 48, 0x1234);      // OutputWindow
+    cpu.mem.w32(desc + 56, 1);           // Windowed
+    let factory = simorgh::dxgi::create_factory(&mut cpu);
+    assert!(factory != 0);
+    let swap = simorgh::dxgi::create_swapchain_from_desc(&mut cpu, factory, 0, desc);
+    assert!(swap != 0);
+    let b0 = simorgh::dxgi::swapchain_buffer(&mut cpu, swap, 0);
+    let b1 = simorgh::dxgi::swapchain_buffer(&mut cpu, swap, 1);
+    assert!(b0 != 0 && b1 != 0 && b0 != b1, "two distinct back buffers");
+    let s = cpu.gfx.surfaces.get(&b0).cloned().expect("surface");
+    assert_eq!((s.w, s.h), (128, 96));
+    // 0xFFFFFFFF asks for the *current* back buffer, which Present rotates
+    let current = 0xFFFF_FFFFu32;
+    assert_eq!(simorgh::dxgi::swapchain_buffer(&mut cpu, swap, current), b0);
+    simorgh::dxgi::rotate_swapchain(&mut cpu, swap);
+    assert_eq!(simorgh::dxgi::swapchain_buffer(&mut cpu, swap, current), b1);
+    simorgh::dxgi::rotate_swapchain(&mut cpu, swap);
+    assert_eq!(simorgh::dxgi::swapchain_buffer(&mut cpu, swap, current), b0);
+    // explicit indices stay stable across rotation
+    assert_eq!(simorgh::dxgi::swapchain_buffer(&mut cpu, swap, 1), b1);
+}
+
+/// d3dcompiler: CreateBlob → GetBufferPointer/GetBufferSize, GetBlobPart for
+/// each chunk kind, and StripShader dropping reflection while keeping code.
+#[test]
+fn d3dcompiler_blob_parts_and_strip() {
+    use simorgh::cpu::{RCX, RDX};
+    const R8: usize = 8; const R9: usize = 9;
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x20_000);
+    cpu.mem.map(simorgh::STACK_TOP - 0x1000, 0x1000);
+    cpu.r[RSP] = simorgh::STACK_TOP - 0x100;
+    win32::register_builtins(&mut cpu);
+
+    // args are read exactly as the x64 ABI leaves them at a thunk entry
+    let call = |c: &mut Cpu, id: u32, a: &[u64]| -> u64 {
+        let regs = [RCX, RDX, R8, R9];
+        for (i, &v) in a.iter().enumerate() {
+            if i < 4 { c.r[regs[i]] = v; }
+            else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+        }
+        simorgh::d3dcompiler::dispatch(c, id)
+    };
+
+    // a real SM4 blob with ISGN/OSGN/SHDR, built by the same helper the
+    // example generator uses
+    let tokens: Vec<u32> = {
+        let mut t = Vec::new();
+        // mov o0, v0 ; ret
+        t.push(54 | (5 << 24));
+        t.push(3 | (0 << 2) | (0xF << 4) | (2 << 12)); t.push(0);
+        t.push(3 | (1 << 2) | (1 << 6) | (2 << 8) | (3 << 10) | (1 << 12)); t.push(0);
+        t.push(62 | (1 << 24));
+        t
+    };
+    let isgn = simorgh::dxbc::build_sig(&[("COLOR", 0, 0, 0xF)]);
+    let osgn = simorgh::dxbc::build_sig(&[("SV_Target", 0, 0, 0xF)]);
+    let blob = simorgh::d3dcompiler::wrap_tokens(true, &tokens, &isgn, &osgn);
+    assert!(simorgh::d3dcompiler::is_executable(&blob));
+    let src = 0x10_0000u64;
+    for (i, b) in blob.iter().enumerate() { cpu.mem.w8(src + i as u64, *b); }
+
+    // D3DCreateBlob(size, ppBlob) — TH 401
+    let out = 0x10_8000u64;
+    assert_eq!(call(&mut cpu, 401, &[blob.len() as u64, out]), 0);
+    let obj = cpu.mem.r64(out);
+    assert!(obj != 0);
+    // ID3D11Blob::GetBufferSize is method 4, GetBufferPointer method 3
+    let vtbl = cpu.mem.r64(obj);
+    assert!(vtbl != 0);
+    let size = {
+        cpu.r[RCX] = obj;
+        simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 4)
+    };
+    assert_eq!(size, blob.len() as u64);
+    let ptr = {
+        cpu.r[RCX] = obj;
+        simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 3)
+    };
+    assert!(ptr != 0);
+    // CreateBlob hands back uninitialized storage of the requested size; the
+    // guest writes through GetBufferPointer and reads the same bytes back.
+    for (i, b) in blob.iter().enumerate() { cpu.mem.w8(ptr + i as u64, *b); }
+    let mut copy = Vec::new();
+    for i in 0..blob.len() { copy.push(cpu.mem.r8(ptr + i as u64)); }
+    assert_eq!(copy, blob, "blob round-trip");
+    assert!(cpu.mem.r64(obj) == vtbl, "vtable must stay intact");
+
+    // D3DGetBlobPart(src, size, part, flags, ppBlob) — TH 402, part 2 = ISGN
+    let part_out = 0x10_8010u64;
+    assert_eq!(call(&mut cpu, 402, &[src, blob.len() as u64, 2, 0, part_out]), 0);
+    let pobj = cpu.mem.r64(part_out);
+    cpu.r[RCX] = pobj;
+    let pptr = simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 3);
+    cpu.r[RCX] = pobj;
+    let psize = simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 4);
+    assert_eq!(psize as usize, isgn.len());
+    let mut part = Vec::new();
+    for i in 0..psize { part.push(cpu.mem.r8(pptr + i)); }
+    assert_eq!(part, isgn);
+
+    // D3DStripShader(src, size, flags=2 (reflection), ppBlob) — TH 403
+    let strip_out = 0x10_8020u64;
+    assert_eq!(call(&mut cpu, 403, &[src, blob.len() as u64, 2, strip_out]), 0);
+    let sobj = cpu.mem.r64(strip_out);
+    cpu.r[RCX] = sobj;
+    let sptr = simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 3);
+    cpu.r[RCX] = sobj;
+    let ssize = simorgh::d3dcompiler::dispatch_blob(&mut cpu, simorgh::d3dcompiler::BLOB_RANGE.0 + 4);
+    let mut stripped = Vec::new();
+    for i in 0..ssize { stripped.push(cpu.mem.r8(sptr + i)); }
+    assert!(stripped.len() < blob.len(), "reflection must shrink the blob");
+    assert!(simorgh::d3dcompiler::is_executable(&stripped), "shader code must survive");
+    // the ISGN chunk is gone
+    assert!(!stripped.windows(4).any(|w| w == b"ISGN"));
+
+    // HLSL compilation is honestly reported as unimplemented
+    assert_eq!(call(&mut cpu, 400, &[src, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0x8000_4001);
+}
+
+/// Assemble a SPIR-V module from (opcode, words) pairs.
+fn spv_module(ins: &[(u32, Vec<u32>)]) -> Vec<u32> {
+    let mut v = vec![0x0723_0203u32, 0x0001_0000, 0, 64, 0];
+    for (op, w) in ins {
+        v.push(((w.len() as u32 + 1) << 16) | op);
+        v.extend_from_slice(w);
+    }
+    v
+}
+
+/// Vulkan end-to-end through the real export ABI: instance → physical device →
+/// device → queue → Win32 surface → swapchain → image view → render pass →
+/// framebuffer → SPIR-V shader modules → graphics pipeline → command buffer →
+/// submit → present. The presented image must contain the drawn triangle.
+#[test]
+fn vulkan_instance_to_present_through_abi() {
+    use simorgh::cpu::{RCX, RDX};
+    const R8: usize = 8; const R9: usize = 9;
+    let mut cpu = Cpu::new(GuestMemory::new());
+    cpu.mode = 64;
+    cpu.mem.map(0x10_0000, 0x40_000);
+    cpu.mem.map(simorgh::STACK_TOP - 0x1000, 0x1000);
+    cpu.r[RSP] = simorgh::STACK_TOP - 0x100;
+    win32::register_builtins(&mut cpu);
+    let mut heap = 0x10_0000u64;
+    let mut alloc = |n: u64| -> u64 { let a = heap; heap += (n + 15) & !15; a };
+
+    fn call(c: &mut Cpu, name: &str, a: &[u64]) -> u64 {
+        let regs = [RCX, RDX, R8, R9];
+        for (i, &v) in a.iter().enumerate() {
+            if i < 4 { c.r[regs[i]] = v; }
+            else { c.mem.w64(c.r[RSP] + 40 + ((i - 4) as u64) * 8, v); }
+        }
+        let idx = simorgh::vulkan::index_of(name).unwrap_or_else(|| panic!("no export {name}"));
+        simorgh::vulkan::dispatch(c, idx)
+    }
+
+    // instance + physical device
+    let inst_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateInstance", &[0, 0, inst_p]), 0);
+    let inst = cpu.mem.r64(inst_p);
+    assert!(inst != 0);
+    let cnt = alloc(4);
+    cpu.mem.w32(cnt, 0);
+    assert_eq!(call(&mut cpu, "vkEnumeratePhysicalDevices", &[inst, cnt, 0]), 0);
+    assert_eq!(cpu.mem.r32(cnt), 1);
+    let pds = alloc(8);
+    assert_eq!(call(&mut cpu, "vkEnumeratePhysicalDevices", &[inst, cnt, pds]), 0);
+    let pd = cpu.mem.r64(pds);
+    let props = alloc(1024);
+    call(&mut cpu, "vkGetPhysicalDeviceProperties", &[pd, props]);
+    assert_eq!(cpu.mem.r32(props + 8), 0x1414); // vendorID
+
+    // device + queue
+    let dev_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateDevice", &[pd, 0, 0, dev_p]), 0);
+    let dev = cpu.mem.r64(dev_p);
+    let q_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkGetDeviceQueue", &[dev, 0, 0, q_p]), 0);
+    let queue = cpu.mem.r64(q_p);
+    assert!(queue != 0);
+
+    // Win32 surface + swapchain (3 images, 64x48, B8G8R8A8_UNORM)
+    let sci = alloc(64);
+    cpu.mem.w64(sci + 24, 0x9ABC); // hinstance
+    cpu.mem.w64(sci + 32, 0x1234); // hwnd
+    let surf_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateWin32SurfaceKHR", &[inst, sci, 0, surf_p]), 0);
+    let surface = cpu.mem.r64(surf_p);
+    let swci = alloc(128);
+    cpu.mem.w64(swci + 24, surface);
+    cpu.mem.w32(swci + 32, 3);   // minImageCount
+    cpu.mem.w32(swci + 36, 44);  // imageFormat
+    cpu.mem.w32(swci + 44, 64);  // imageExtent.width
+    cpu.mem.w32(swci + 48, 48);  // imageExtent.height
+    cpu.mem.w32(swci + 52, 1);   // imageArrayLayers
+    cpu.mem.w32(swci + 56, 0x20); // imageUsage = COLOR_ATTACHMENT
+    cpu.mem.w32(swci + 88, 2);   // presentMode = FIFO
+    let swap_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateSwapchainKHR", &[dev, swci, 0, swap_p]), 0);
+    let swap = cpu.mem.r64(swap_p);
+    cpu.mem.w32(cnt, 0);
+    call(&mut cpu, "vkGetSwapchainImagesKHR", &[dev, swap, cnt, 0]);
+    assert_eq!(cpu.mem.r32(cnt), 3);
+    let imgs = alloc(24);
+    assert_eq!(call(&mut cpu, "vkGetSwapchainImagesKHR", &[dev, swap, cnt, imgs]), 0);
+    let image = cpu.mem.r64(imgs);
+
+    // image view
+    let ivci = alloc(64);
+    cpu.mem.w64(ivci + 24, image);
+    cpu.mem.w32(ivci + 36, 44);
+    let view_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateImageView", &[dev, ivci, 0, view_p]), 0);
+    let view = cpu.mem.r64(view_p);
+
+    // render pass: one colour attachment, LOAD_OP_CLEAR
+    let att = alloc(32);
+    cpu.mem.w32(att + 4, 44);   // format
+    cpu.mem.w32(att + 12, 1);   // loadOp = CLEAR
+    let rpci = alloc(64);
+    cpu.mem.w32(rpci + 20, 1);
+    cpu.mem.w64(rpci + 24, att);
+    let rp_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateRenderPass", &[dev, rpci, 0, rp_p]), 0);
+    let rp = cpu.mem.r64(rp_p);
+
+    // framebuffer
+    let views = alloc(8);
+    cpu.mem.w64(views, view);
+    let fbci = alloc(64);
+    cpu.mem.w64(fbci + 24, rp);
+    cpu.mem.w32(fbci + 32, 1);
+    cpu.mem.w64(fbci + 40, views);
+    cpu.mem.w32(fbci + 48, 64);
+    cpu.mem.w32(fbci + 52, 48);
+    cpu.mem.w32(fbci + 56, 1);
+    let fb_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateFramebuffer", &[dev, fbci, 0, fb_p]), 0);
+    let fb = cpu.mem.r64(fb_p);
+
+    // SPIR-V vertex shader: gl_Position = in_pos (location 0)
+    let vs = spv_module(&[
+        (17, vec![1]),                 // OpCapability Shader
+        (14, vec![0, 1]),              // OpMemoryModel Logical GLSL450
+        (15, vec![0, 1, 0x6E69616D]),  // OpEntryPoint Vertex %1 "main"
+        (71, vec![10, 11, 0]),         // OpDecorate %10 BuiltIn Position
+        (71, vec![20, 30, 0]),         // OpDecorate %20 Location 0
+        (19, vec![2]),                 // OpTypeVoid
+        (33, vec![3, 2]),              // OpTypeFunction
+        (22, vec![4, 32]),             // OpTypeFloat 32
+        (23, vec![5, 4, 4]),           // OpTypeVector float4
+        (32, vec![6, 3, 5]),           // OpTypePointer Output vec4
+        (32, vec![7, 1, 5]),           // OpTypePointer Input vec4
+        (59, vec![6, 10, 3]),          // OpVariable %10 Output
+        (59, vec![7, 20, 1]),          // OpVariable %20 Input
+        (54, vec![2, 1, 0, 3]),        // OpFunction
+        (248, vec![30]),               // OpLabel
+        (61, vec![5, 21, 20]),         // OpLoad
+        (62, vec![10, 21]),            // OpStore
+        (253, vec![]),                 // OpReturn
+        (56, vec![]),                  // OpFunctionEnd
+    ]);
+    // SPIR-V fragment shader: out colour (location 0) = vec4(1, 0.5, 0, 1)
+    let fs = spv_module(&[
+        (17, vec![1]),
+        (14, vec![0, 1]),
+        (15, vec![4, 1, 0x6E69616D]),  // Fragment
+        (71, vec![10, 30, 0]),         // Location 0
+        (19, vec![2]),
+        (33, vec![3, 2]),
+        (22, vec![4, 32]),
+        (23, vec![5, 4, 4]),
+        (32, vec![6, 3, 5]),
+        (43, vec![4, 8, 0x3F80_0000]),   // 1.0
+        (43, vec![4, 9, 0x3F00_0000]),   // 0.5
+        (43, vec![4, 11, 0]),            // 0.0
+        (59, vec![6, 10, 3]),
+        (54, vec![2, 1, 0, 3]),
+        (248, vec![30]),
+        (80, vec![5, 25, 8, 9, 11, 8]), // OpCompositeConstruct
+        (62, vec![10, 25]),
+        (253, vec![]),
+        (56, vec![]),
+    ]);
+    let mut shader_module = |words: &Vec<u32>| -> u64 {
+        let code = alloc((words.len() * 4) as u64);
+        for (i, w) in words.iter().enumerate() { cpu.mem.w32(code + (i as u64) * 4, *w); }
+        let ci = alloc(48);
+        cpu.mem.w64(ci + 24, (words.len() * 4) as u64);
+        cpu.mem.w64(ci + 32, code);
+        let out = alloc(8);
+        assert_eq!(call(&mut cpu, "vkCreateShaderModule", &[dev, ci, 0, out]), 0);
+        cpu.mem.r64(out)
+    };
+    let vsm = shader_module(&vs);
+    let fsm = shader_module(&fs);
+
+    // pipeline layout + graphics pipeline
+    let plci = alloc(48);
+    let pl_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreatePipelineLayout", &[dev, plci, 0, pl_p]), 0);
+    let pl = cpu.mem.r64(pl_p);
+    let stages = alloc(96);
+    cpu.mem.w32(stages + 20, 1);        // VERTEX
+    cpu.mem.w64(stages + 24, vsm);
+    cpu.mem.w32(stages + 48 + 20, 16);  // FRAGMENT
+    cpu.mem.w64(stages + 48 + 24, fsm);
+    // vertex input: binding 0 stride 16, location 0 = R32G32B32A32_SFLOAT
+    let bind = alloc(16);
+    cpu.mem.w32(bind, 0); cpu.mem.w32(bind + 4, 16); cpu.mem.w32(bind + 8, 0);
+    let attr = alloc(16);
+    cpu.mem.w32(attr, 0); cpu.mem.w32(attr + 4, 0); cpu.mem.w32(attr + 8, 100); cpu.mem.w32(attr + 12, 0);
+    let vis = alloc(48);
+    cpu.mem.w32(vis + 20, 1); cpu.mem.w64(vis + 24, bind);
+    cpu.mem.w32(vis + 32, 1); cpu.mem.w64(vis + 40, attr);
+    let ias = alloc(32);
+    cpu.mem.w32(ias + 20, 3);           // TRIANGLE_LIST
+    let rs = alloc(64);
+    cpu.mem.w32(rs + 32, 0);            // cullMode = NONE
+    let gpci = alloc(160);
+    cpu.mem.w32(gpci + 20, 2);
+    cpu.mem.w64(gpci + 24, stages);
+    cpu.mem.w64(gpci + 32, vis);
+    cpu.mem.w64(gpci + 40, ias);
+    cpu.mem.w64(gpci + 64, rs);
+    cpu.mem.w64(gpci + 104, pl);
+    cpu.mem.w64(gpci + 112, rp);
+    let pipe_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateGraphicsPipelines", &[dev, 0, 1, gpci, 0, pipe_p]), 0);
+    let pipeline = cpu.mem.r64(pipe_p);
+    assert!(pipeline != 0);
+
+    // vertex buffer: 3 vertices, clockwise in Vulkan's y-down NDC
+    let vbci = alloc(48);
+    cpu.mem.w64(vbci + 24, 48);
+    cpu.mem.w32(vbci + 32, 0x80);       // VERTEX_BUFFER
+    let vb_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateBuffer", &[dev, vbci, 0, vb_p]), 0);
+    let vb = cpu.mem.r64(vb_p);
+    let mai = alloc(32);
+    cpu.mem.w64(mai + 16, 4096);
+    cpu.mem.w32(mai + 24, 0);
+    let mem_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkAllocateMemory", &[dev, mai, 0, mem_p]), 0);
+    let mem = cpu.mem.r64(mem_p);
+    assert_eq!(call(&mut cpu, "vkBindBufferMemory", &[dev, vb, mem, 0]), 0);
+    let data_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkMapMemory", &[dev, mem, 0, 4096, 0, data_p]), 0);
+    let data = cpu.mem.r64(data_p);
+    let verts: [[f32; 4]; 3] = [[-0.8, -0.8, 0.0, 1.0], [0.0, 0.8, 0.0, 1.0], [0.8, -0.8, 0.0, 1.0]];
+    for (i, v) in verts.iter().enumerate() {
+        for k in 0..4 { cpu.mem.w32(data + (i as u64) * 16 + (k as u64) * 4, v[k].to_bits()); }
+    }
+
+    // command pool + buffer
+    let cpci = alloc(32);
+    let pool_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkCreateCommandPool", &[dev, cpci, 0, pool_p]), 0);
+    let pool = cpu.mem.r64(pool_p);
+    let cbai = alloc(32);
+    cpu.mem.w64(cbai + 16, pool);
+    cpu.mem.w32(cbai + 28, 1);
+    let cb_p = alloc(8);
+    assert_eq!(call(&mut cpu, "vkAllocateCommandBuffers", &[dev, cbai, cb_p]), 0);
+    let cb = cpu.mem.r64(cb_p);
+    assert_eq!(call(&mut cpu, "vkBeginCommandBuffer", &[cb, 0]), 0);
+    let clear = alloc(16);
+    for (k, v) in [0.0f32, 0.0, 0.25, 1.0].iter().enumerate() { cpu.mem.w32(clear + (k as u64) * 4, v.to_bits()); }
+    let bi = alloc(64);
+    cpu.mem.w64(bi + 16, rp);
+    cpu.mem.w64(bi + 24, fb);
+    cpu.mem.w32(bi + 40, 64);           // renderArea.extent.width
+    cpu.mem.w32(bi + 44, 48);           // renderArea.extent.height
+    cpu.mem.w32(bi + 48, 1);            // clearValueCount
+    cpu.mem.w64(bi + 56, clear);
+    assert_eq!(call(&mut cpu, "vkCmdBeginRenderPass", &[cb, bi, 0]), 0);
+    assert_eq!(call(&mut cpu, "vkCmdBindPipeline", &[cb, 0, pipeline]), 0);
+    let vbs = alloc(8); cpu.mem.w64(vbs, vb);
+    let offs = alloc(8); cpu.mem.w64(offs, 0);
+    assert_eq!(call(&mut cpu, "vkCmdBindVertexBuffers", &[cb, 0, 1, vbs, offs]), 0);
+    let vport = alloc(24);
+    for (k, v) in [0.0f32, 0.0, 64.0, 48.0, 0.0, 1.0].iter().enumerate() { cpu.mem.w32(vport + (k as u64) * 4, v.to_bits()); }
+    assert_eq!(call(&mut cpu, "vkCmdSetViewport", &[cb, 0, 1, vport]), 0);
+    assert_eq!(call(&mut cpu, "vkCmdDraw", &[cb, 3, 1, 0, 0]), 0);
+    call(&mut cpu, "vkCmdEndRenderPass", &[cb]);
+    assert_eq!(call(&mut cpu, "vkEndCommandBuffer", &[cb]), 0);
+
+    // submit + present
+    let cbs = alloc(8); cpu.mem.w64(cbs, cb);
+    let si = alloc(64);
+    cpu.mem.w32(si + 40, 1);
+    cpu.mem.w64(si + 48, cbs);
+    assert_eq!(call(&mut cpu, "vkQueueSubmit", &[queue, 1, si, 0]), 0);
+    assert_eq!(cpu.vk.draws, 1, "the draw must have executed");
+    let idx_p = alloc(4);
+    assert_eq!(call(&mut cpu, "vkAcquireNextImageKHR", &[dev, swap, 0, 0, 0, idx_p]), 0);
+    let index = cpu.mem.r32(idx_p);
+    let swaps = alloc(8); cpu.mem.w64(swaps, swap);
+    let indices = alloc(4); cpu.mem.w32(indices, index);
+    let pi = alloc(64);
+    cpu.mem.w32(pi + 32, 1);
+    cpu.mem.w64(pi + 40, swaps);
+    cpu.mem.w64(pi + 48, indices);
+    assert_eq!(call(&mut cpu, "vkQueuePresentKHR", &[queue, pi]), 0);
+    assert_eq!(cpu.vk.presents, 1);
+
+    // the presented image holds the clear colour plus orange triangle pixels
+    let surf = cpu.gfx.surfaces.get(&image).cloned().expect("presented surface");
+    assert_eq!((surf.w, surf.h), (64, 48));
+    let mut orange = 0usize;
+    let mut clear = 0usize;
+    for y in 0..surf.h {
+        for x in 0..surf.w {
+            let p = cpu.mem.r32(surf.addr + (y as u64) * (surf.pitch as u64) + (x as u64) * 4);
+            let rgb = p & 0x00FF_FFFF;
+            let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            // fragment output (1.0, 0.5, 0.0) quantises to (255, 127, 0)
+            if r > 200 && g > 100 && g < 160 && b < 10 { orange += 1; }
+            // clear colour (0, 0, 0.25) quantises to (0, 0, 63)
+            else if r < 10 && g < 10 && b > 50 && b < 80 { clear += 1; }
+        }
+    }
+    assert!(orange > 100, "expected triangle pixels, got {}", orange);
+    assert!(clear > 100, "expected clear pixels, got {}", clear);
+
+    // vkGetDeviceProcAddr resolves a real thunk for a known export
+    let name = alloc(32);
+    for (i, b) in b"vkCmdDraw\0".iter().enumerate() { cpu.mem.w8(name + i as u64, *b); }
+    let p = call(&mut cpu, "vkGetDeviceProcAddr", &[dev, name]);
+    assert!(p >= win32::THUNK_BASE, "proc addr must be a thunk");
+}

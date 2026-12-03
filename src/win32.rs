@@ -436,6 +436,22 @@ pub const TH_MOVEFILEW: u32 = 390;
 pub const TH_COPYFILEA: u32 = 391;
 pub const TH_COPYFILEW: u32 = 392;
 pub const TH_CXXTHROWEXCEPTION: u32 = 393;
+// stage 17: modern graphics entry points
+pub const TH_CREATEDXGIFACTORY: u32 = 394;
+pub const TH_CREATEDXGIFACTORY1: u32 = 395;
+pub const TH_CREATEDXGIFACTORY2: u32 = 396;
+pub const TH_DXGIDECLAREADAPTERREMOVAL: u32 = 397;
+pub const TH_D3D11CREATEDEVICE: u32 = 398;
+pub const TH_D3D11CREATEDEVICEANDSWAPCHAIN: u32 = 399;
+pub const TH_D3DCOMPILE: u32 = 400;
+pub const TH_D3DCREATEBLOB: u32 = 401;
+pub const TH_D3DGETBLOBPART: u32 = 402;
+pub const TH_D3DSTRIPSHADER: u32 = 403;
+pub const TH_D3DREFLECT: u32 = 404;
+pub const TH_D3DPREPROCESS: u32 = 405;
+pub const TH_D3DDISASSEMBLE: u32 = 406;
+pub const TH_DXGIGETDEBUGINTERFACE1: u32 = 407;
+pub const TH_D3D11ON12CREATEDEVICE: u32 = 408;
 
 pub const STUB_BASE: u32 = 1000;
 const FAKE_HEAP: u64 = 0x00AA_0000;
@@ -604,6 +620,27 @@ const BUILTINS: &[(u32, &str)] = &[
     (TH_DDRAWENUMERATEA, "ddraw!DirectDrawEnumerateA"),
     (TH_DDRAWENUMERATEEXA, "ddraw!DirectDrawEnumerateExA"),
     (TH_DIRECT3DCREATE9, "d3d9!Direct3DCreate9"),
+    (TH_CREATEDXGIFACTORY, "dxgi!CreateDXGIFactory"),
+    (TH_CREATEDXGIFACTORY1, "dxgi!CreateDXGIFactory1"),
+    (TH_CREATEDXGIFACTORY2, "dxgi!CreateDXGIFactory2"),
+    (TH_DXGIDECLAREADAPTERREMOVAL, "dxgi!DXGIDeclareAdapterRemovalSupport"),
+    (TH_DXGIGETDEBUGINTERFACE1, "dxgi!DXGIGetDebugInterface1"),
+    (TH_D3D11CREATEDEVICE, "d3d11!D3D11CreateDevice"),
+    (TH_D3D11CREATEDEVICEANDSWAPCHAIN, "d3d11!D3D11CreateDeviceAndSwapChain"),
+    (TH_D3D11ON12CREATEDEVICE, "d3d11!D3D11On12CreateDevice"),
+    (TH_D3DCOMPILE, "d3dcompiler_47!D3DCompile"),
+    (TH_D3DCOMPILE, "d3dcompiler_43!D3DCompile"),
+    (TH_D3DCOMPILE, "d3dcompiler_46!D3DCompile"),
+    (TH_D3DCREATEBLOB, "d3dcompiler_47!D3DCreateBlob"),
+    (TH_D3DCREATEBLOB, "d3dcompiler_43!D3DCreateBlob"),
+    (TH_D3DGETBLOBPART, "d3dcompiler_47!D3DGetBlobPart"),
+    (TH_D3DGETBLOBPART, "d3dcompiler_43!D3DGetBlobPart"),
+    (TH_D3DSTRIPSHADER, "d3dcompiler_47!D3DStripShader"),
+    (TH_D3DSTRIPSHADER, "d3dcompiler_43!D3DStripShader"),
+    (TH_D3DREFLECT, "d3dcompiler_47!D3DReflect"),
+    (TH_D3DREFLECT, "d3dcompiler_43!D3DReflect"),
+    (TH_D3DPREPROCESS, "d3dcompiler_47!D3DPreprocess"),
+    (TH_D3DDISASSEMBLE, "d3dcompiler_47!D3DDisassemble"),
     (TH_DIRECTSOUNDCREATE8, "dsound!DirectSoundCreate8"),
     (TH_DIRECTSOUNDCREATE8, "dsound!DirectSoundCreate"),
     (TH_DIRECTSOUNDENUMERATEA, "dsound!DirectSoundEnumerateA"),
@@ -1042,6 +1079,24 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         TH_DDRAWENUMERATEA => 2,
         TH_DDRAWENUMERATEEXA => 3,
         TH_DIRECT3DCREATE9 => 1,
+        TH_CREATEDXGIFACTORY => 2,
+        TH_CREATEDXGIFACTORY1 => 2,
+        TH_CREATEDXGIFACTORY2 => 3,
+        TH_DXGIDECLAREADAPTERREMOVAL => 0,
+        TH_DXGIGETDEBUGINTERFACE1 => 3,
+        TH_D3D11CREATEDEVICE => 10,
+        TH_D3D11CREATEDEVICEANDSWAPCHAIN => 12,
+        TH_D3D11ON12CREATEDEVICE => 10,
+        TH_D3DCOMPILE => 11,
+        TH_D3DCREATEBLOB => 2,
+        TH_D3DGETBLOBPART => 5,
+        TH_D3DSTRIPSHADER => 4,
+        TH_D3DREFLECT => 4,
+        TH_D3DPREPROCESS => 7,
+        TH_D3DDISASSEMBLE => 5,
+        id if id >= crate::vulkan::VK_TH_BASE
+            && id < crate::vulkan::VK_TH_BASE + crate::vulkan::EXPORTS.len() as u32 =>
+            crate::vulkan::nargs(id - crate::vulkan::VK_TH_BASE),
         TH_DIRECTSOUNDCREATE8 => 3,
         TH_DIRECTSOUNDENUMERATEA => 2,
         TH_XAUDIO2CREATE => 3,
@@ -1185,12 +1240,26 @@ pub fn stdcall_nargs(id: u32) -> u64 {
         id if id >= crate::audio::COMW_BASE && id < crate::audio::COMW_BASE + 700 => crate::audio::comw_nargs(id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::com_nargs(id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::com9_nargs(id),
+        id if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 => crate::dxgi::comx_nargs(id),
+        id if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 => crate::d3d11::com11_nargs(id),
+        id if id >= crate::d3dcompiler::BLOB_RANGE.0 && id < crate::d3dcompiler::BLOB_RANGE.1 =>
+            crate::d3dcompiler::blob_nargs(id),
         _ => 0,
     }
 }
 
 /// Human-readable name for a thunk id (profiler / diagnostics).
 pub fn thunk_name(id: u32) -> String {
+    if id >= crate::vulkan::VK_TH_BASE && id < crate::vulkan::VK_TH_BASE + crate::vulkan::EXPORTS.len() as u32 {
+        let i = (id - crate::vulkan::VK_TH_BASE) as usize;
+        return format!("vulkan-1!{}", crate::vulkan::EXPORTS[i]);
+    }
+    if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 {
+        return format!("dxgi!com{}", id - crate::dxgi::COMX_BASE);
+    }
+    if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 {
+        return format!("d3d11!com{}", id - crate::d3d11::COM11_BASE);
+    }
     for &(tid, name) in BUILTINS {
         if tid == id { return name.to_string(); }
     }
@@ -1277,6 +1346,10 @@ pub(crate) fn builtin_id(func: &str) -> Option<u32> {
                     if &name[pos + 1..] == func { return Some(id); }
                 }
             }
+            // Vulkan's ~90 entry points live in their own indexed table
+            if let Some(i) = crate::vulkan::index_of(func) {
+                return Some(crate::vulkan::VK_TH_BASE + i);
+            }
             return None;
         }
     })
@@ -1288,6 +1361,14 @@ pub(crate) fn builtin_id(func: &str) -> Option<u32> {
 /// Returns the list of unresolved "dll!function" names.
 pub fn resolve_imports(cpu: &mut Cpu, pe: &PeFile) -> Vec<String> {
     resolve_imports_at(cpu, pe, pe.image_base)
+}
+
+/// Record a warn-once note about a partially implemented API. Subsystems use
+/// this so an accepted-but-not-executed call is visible in the run log instead
+/// of silently pretending to work.
+pub fn log_unimplemented(cpu: &mut Cpu, area: &str, what: &str) {
+    let msg = format!("{area}: {what} is not implemented (call accepted)");
+    if !cpu.warnings.contains(&msg) { cpu.warnings.push(msg); }
 }
 
 /// Create a stub thunk (logs "unresolved" and returns 0) for an import we
@@ -2786,6 +2867,17 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         TH_DDRAWCREATEEX => crate::ddraw::ddraw_create(cpu, true),
         TH_DDRAWENUMERATEA | TH_DDRAWENUMERATEEXA => crate::ddraw::ddraw_enumerate(cpu),
         TH_DIRECT3DCREATE9 => crate::d3d9::create_d3d9(cpu),
+        TH_CREATEDXGIFACTORY | TH_CREATEDXGIFACTORY1 => crate::dxgi::create_dxgi_factory(cpu),
+        TH_CREATEDXGIFACTORY2 => crate::dxgi::create_dxgi_factory2(cpu),
+        TH_DXGIDECLAREADAPTERREMOVAL => 0,
+        TH_DXGIGETDEBUGINTERFACE1 => { crate::ddraw::wptr(cpu, arg(cpu, 2), 0); 0x8000_4002 }
+        TH_D3D11CREATEDEVICE => crate::d3d11::d3d11_create_device(cpu),
+        TH_D3D11CREATEDEVICEANDSWAPCHAIN => crate::d3d11::d3d11_create_device_and_swapchain(cpu),
+        TH_D3D11ON12CREATEDEVICE => { log_unimplemented(cpu, "d3d11", "D3D11On12CreateDevice"); 0x8000_4001 }
+        id if id >= TH_D3DCOMPILE && id <= TH_D3DDISASSEMBLE => crate::d3dcompiler::dispatch(cpu, id),
+        id if id >= crate::vulkan::VK_TH_BASE
+            && id < crate::vulkan::VK_TH_BASE + crate::vulkan::EXPORTS.len() as u32 =>
+            crate::vulkan::dispatch(cpu, id - crate::vulkan::VK_TH_BASE),
         TH_DIRECTSOUNDCREATE8 => crate::audio::create_dsound8(cpu),
         TH_DIRECTSOUNDENUMERATEA => crate::audio::create_dsound8(cpu),
         TH_XAUDIO2CREATE => crate::audio::xaudio2_create(cpu),
@@ -2835,6 +2927,10 @@ pub fn dispatch_thunk(cpu: &mut Cpu, id: u32) -> u64 {
         id if id >= crate::audio::COMW_BASE && id < crate::audio::COMW_BASE + 700 => crate::audio::dispatch_comw(cpu, id),
         id if id >= crate::ddraw::COM_BASE && id < crate::ddraw::COM_BASE + 600 => crate::ddraw::dispatch_com(cpu, id),
         id if id >= crate::d3d9::COM9_BASE && id < crate::d3d9::COM9_BASE + 1400 => crate::d3d9::dispatch_com9(cpu, id),
+        id if id >= crate::dxgi::COMX_BASE && id < crate::dxgi::COMX_BASE + 500 => crate::dxgi::dispatch_comx(cpu, id),
+        id if id >= crate::d3d11::COM11_BASE && id < crate::d3d11::COM11_BASE + 3000 => crate::d3d11::dispatch_com11(cpu, id),
+        id if id >= crate::d3dcompiler::BLOB_RANGE.0 && id < crate::d3dcompiler::BLOB_RANGE.1 =>
+            crate::d3dcompiler::dispatch_blob(cpu, id),
         _ => {
             // Unimplemented API stub: warn once, return 0 (graceful degradation).
             let label = cpu.thunk_labels.get(&id).cloned()
