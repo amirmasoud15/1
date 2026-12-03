@@ -60,6 +60,7 @@ pub mod jit;
 pub mod jit_a64;
 pub mod a64emu;
 pub mod display;
+pub mod desktop;
 
 pub use error::{Error, Result};
 pub use memory::GuestMemory;

@@ -174,6 +174,15 @@ syscall دارد که همگی در یک کریتِ Rust با **صفر وابس�
   (`OpAtomicIAdd` و غیره). invocationها به‌ترتیب و تا انتها اجرا می‌شوند و
   نوشتن‌های هر کدام پیش از بعدی flush می‌شود، پس atomic و TGSM بدون
   زمان‌بندِ barrier واقعی درست کار می‌کنند
+- ✅ **پوستهٔ دسکتاپ شبیه ویندوز ۱۱ (جدید در ۰.۲۵)**: مرحلهٔ ۱۹ یک **shellِ نرم‌افزاری**
+  سمتِ میزبان افزود که مستقیم در `DisplayShared` رندر می‌شود (بدون GPU میزبان). شاملِ
+  **File Explorer** (ناوبری، breadcrumb، نمای جزئیات Name/Date/Type/Size، انتخاب و
+  double-click روی پوشه‌ها)، **Settings** (System > Display با اسلایدرِ روشنایی،
+  Night light، Scale/Resolution/Orientation؛ Personalization با تمِ روشن/تاریک و
+  رنگِ accent)، **منوی Start**، **taskbar** با آیکون‌های مرکزی و ساعت/تری، به‌همراهِ
+  Notepad و About. روشنایی، Night light و تم واقعاً پیکسل‌های فریم‌بافر را تغییر
+  می‌دهند (در تست‌ها اندازه‌گیری می‌شود). فرمانِ `simorgh desktop` آن را روی نمایشگرِ
+  زندهٔ مرورگر سرو می‌کند
 - ✅ **حمل‌پذیری سه‌معماری**: مفسر قابل‌حمل روی Linux **x86 / x64 / ARM64** با
   معناشناسی یکسان (اثبات‌شده با تستِ هم‌ارزی مفسر/JIT)؛ JIT روی میزبان x86-64 و AArch64
 
@@ -347,9 +356,10 @@ simorgh info program.exe       # بررسی PE (هر معماری: x86/x64/ARM64
 simorgh run program.exe --echo # اجرای برنامهٔ x64 یا x86 و نمایش خروجی
 simorgh run program.exe --no-jit   # اجرای فقط-مفسر (قابل‌حمل روی هر میزبان)
 simorgh game game.exe --port 8080  # اجرای بازی با نمایشگر زندهٔ مرورگر
+simorgh desktop --port 8080      # پوستهٔ دسکتاپ شبیه ویندوز ۱۱ در مرورگر
 simorgh profile app.exe --top 10 # گزارش hotspotهای thunk/JIT یک اجرا
 simorgh profile app.exe --json   # همان گزارش به‌صورت JSON برای ابزارها
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۴۴)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۵۵)
 ```
 
 <div dir="rtl">
@@ -367,6 +377,7 @@ simorgh game examples/game.exe --port 8080   # بازی Pong روی ۱۲۰ FPS (
 simorgh run examples/wasapidemo.exe --echo   # صدای WASAPI → WASAPI OK (تون ۴۴۰ هرتز)
 simorgh run examples/cxxehdemo.exe --echo    # پرتاب/گرفتن C++ → CXX EH OK (catch کلاس پایه)
 simorgh run examples/d3d11demo.exe --echo    # D3D11 + DXGI + DXBC → مثلثِ گرادیانی (۳۲۰×۲۴۰)
+simorgh desktop --port 8080                  # پوستهٔ ویندوز ۱۱ (File Explorer + Settings)
 ```
 
 <div dir="rtl">
@@ -376,6 +387,11 @@ simorgh run examples/d3d11demo.exe --echo    # D3D11 + DXGI + DXBC → مثلث�
 WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت برمی‌گردد. `Esc` بازی را پایان
 می‌دهد. بازی با JIT اجرا می‌شود و نرخ فریم آن با مهر زمانی میزبان اندازه‌گیری
 می‌شود (نه صرفاً شمارش حلقه).
+
+برای پوستهٔ دسکتاپ، `simorgh desktop --port 8080` را اجرا و مرورگر را باز کنید:
+یک دسکتاپِ شبیه ویندوز ۱۱ با File Explorer، Settings (روشنایی/Night light/تم)،
+منوی Start و taskbar می‌بینید. نمونه‌فریم‌ها: `examples/desktop_frame.png`،
+`examples/desktop_settings.png` و `examples/desktop_dark.png`.
 
 </div>
 
@@ -436,8 +452,8 @@ WASD) راکت را حرکت دهید؛ توپ از دیوارها و راکت �
 </div>
 
 ```bash
-cargo test          # ۲۸۸ تست واحد + ۳۸ تست integration (۳۲۶؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، DXBC/D3D11/DXGI، compute/UAV، SPIR-V/Vulkan، رندر، WASAPI، فایل‌سیستم، C++ EH)
-simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۴۴)
+cargo test          # ۲۹۶ تست واحد + ۴۱ تست integration (۳۳۷؛ هم‌ارزی JIT/مفسر، AArch64، ALU ۸/۱۶-بیتی، SSE، DXBC/D3D11/DXGI، compute/UAV، SPIR-V/Vulkan، رندر، WASAPI، فایل‌سیستم، C++ EH، پوستهٔ دسکتاپ)
+simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مجموع ۳۵۵)
 ```
 
 <div dir="rtl">
@@ -457,15 +473,16 @@ simorgh selftest    # ۱۸ تست end-to-end داخل خود باینری (مج�
 (v0.20.0)** و **مرحلهٔ ۱۵ — اجرای بومیِ ARM64 + کراس‌بیلد + پوششِ گسترده‌تر
 (v0.21.0)** و **مرحلهٔ ۱۶ — ALU هشت/شانزده-بیتی + هستهٔ SSE روی AArch64
 (v0.22.0)** و **مرحلهٔ ۱۷ — DXGI + Direct3D 11 + DXBC و Vulkan + SPIR-V
-(v0.23.0)** و **مرحلهٔ ۱۸ — compute shader + UAV در D3D11 و Vulkan (v0.24.0)**
-(مجموع ۳۴۴ تست سبز).
+(v0.23.0)** و **مرحلهٔ ۱۸ — compute shader + UAV در D3D11 و Vulkan (v0.24.0)** و
+**مرحلهٔ ۱۹ — پوستهٔ دسکتاپ شبیه ویندوز ۱۱ (File Explorer + Settings) (v0.25.0)**
+(مجموع ۳۵۵ تست سبز).
 
 گام‌های بعدیِ طبیعی:
 
 ۱. **گسترش سطح Win32** — فایل/حافظه/رجیستری/پردازش به‌صورت بومی در Rust.
 ۲. **گسترش پوشش JIT** — REP/STOS و شیفت‌های حافظه‌ای برای fallback صفر (SSE بسته‌ای ✅ در ۰.۹).
 ۳. **شتابِ ARM64** روی میزبان ARM64 ✅ در ۰.۲۰ (JIT بومیِ AArch64، اثبات روی Unicorn/QEMU)؛ گام بعد اجرای مهمانِ ARM64 و AVX/AVX-512.
-۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰، D3D9 ✅ در ۰.۱۱، **DXGI/D3D11/DXBC + Vulkan/SPIR-V ✅ در ۰.۲۳** و **compute + UAV ✅ در ۰.۲۴** (نرم‌افزاری، بدون GPU میزبان)؛ گام بعد کامپایلِ HLSL، SM2/SM3، geometry/tessellation و MSAA.
+۴. **لایهٔ گرافیکیِ کامل** — GDI/DDraw/D3D7 ✅ در ۰.۱۰، D3D9 ✅ در ۰.۱۱، **DXGI/D3D11/DXBC + Vulkan/SPIR-V ✅ در ۰.۲۳** و **compute + UAV ✅ در ۰.۲۴** (نرم‌افزاری، بدون GPU میزبان)؛ **پوستهٔ دسکتاپ شبیه ویندوز ۱۱ ✅ در ۰.۲۵** (File Explorer، Settings، Start، taskbar)؛ گام بعد کامپایلِ HLSL، SM2/SM3، geometry/tessellation و MSAA.
 ۵. **صدا** — DirectSound8/XAudio2/winmm ✅ در ۰.۱۲ و **WASAPI ✅ در ۰.۱۷** (IMMDeviceEnumerator/IAudioClient/render+capture) با میکسر نرم‌افزاری و پخش زندهٔ مرورگر؛ گام بعد افکت‌های XAudio2 و WASAPI exclusive.
 ۶. **ورودی** — DirectInput8/XInput/RawInput/ماوس/گیم‌پد ✅ در ۰.۱۳ با ورودی زندهٔ مرورگر؛ گام بعد force-feedback و چند پد.
 ۷. **گستردگی Win32** — رجیستری/COM/shell/file-mapping/heap/GDI ✅ در ۰.۱۴ با دموی GUI واقعی؛ گام بعد common controls و رجیستری پایدار.

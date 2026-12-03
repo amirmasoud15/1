@@ -889,3 +889,74 @@ secondary command buffer، sparse/timeline semaphore، و کامپایلِ HLSL/
 divergent-barrier معناشناسیِ سخت‌گیرانهٔ GPU را مدل نمی‌کند؛ برای بارِ کاریِ
 درست‌نوشته‌شده نتیجه یکسان است. هرچه پیاده نشده صریحاً `E_NOTIMPL` یا
 `VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گرداند و در لاگ ثبت می‌شود.
+
+---
+
+## مرحلهٔ ۳۱ — پوستهٔ دسکتاپ شبیه ویندوز ۱۱ (v۰.۲۵) ✅
+
+### هدف
+لایهٔ گرافیکی تا اینجا مسیرِ رندرِ مهمان بود (GDI/DDraw/D3D9/D3D11/Vulkan).
+برای نشان‌دادنِ یک **تجربهٔ کاربریِ ملموس و شبیه ویندوز ۱۱**، این مرحله یک
+**پوستهٔ دسکتاپِ سمتِ میزبان** می‌سازد که مستقیم در `DisplayShared` رندر می‌شود:
+File Explorer، Settingsِ صفحه‌نمایش، منوی Start و taskbar — همه نرم‌افزاری، بدون
+GPU میزبان، و با تنظیماتی که **واقعاً پیکسل‌ها را تغییر می‌دهند**.
+
+### کارِ انجام‌شده
+
+**۱. رسترizerِ نرم‌افزاری (`Canvas` در `src/desktop.rs`):**
+- بافرِ `0xAARRGGBB`، blendِ آلفا و پوششِ جزئی (anti-alias).
+- مستطیلِ گرد و outlineِ گرد بر پایهٔ **signed-distance field** (شعاع واقعاً
+  رعایت می‌شود)، گرادیانِ عمودی، دایره/بیضی، خطِ Bresenham-like، سایهٔ نرم.
+- متنِ bitmapِ ۸×۸ با فونتِ public-domainِ **font8x8** (`src/desktop_font.rs`,
+  ۱۲۸ گلیف)؛ `text_fit` با ellipsis و `text_w` برای چیدمان.
+- `to_rgba(brightness, night)`: روشنایی ضریبِ luma می‌شود و Night light کانالِ
+  آبی را کم و قرمز را زیاد می‌کند → خروجیِ RGBA8 برای `DisplayShared::present`.
+
+**۲. مدلِ پوسته (`Desktop`/`Win`/`App`/`Act`/`Hit`):**
+- پنجره‌ها با قابِ گرد، سایه، title barِ mica، دکمه‌های min/max/close، drag،
+  maximize/minimize، focus و z-order؛ آیکون‌های روی دسکتاپ.
+- hit-test از روی `Hit`هایی که هر فریم ساخته می‌شوند؛ dispatchِ `Act` برای
+  کلیک/درگ/چرخ/کیبورد. ماشینِ حالتِ ورودی با لبه‌یابیِ دکمه و کلید.
+
+**۳. File Explorer:** ناوبریِ سریع، breadcrumb، نوارِ فرمان
+(New/Cut/Copy/Paste/Rename/Share/Delete)، نمای جزئیات Name/Date/Type/Size،
+انتخاب و double-click برای ورود به پوشه، نوارِ وضعیت. فایل‌سیستمِ مجازی
+(`list_dir`/`fmt_size`) درایوها و پوشه‌های کاربر (`C:\users\simorgh`) را می‌دهد.
+
+**۴. Settings:** ناوبریِ کناری؛ **System > Display** با اسلایدرِ روشنایی، تاگلِ
+Night light و dropdownهای Scale/Resolution/Orientation/Multiple displays؛
+**Personalization** با کارتِ تمِ روشن/تاریک و پالتِ ۸ رنگِ accent. بقیهٔ صفحه‌ها
+placeholderِ صادقانه‌اند. About مشخصاتِ دستگاهِ مجازی را نشان می‌دهد و Notepad
+تایپِ زندهٔ کیبورد دارد.
+
+**۵. Start/taskbar و حلقهٔ زنده:** منوی Start (جست‌وجو، Pinned، Recommended،
+power)، taskbarِ مرکزی با نشانگرِ اجرا و ساعت/تری. `run` ورودیِ مرورگر را **هر
+tick** پردازش می‌کند (تا کلیکِ سریع از دست نرود)، رندر را throttle و wallpaperِ
+ثابت را cache می‌کند. فرمانِ `simorgh desktop [--port N] [--width W] [--height H]`.
+
+### یک باگِ واقعی که پیدا و رفع شد
+نسخهٔ اولِ حلقه فقط هنگامِ رندر ورودی را نمونه‌برداری می‌کرد؛ چون رندرِ
+نرم‌افزاریِ ۹۶۰×۶۰۰ گاهی بیش از یک بازهٔ ورودی طول می‌کشید، کلیک‌های سریع
+(نگه‌داشتنِ ~۱۲ms) از دست می‌رفتند. اصلاح: `step` هر tick اجرا می‌شود و فقط
+رندر throttle می‌شود؛ شمارندهٔ `ticks` زمانِ double-click را مستقل از نرخِ
+رندر می‌کند. cacheِ wallpaper نرخِ فریم را از ~۲۰ به ~۲۷ رساند. همچنین
+`fmt_size` از فرمتِ اعشاریِ `{:.1}` (که mrustc دقتش را نادیده می‌گیرد) به
+گردکردنِ عددِ صحیحِ دهم تغییر کرد تا اندازه‌ها درست نمایش داده شوند.
+
+### اثبات
+۳۵۵ تست سبز (۲۹۶ واحد + ۴۱ integration + ۱۸ selftest).
+۸ تستِ واحدِ پوسته: رسترizerِ گرد/متن، تنوعِ wallpaper و تیرگیِ taskbar، ناوبریِ
+Explorer و انتخاب/double-click، drag/maximize/closeِ پنجره، **واقعی‌بودنِ
+روشنایی/Night light/تم** (مقایسهٔ مجموعِ luma و نسبتِ قرمز/آبیِ فریم)، فایل‌سیستم
+و `fmt_size`، الگوریتمِ ساعت/تاریخ، و بازکردنِ برنامه از منوی Start. ۳ تستِ
+integration: encodeِ PNGِ فریمِ دسکتاپ (امضا و ابعادِ IHDR)، تغییرِ واقعیِ پیکسل
+با روشنایی/Night light/تمِ تاریک، و جریانِ کاملِ Explorer/Start از کلیدِ Windows.
+تصویرهای قابل‌راستی‌آزمایی: `examples/desktop_frame.png`،
+`examples/desktop_settings.png`، `examples/desktop_dark.png`.
+
+### صداقت
+این پوسته **سمتِ میزبان** است، نه پیاده‌سازیِ کنترل‌های commonِ مهمان
+(`comctl32` هنوز `E_NOTIMPL`). فایل‌سیستمِ Explorer مجازی است و به فایل‌سیستمِ
+واقعیِ مهمان (`src/fs.rs`) وصل نیست. برنامه‌های Edge/Store/Photos/Calc
+placeholderِ صادقانه‌اند. فونت bitmapِ ۸×۸ است (نه Segoe UI)، و رندر تماماً
+نرم‌افزاری است.

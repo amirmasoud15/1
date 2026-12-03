@@ -1907,3 +1907,84 @@ fn vulkan_compute_dispatch_indirect_through_abi() {
     assert_eq!(cpu.mem.r32(data + 32 * 4), 12);
     assert_eq!(cpu.vk.dispatches, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Stage 19: Windows 11-style desktop shell
+// ---------------------------------------------------------------------------
+
+#[test]
+fn desktop_frame_encodes_to_png() {
+    use simorgh::desktop::{Desktop, App, screenshot};
+    let mut d = Desktop::new(960, 600);
+    d.open(App::Explorer);
+    d.open(App::Settings);
+    let rgba = screenshot(&mut d);
+    assert_eq!(rgba.len(), 960 * 600 * 4);
+    let png = simorgh::display::rgba_to_png(&rgba, 960, 600);
+    // PNG signature
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    // IHDR width/height big-endian at bytes 16..24
+    let w = ((png[16] as u32) << 24) | ((png[17] as u32) << 16) | ((png[18] as u32) << 8) | png[19] as u32;
+    let h = ((png[20] as u32) << 24) | ((png[21] as u32) << 16) | ((png[22] as u32) << 8) | png[23] as u32;
+    assert_eq!(w, 960);
+    assert_eq!(h, 600);
+    assert!(png.len() > 1000, "png suspiciously small");
+}
+
+#[test]
+fn desktop_display_settings_change_pixels() {
+    use simorgh::desktop::{Desktop, App, screenshot};
+    let mut d = Desktop::new(800, 600);
+    d.open(App::Settings);
+    // full brightness baseline
+    d.brightness = 100; d.night = false;
+    let full = screenshot(&mut d);
+    // dim to 40%
+    d.brightness = 40;
+    let dim = screenshot(&mut d);
+    let sum = |v: &[u8]| -> u64 { v.iter().step_by(4).map(|&x| x as u64).sum() };
+    assert!(sum(&dim) < sum(&full), "lower brightness must reduce luma");
+    // night light warms the image: red channel rises relative to blue
+    d.brightness = 100; d.night = true;
+    let warm = screenshot(&mut d);
+    let rb = |v: &[u8]| -> (u64, u64) {
+        let mut r = 0u64; let mut b = 0u64;
+        let mut i = 0; while i < v.len() { r += v[i] as u64; b += v[i + 2] as u64; i += 4; }
+        (r, b)
+    };
+    let (fr, fb) = rb(&full); let (wr, wb) = rb(&warm);
+    assert!(wr * fb > fr * wb, "night light must raise red/blue ratio");
+    // dark theme changes window background pixels
+    d.night = false; d.dark = false;
+    let light = screenshot(&mut d);
+    d.dark = true;
+    let dark = screenshot(&mut d);
+    assert!(sum(&dark) < sum(&light), "dark theme must darken the UI");
+}
+
+#[test]
+fn desktop_explorer_and_start_flow() {
+    use simorgh::desktop::{Desktop, App, render, step};
+    let mut d = Desktop::new(960, 600);
+    // open Start menu with the Windows key, then launch Settings from it
+    let mut vk = [0u8; 256];
+    vk[0x5B] = 0x80;
+    step(&mut d, 480, 300, 0, 0, &vk);
+    assert!(d.start_open, "Win key opens Start");
+    render(&mut d);
+    // find the Settings tile in the start menu and click it
+    let hit = d.hits.iter().rev()
+        .find(|h| matches!(h.act, simorgh::desktop::Act::StartApp(App::Settings)))
+        .map(|h| (h.x + h.w / 2, h.y + h.h / 2)).expect("settings tile");
+    vk[0x5B] = 0;
+    step(&mut d, hit.0, hit.1, 0, 0, &vk);
+    step(&mut d, hit.0, hit.1, 1, 0, &vk);
+    step(&mut d, hit.0, hit.1, 0, 0, &vk);
+    assert!(!d.start_open, "launching closes Start");
+    assert!(d.wins.iter().any(|w| w.app == App::Settings));
+    // open Explorer and confirm the virtual FS lists This PC drives
+    d.open(App::Explorer);
+    render(&mut d);
+    let entries = simorgh::desktop::list_dir(&["This PC".to_string()]);
+    assert!(entries.iter().any(|e| e.kind == "Local Disk"), "This PC shows drives");
+}

@@ -23,6 +23,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(rest),
         "profile" => cmd_profile(rest),
         "game" => cmd_game(rest),
+        "desktop" => cmd_desktop(rest),
         "info" => cmd_info(rest),
         "selftest" => cmd_selftest(),
         "doctor" => cmd_doctor(),
@@ -42,6 +43,8 @@ fn print_help() {
     println!("                                                    Report Win32/JIT hotspots of a run");
     println!("  simorgh game <file.exe> [--port N] [--max-steps N]");
     println!("                                                    Run a PE with a live display");
+    println!("  simorgh desktop [--port N] [--width W] [--height H]");
+    println!("                                                    Windows 11-style desktop shell");
     println!("  simorgh info <file.exe>                           Inspect a PE (x86/x64/ARM64)");
     println!("  simorgh selftest                                  Run built-in correctness tests");
     println!("  simorgh doctor                                    Host readiness report");
@@ -52,6 +55,8 @@ fn print_help() {
     println!("      loops ~70x over the interpreter; --no-jit forces the portable interpreter.");
     println!("GAME: `simorgh game` serves a software framebuffer over HTTP (browser canvas)");
     println!("      and reports measured guest FPS. Open the printed URL to play.");
+    println!("DESKTOP: `simorgh desktop` serves a Windows 11-style shell (File Explorer,");
+    println!("      Settings, Start menu, taskbar) rendered in software. Open the URL.");
     println!("PROF: per-app tuning lives in `<file.exe>.simorgh` (key = value), loaded");
     println!("      automatically by run/game; CLI flags override it. SIMORGH_THREADS=N");
     println!("      sets host rasterizer workers (1 = serial).");
@@ -188,6 +193,19 @@ fn cmd_game(rest: &[String]) -> ExitCode {
         }
         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
     }
+}
+
+fn cmd_desktop(rest: &[String]) -> ExitCode {
+    let port: u16 = flag_value(rest, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
+    let w: i32 = flag_value(rest, "--width").and_then(|s| s.parse().ok()).unwrap_or(960);
+    let h: i32 = flag_value(rest, "--height").and_then(|s| s.parse().ok()).unwrap_or(600);
+    let w = w.max(640).min(1920); let h = h.max(480).min(1200);
+    let display = simorgh::display::new_shared();
+    let _server = simorgh::display::serve(display.clone(), port);
+    eprintln!("[simorgh] desktop: http://0.0.0.0:{port}  (open in a browser)");
+    eprintln!("[simorgh] Windows 11-style shell · {w}x{h} · File Explorer + Settings + Start menu");
+    simorgh::desktop::run(display, w, h);
+    ExitCode::SUCCESS
 }
 
 fn cmd_info(rest: &[String]) -> ExitCode {

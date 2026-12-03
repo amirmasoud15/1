@@ -627,7 +627,7 @@ D3D11 متدهای `CreateComputeShader`/`CreateUnorderedAccessView`/`CSSet*`/
 را به متدِ بافت هدایت می‌کرد؛ شرطِ routing حالا از `K_COUNT*COM11_STRIDE`
 مشتق می‌شود.
 
-**اثبات:** ۳۴۴ تست سبز (۲۸۸ واحد + ۳۸ integration + ۱۸ selftest).
+**اثبات:** ۳۵۵ تست سبز (۲۹۶ واحد + ۴۱ integration + ۱۸ selftest).
 تست‌های integrationِ مرحلهٔ ۱۷: رندرِ گرادیانیِ دموی D3D11 از IAT/COM (بیش از ۵۰۰
 رنگِ متمایز = شیدرِ رأس و پیکسل واقعاً اجرا شدند)، هم‌ارزیِ JIT/مفسر روی همان
 دمو، چرخشِ back bufferِ DXGI، round-tripِ blob/part/strip، و یک زنجیرهٔ کاملِ
@@ -647,3 +647,41 @@ sparse/timeline semaphore، SPIR-Vِ ۶۴/۱۶ بیتی و subgroup هنوز پ�
 (نه موازیِ واقعی)، پس raceهای برنامه‌نویسی‌شده و divergent-barrier را مدل
 نمی‌کند. هرچه پیاده نشده، صریحاً `E_NOTIMPL` یا
 `VK_ERROR_FEATURE_NOT_PRESENT` برمی‌گرداند.
+
+### پوستهٔ دسکتاپ شبیه ویندوز ۱۱ (`src/desktop.rs`) — مرحلهٔ ۱۹ (v0.25)
+
+این یک **shellِ سمتِ میزبان** است، نه یک PE مهمان: مستقیم در `DisplayShared`
+رندر می‌شود تا تجربهٔ کاربریِ شبیه ویندوز ۱۱ را بدون GPU میزبان نشان دهد.
+
+- **رسترizerِ نرم‌افزاری (`Canvas`)**: بافرِ `0xAARRGGBB` با blendِ آلفا،
+  مستطیلِ گردِ anti-aliased بر پایهٔ signed-distance field، outlineِ گرد،
+  گرادیانِ عمودی، دایره/بیضی، خط، سایه و متنِ bitmapِ ۸×۸ (فونتِ public-domainِ
+  font8x8 در `src/desktop_font.rs`). `to_rgba(brightness, night)` روشنایی و
+  Night light را روی کلِ فریم اعمال می‌کند، پس این تنظیمات **واقعاً پیکسل‌ها را
+  تغییر می‌دهند** و در تست اندازه‌گیری می‌شوند.
+- **مدلِ پنجره (`Desktop`/`Win`/`App`/`Act`/`Hit`)**: قابِ گرد، سایه، title bar و
+  دکمه‌های min/max/close؛ drag با ماوس، maximize، minimize، focus و z-order.
+  hit-test از روی مستطیل‌های `Hit` که هر فریم هنگام رندر ساخته می‌شوند.
+- **File Explorer**: ناوبریِ سریع، breadcrumb، نوارِ فرمان، نمای جزئیات
+  Name/Date modified/Type/Size، انتخابِ ردیف و double-click برای ورود به پوشه،
+  نوارِ وضعیت. فایل‌سیستمِ مجازی (`list_dir`) درایوها و پوشه‌های کاربر را می‌دهد.
+- **Settings**: ناوبریِ کناری؛ System > Display با اسلایدرِ روشنایی، تاگلِ
+  Night light و dropdownهای Scale/Resolution/Orientation؛ Personalization با
+  کارتِ تمِ روشن/تاریک و پالتِ رنگِ accent. بقیهٔ صفحه‌ها placeholderِ صادقانه‌اند.
+- **Start/taskbar**: منوی Start با جست‌وجو، شبکهٔ Pinned و Recommended و دکمهٔ
+  power؛ taskbarِ مرکزی با آیکونِ برنامه‌ها، نشانگرِ اجرا، ساعت/تاریخ و تریِ
+  شبکه/صدا/باتری. Notepad (با تایپِ زندهٔ کیبورد) و About هم هست.
+- **حلقهٔ زنده (`run`)**: ورودیِ مرورگر هر tick پردازش می‌شود تا کلیکِ سریع از
+  دست نرود؛ رندر throttle و wallpaperِ ثابت cache می‌شود. فرمانِ
+  `simorgh desktop [--port N] [--width W] [--height H]` آن را سرو می‌کند.
+
+**اثبات:** ۸ تستِ واحد (رسترizer، wallpaper/taskbar، ناوبریِ Explorer، کنترلِ
+پنجره/drag، روشنایی/Night light/تمِ واقعی، فایل‌سیستم، ساعت، منوی Start) و ۳ تستِ
+integration (encodeِ PNGِ فریم، تغییرِ واقعیِ پیکسل با روشنایی/Night light/تم،
+جریانِ Explorer/Start). تصویرهای قابل‌راستی‌آزمایی: `examples/desktop_frame.png`
+(Explorer)، `examples/desktop_settings.png` (Display) و `examples/desktop_dark.png`
+(تمِ تاریک).
+
+**صداقت:** این پوسته سمتِ میزبان است و کنترل‌های commonِ مهمان (`comctl32`) هنوز
+پیاده نشده‌اند؛ فایل‌سیستمِ مجازی است (نه فایل‌سیستمِ واقعیِ مهمان)، و برنامه‌های
+Edge/Store/Photos/Calc placeholderِ صادقانه‌اند.
