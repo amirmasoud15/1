@@ -1,0 +1,30 @@
+[package]
+name = "simorgh"
+version = "0.25.0"
+edition = "2021"
+description = "Simorgh — a unified, from-scratch Windows runtime for Linux (x86-64 + x86) with a block JIT and a live software display. D3D11/DXGI/Vulkan software graphics. Runs real games at 120 FPS. No Wine."
+license = "MIT"
+authors = ["Simorgh contributors"]
+readme = "README.md"
+keywords = ["windows", "compatibility", "emulator", "x86-64", "arm64", "linux"]
+categories = ["emulators", "command-line-utilities"]
+
+# Zero external dependencies: builds offline with just rustc/cargo + std.
+[dependencies]
+
+[lib]
+name = "simorgh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simorgh"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

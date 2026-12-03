@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simorgh — سیمرغ</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦅</text></svg>">
+</head>
+<body dir="rtl">
+<div class="wrap">
+  <header>
+    <div class="logo">
+      <span class="bird">🦅</span>
+      <div>
+        <h1>Simorgh <span>سیمرغ</span></h1>
+        <div class="tagline" id="tagline"></div>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <div class="score-badge" id="scoreBadge"><span id="scoreLabel"></span> <b id="scoreVal">—</b></div>
+    <button class="lang-btn" id="langBtn">EN</button>
+  </header>
+
+  <nav class="tabs" id="tabs"></nav>
+
+  <!-- Dashboard -->
+  <section id="view-dashboard">
+    <div class="grid cols-4" id="sysCards"></div>
+    <div class="section-title" id="findingsTitle"></div>
+    <div class="card" id="findings"></div>
+  </section>
+
+  <!-- Games -->
+  <section id="view-games" class="hidden">
+    <div class="card">
+      <div class="section-title" style="margin-top:0" id="addGameTitle"></div>
+      <div class="form-row">
+        <div><label id="lblName"></label><input id="gName" placeholder="My Game"></div>
+        <div><label id="lblExe"></label><input id="gExe" dir="ltr" placeholder="/path/to/game.exe"></div>
+      </div>
+      <div class="form-row">
+        <div><label id="lblArgs"></label><input id="gArgs" dir="ltr" placeholder="-windowed"></div>
+        <div><label id="lblProfile"></label><select id="gProfile"></select></div>
+      </div>
+      <button class="btn primary" id="addBtn"></button>
+    </div>
+    <div class="section-title" id="libraryTitle"></div>
+    <div class="grid cols-3" id="gameGrid"></div>
+  </section>
+
+  <!-- Runtimes -->
+  <section id="view-runtimes" class="hidden">
+    <div class="section-title" style="margin-top:0" id="installedTitle"></div>
+    <div class="card" id="installedRuntimes"></div>
+    <div class="section-title" id="availableTitle"></div>
+    <div class="grid cols-2" id="availableRuntimes"></div>
+    <div class="note" id="runtimeNote"></div>
+  </section>
+
+  <!-- Settings -->
+  <section id="view-settings" class="hidden">
+    <div class="card" id="settingsCard"></div>
+    <div class="note" id="settingsNote"></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<!-- plan / launch modal -->
+<div class="modal-backdrop hidden" id="modalBackdrop">
+  <div class="modal">
+    <h2 id="modalTitle"></h2>
+    <div id="modalBody"></div>
+    <div class="close-row" id="modalActions"></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Simorgh launcher — runs from a source checkout or an installed copy."""
+import os
+import sys
+
+# Make the package importable from a source checkout or an installed copy.
+_here = os.path.dirname(os.path.abspath(__file__))
+_root = os.path.dirname(_here)
+for _candidate in (
+    _root,                              # source checkout: <repo>/simorgh
+    os.path.join(_root, "lib", "simorgh"),  # installed: <prefix>/lib/simorgh/simorgh
+    _here,                              # fallback: package next to the script
+):
+    if os.path.isdir(os.path.join(_candidate, "simorgh")):
+        sys.path.insert(0, _candidate)
+        break
+
+from simorgh.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

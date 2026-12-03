@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.rlib
+*.o
+
+# Python (legacy only)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# misc
+build/
+dist/
+*.log
+.temp.txt
+
+# Simorgh user data lives in ~/.local/share/simorgh, never in the repo
