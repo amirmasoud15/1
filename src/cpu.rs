@@ -440,7 +440,9 @@ impl Cpu {
                 let r = v.wrapping_shl(cnt as u32);
                 self.write_rm(rm, sz, r);
                 self.logic_flags(r, sz);
-                self.setflag(CF, ((v as u128) << (cnt - 1)) & (1u128 << bits) != 0);
+                // CF is the last bit shifted out = bit (bits - cnt) of v.
+                // (Shifting by cnt-1 here was off by one and lost the carry.)
+                self.setflag(CF, ((v as u128) << cnt) & (1u128 << bits) != 0);
             }
             5 => { // SHR
                 let r = v >> cnt;
@@ -1486,13 +1488,18 @@ impl Cpu {
                 let a = (self.xmm[reg] as u64) & mask(width);
                 let r = if single {
                     let x = f32::from_bits(a as u32); let y = f32::from_bits(b as u32);
+                    // SQRTSS is unary on the *source* operand, not the destination.
                     let z = match op2 { 0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                                        0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
+                                        // x86 SQRTSS(-x) is the negative QNaN
+                                        // indefinite, not a host-chosen NaN.
+                                        0x51 => if y < 0.0 { f32::from_bits(0xFFC0_0000) } else { y.sqrt() },
+                                        0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
                     z.to_bits() as u64
                 } else {
                     let x = f64::from_bits(a); let y = f64::from_bits(b);
                     let z = match op2 { 0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                                        0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
+                                        0x51 => if y < 0.0 { f64::from_bits(0xFFF8_0000_0000_0000) } else { y.sqrt() },
+                                        0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y } };
                     z.to_bits()
                 };
                 self.xmm[reg] = (self.xmm[reg] & !(mask(width) as u128)) | (r as u128);
@@ -1962,6 +1969,30 @@ mod tests {
         c.run().unwrap();
         assert!(c.flag(CF));
         assert!(!c.flag(ZF));
+    }
+
+    #[test]
+    fn sse_sqrt_uses_source_operand() {
+        // SQRTSD/SQRTSS are unary on the *source*; the interpreter used to take
+        // the square root of the destination instead. (Hex literals keep mrustc's
+        // constant evaluator away from float method calls.)
+        let mut c = cpu_with(&[0xF2,0x0F,0x51,0xC1, 0xF4]); // sqrtsd xmm0,xmm1
+        c.xmm[0] = 0x4000_0000_0000_0000u128; // 2.0
+        c.xmm[1] = 0x4022_0000_0000_0000u128; // 9.0
+        c.run().unwrap();
+        assert_eq!(c.xmm[0] as u64, 0x4008_0000_0000_0000u64); // 3.0
+        // a negative source gives the negative QNaN indefinite (x86 behaviour)
+        let mut c = cpu_with(&[0xF3,0x0F,0x51,0xC1, 0xF4]); // sqrtss xmm0,xmm1
+        c.xmm[0] = 0x3F80_0000u128; // 1.0f32
+        c.xmm[1] = 0xC080_0000u128; // -4.0f32
+        c.run().unwrap();
+        assert_eq!(c.xmm[0] as u32, 0xFFC0_0000u32);
+        // packed form, lane-wise
+        let mut c = cpu_with(&[0x0F,0x51,0xC1, 0xF4]);      // sqrtps xmm0,xmm1
+        c.xmm[1] = 0x4180_0000u128 | (0xBF80_0000u128 << 32); // 16.0f32, -1.0f32
+        c.run().unwrap();
+        assert_eq!(c.xmm[0] as u32, 0x4080_0000u32);         // 4.0f32
+        assert_eq!((c.xmm[0] >> 32) as u32, 0xFFC0_0000u32);
     }
 
     #[test]

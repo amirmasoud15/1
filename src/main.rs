@@ -261,10 +261,10 @@ fn cmd_doctor() -> ExitCode {
     println!("                  DirectInput8/XInput/RawInput · registry/COM/shell · x86+x64 SEH · x64 C++ EH");
     println!("  PE loader:      PE32/PE32+ · DLL/reloc · LDR/TLS/delay/bound-import · .rsrc resources");
     println!("  filesystem:     CreateFile/read/write · FindFirst/Next · dirs · 64-bit size/pointer");
-    println!("  acceleration:   block JIT — x86-64 (x64/x86/SSE) + AArch64 (x64/x86 core, shifts/IMUL/ADC-SBB), hot-block eviction");
+    println!("  acceleration:   block JIT — x86-64 (x64/x86/SSE) + AArch64 (x64/x86 core, 8/16-bit ALU, shifts/IMUL/ADC-SBB, SSE scalar+packed), hot-block eviction");
     println!("  parallelism:    host-worker framebuffer conversion (std::thread::scope)");
     println!();
-    println!("  status: stages 1-15 complete (18 selftests) — run `simorgh selftest` to verify.");
+    println!("  status: stages 1-16 complete (18 selftests) — run `simorgh selftest` to verify.");
     println!("  scope:  not full Windows parity yet (Vulkan/D3D11 · .NET/CLR · C++ EH destructor replay are roadmap).");
     ExitCode::SUCCESS
 }

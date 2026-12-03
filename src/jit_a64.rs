@@ -32,6 +32,8 @@ const T0: u8 = 13; const T1: u8 = 14; const T2: u8 = 15; const TMP: u8 = 16;
 
 // ARM64 condition codes
 const EQ: u32 = 0; const NE: u32 = 1; const LO: u32 = 3; const HS: u32 = 2;
+const MI: u32 = 4; const VS: u32 = 6;
+const CTX_XSCRATCH: u32 = 512;
 
 pub(crate) struct A64 { pub code: Vec<u32>, m32: bool }
 
@@ -274,9 +276,52 @@ impl A64 {
         self.ldr(TMP, CX, Self::store_helper_off(sz), 3);
         self.blr(TMP);
     }
+    // ---- size-aware operand access ----
+    // Load a register operand of size sz into dst, masked to sz.
+    fn load_op_reg(&mut self, dst: u8, i: usize, sz: u8, has_rex: bool) {
+        if sz == 1 {
+            let (b, sh) = reg8(i, has_rex);
+            self.ldr(dst, CX, (b * 8) as u32, 3);
+            if sh > 0 { self.lsr_imm(dst, dst, sh, true); }
+            self.and_imm(dst, dst, 0xFF);
+        } else if sz == 2 {
+            self.ldr(dst, CX, (i * 8) as u32, 3);
+            self.and_imm(dst, dst, 0xFFFF);
+        } else {
+            self.load_greg(dst, i, sz);
+        }
+    }
+    // Store src into a register operand of size sz. 8/16-bit writes preserve the
+    // rest of the 64-bit register (x86 partial-register semantics).
+    fn store_op_reg(&mut self, i: usize, src: u8, sz: u8, has_rex: bool) {
+        if sz >= 4 { self.store_greg(i, src); return; }
+        let (b, sh) = if sz == 1 { reg8(i, has_rex) } else { (i, 0) };
+        let m = mask_of(sz);
+        self.ldr(T0, CX, (b * 8) as u32, 3);
+        self.bic_imm(T0, T0, m << sh);
+        self.and_imm(T1, src, m);
+        if sh > 0 { self.lsl_imm(T1, T1, sh, true); }
+        self.orr(T0, T0, T1, true);
+        self.str(T0, CX, (b * 8) as u32, 3);
+    }
+    // Load/store an r/m operand (register or memory) of size sz.
+    fn load_rm(&mut self, dst: u8, rm: &Addr, sz: u8, has_rex: bool) {
+        match rm {
+            Addr::Reg(i) => { let i = *i; self.load_op_reg(dst, i, sz, has_rex); }
+            Addr::Mem { .. } => { self.addr(rm); self.load_mem(sz); if dst != A { self.mov(dst, A, true); } }
+        }
+    }
+    fn store_rm(&mut self, rm: &Addr, src: u8, sz: u8, has_rex: bool) {
+        match rm {
+            Addr::Reg(i) => { let i = *i; self.store_op_reg(i, src, sz, has_rex); }
+            // calls a helper: only after flags are published (clobbers x9-x15)
+            Addr::Mem { .. } => { self.mov(B, src, true); self.addr(rm); self.store_mem(sz); }
+        }
+    }
     // ---- x86 flag materialization (reads A=a, B=b, R=result) ----
-    fn flags_zsf_pf(&mut self, sf: bool) {
-        let bits = if sf { 64 } else { 32 };
+    fn flags_zsf_pf(&mut self, sz: u8) {
+        let bits = sz as u32 * 8;
+        let sf = sz == 8;                       // ARM compare width
         self.cmp_imm(R, 0, sf);
         self.cset(FL, EQ, true);
         self.lsl_imm(FL, FL, 6, true);            // ZF
@@ -293,8 +338,9 @@ impl A64 {
         self.lsl_imm(T0, T0, 2, true);
         self.orr(FL, FL, T0, true);
     }
-    fn flags_cf_of(&mut self, add: bool, sf: bool, keep_cf: bool) {
-        let bits = if sf { 64 } else { 32 };
+    fn flags_cf_of(&mut self, add: bool, sz: u8, keep_cf: bool) {
+        let bits = sz as u32 * 8;
+        let sf = sz == 8;
         if !keep_cf {
             if add { self.cmp(R, A, sf); } else { self.cmp(A, B, sf); }
             self.cset(T0, LO, true);
@@ -317,10 +363,10 @@ impl A64 {
         self.str(T0, CX, CTX_FLAGS as u32, 3);
     }
     // kind: 0=add,1=sub,2=logic ; keep_cf for INC/DEC
-    fn emit_flags(&mut self, kind: u8, sf: bool, keep_cf: bool) {
-        self.flags_zsf_pf(sf);
-        if kind == 0 { self.flags_cf_of(true, sf, keep_cf); }
-        else if kind == 1 { self.flags_cf_of(false, sf, keep_cf); }
+    fn emit_flags(&mut self, kind: u8, sz: u8, keep_cf: bool) {
+        self.flags_zsf_pf(sz);
+        if kind == 0 { self.flags_cf_of(true, sz, keep_cf); }
+        else if kind == 1 { self.flags_cf_of(false, sz, keep_cf); }
         self.flags_merge(if keep_cf { 0x8C4 } else { 0x8C5 });
     }
     // condition boolean (0/1) into dst, reading FL
@@ -359,6 +405,124 @@ impl A64 {
     }
 }
 
+// Copy guest state into/out of a JitCtx. Both execution paths use these, so a
+// field can never be marshalled by one path and forgotten by the other (the
+// native path originally missed the XMM file, which silently zeroed all SSE).
+fn ctx_load(cpu: &Cpu, ctx: &mut JitCtx, rip: u64) {
+    ctx.r = cpu.r; ctx.flags = cpu.flags; ctx.rip = rip; ctx.xmm = cpu.xmm;
+    ctx.budget = cpu.max_steps.saturating_sub(cpu.steps);
+}
+fn ctx_store(cpu: &mut Cpu, ctx: &JitCtx) {
+    cpu.r = ctx.r; cpu.flags = ctx.flags; cpu.rip = ctx.rip; cpu.xmm = ctx.xmm;
+}
+
+// ---- stage 16: SIMD / floating-point encoders ----
+// v0..v3 are FP scratch (caller-saved, so never live across a helper call).
+// The guest XMM file lives in ctx.xmm at byte offset 256.
+const FA: u8 = 0; const FB: u8 = 1; const FR: u8 = 2; const FT: u8 = 3;
+const CTX_XMM: usize = 256;
+fn xmm_off(i: usize) -> u32 { (CTX_XMM + i * 16) as u32 }
+// fp kind: 0 = 32-bit (S), 1 = 64-bit (D), 2 = 128-bit (Q)
+fn fp_kind(width: u8) -> u8 { match width { 4 => 0, 8 => 1, _ => 2 } }
+
+impl A64 {
+    fn ldr_fp(&mut self, vt: u8, base: u8, off: u32, kind: u8) {
+        let (b, scale) = match kind { 0 => (0xBD40_0000u32, 4u32), 1 => (0xFD40_0000, 8), _ => (0x3DC0_0000, 16) };
+        self.w(b | ((off / scale) << 10) | ((base as u32) << 5) | vt as u32);
+    }
+    fn str_fp(&mut self, vt: u8, base: u8, off: u32, kind: u8) {
+        let (b, scale) = match kind { 0 => (0xBD00_0000u32, 4u32), 1 => (0xFD00_0000, 8), _ => (0x3D80_0000, 16) };
+        self.w(b | ((off / scale) << 10) | ((base as u32) << 5) | vt as u32);
+    }
+    // MOV Vd.16B, Vn.16B (ORR with both sources equal)
+    fn vmov(&mut self, vd: u8, vn: u8) { self.w(0x4EA0_1C00 | ((vn as u32) << 16) | ((vn as u32) << 5) | vd as u32); }
+    // vector bitwise: 0=AND 1=BIC 2=ORR 3=EOR
+    fn vlogic(&mut self, op: u8, vd: u8, vn: u8, vm: u8) {
+        let b = match op { 0 => 0x4E20_1C00u32, 1 => 0x4E60_1C00, 2 => 0x4EA0_1C00, _ => 0x6E20_1C00 };
+        self.w(b | ((vm as u32) << 16) | ((vn as u32) << 5) | vd as u32);
+    }
+    // INS Vd.<lane>[0], Vn.<lane>[0]  (insert low lane, keep the rest)
+    fn vins_low(&mut self, vd: u8, vn: u8, kind: u8) {
+        let imm5: u32 = if kind == 0 { 4 } else { 8 };
+        self.w(0x6E00_0400 | (imm5 << 16) | ((vn as u32) << 5) | vd as u32);
+    }
+    // scalar FP: 0=FMUL 1=FDIV 2=FADD 3=FSUB
+    fn fp_bin(&mut self, op: u8, vd: u8, vn: u8, vm: u8, kind: u8) {
+        self.w(0x1E20_0800 | ((kind as u32) << 22) | ((op as u32) << 12)
+               | ((vm as u32) << 16) | ((vn as u32) << 5) | vd as u32);
+    }
+    fn fsqrt(&mut self, vd: u8, vn: u8, kind: u8) {
+        self.w(0x1E21_C000 | ((kind as u32) << 22) | ((vn as u32) << 5) | vd as u32);
+    }
+    // packed FP arithmetic: 4S (kind 0) / 2D (kind 1); 0=FADD 1=FSUB 2=FMUL 3=FDIV
+    fn fp_vec(&mut self, op: u8, vd: u8, vn: u8, vm: u8, kind: u8) {
+        let b = match op { 0 => 0x4E20_D400u32, 1 => 0x4EA0_D400, 2 => 0x6E20_DC00, _ => 0x6E20_FC00 };
+        let szb: u32 = if kind == 1 { 1 << 22 } else { 0 };
+        self.w(b | szb | ((vm as u32) << 16) | ((vn as u32) << 5) | vd as u32);
+    }
+    fn fsqrt_vec(&mut self, vd: u8, vn: u8, kind: u8) {
+        let b: u32 = if kind == 1 { 0x6EE1_F800 } else { 0x6EA1_F800 };
+        self.w(b | ((vn as u32) << 5) | vd as u32);
+    }
+    // SCVTF Sd/Dd, Wn/Xn
+    fn scvtf(&mut self, vd: u8, rn: u8, kind: u8, sf: bool) {
+        self.w(0x1E22_0000 | Self::sfbit(sf) | ((kind as u32) << 22) | ((rn as u32) << 5) | vd as u32);
+    }
+    // FCVTZS Wd/Xd, Sn/Dn  (truncate toward zero)
+    fn fcvtzs(&mut self, rd: u8, vn: u8, kind: u8, sf: bool) {
+        self.w(0x1E38_0000 | Self::sfbit(sf) | ((kind as u32) << 22) | ((vn as u32) << 5) | rd as u32);
+    }
+    // FCVT: to_double=true converts S->D, false D->S
+    fn fcvt(&mut self, vd: u8, vn: u8, to_double: bool) {
+        let b: u32 = if to_double { 0x1E22_C000 } else { 0x1E62_4000 };
+        self.w(b | ((vn as u32) << 5) | vd as u32);
+    }
+    fn fcmp(&mut self, vn: u8, vm: u8, kind: u8) {
+        self.w(0x1E20_2000 | ((kind as u32) << 22) | ((vm as u32) << 16) | ((vn as u32) << 5));
+    }
+    // FMOV between a general register and the low lane of a V register
+    fn fmov_in(&mut self, vd: u8, rn: u8, kind: u8) {
+        self.w(0x1E27_0000 | Self::sfbit(kind == 1) | ((kind as u32) << 22) | ((rn as u32) << 5) | vd as u32);
+    }
+    fn fmov_out(&mut self, rd: u8, vn: u8, kind: u8) {
+        self.w(0x1E26_0000 | Self::sfbit(kind == 1) | ((kind as u32) << 22) | ((vn as u32) << 5) | rd as u32);
+    }
+    // DUP Vd.4S/2D, Wn/Xn  (broadcast a general register to every lane)
+    fn dup(&mut self, vd: u8, rn: u8, kind: u8) {
+        let imm5: u32 = if kind == 0 { 4 } else { 8 };
+        self.w(0x4E00_0C00 | (imm5 << 16) | ((rn as u32) << 5) | vd as u32);
+    }
+    // ---- guest XMM helpers ----
+    fn load_xmm(&mut self, vt: u8, i: usize, kind: u8) { self.ldr_fp(vt, CX, xmm_off(i), kind); }
+    fn store_xmm(&mut self, vt: u8, i: usize, kind: u8) { self.str_fp(vt, CX, xmm_off(i), kind); }
+    // load128 into the host staging slot (leaves every guest XMM untouched)
+    fn xmm_scratch128(&mut self, rm: &Addr) {
+        self.addr(&rm);
+        self.mov(1, A, true);
+        self.add_imm(2, CX, CTX_XSCRATCH, true);
+        self.ldr(0, CX, CTX_OPAQUE as u32, 3);
+        self.ldr(TMP, CX, 232, 3);
+        self.blr(TMP);
+    }
+    // call load128/store128 with the ctx XMM slot as the host buffer
+    fn xmm_mem128(&mut self, rm: &Addr, i: usize, load: bool) {
+        self.addr(rm);                                  // A = guest address
+        self.mov(1, A, true);                           // x1 = guest address
+        self.add_imm(2, CX, xmm_off(i), true);          // x2 = &ctx.xmm[i]
+        self.ldr(0, CX, CTX_OPAQUE as u32, 3);
+        self.ldr(TMP, CX, if load { 232 } else { 240 }, 3);
+        self.blr(TMP);
+    }
+}
+
+// 8-bit register encoding: without any REX, 4..7 mean AH/CH/DH/BH (bits 8..15);
+// with a REX prefix they mean SPL/BPL/SIL/DIL (low byte of rsp/rbp/rsi/rdi).
+fn reg8(i: usize, has_rex: bool) -> (usize, u32) {
+    if i < 4 || has_rex { (i, 0) } else { (i - 4, 8) }
+}
+fn mask_of(sz: u8) -> u64 {
+    match sz { 1 => 0xFF, 2 => 0xFFFF, 4 => 0xFFFF_FFFF, _ => u64::MAX }
+}
 fn tgt(m32: bool, t: u64) -> u64 { if m32 { t & 0xFFFF_FFFF } else { t } }
 fn load_off(sz: u8) -> u32 { A64::load_helper_off(sz) }
 fn store_off(sz: u8) -> u32 { A64::store_helper_off(sz) }
@@ -403,123 +567,159 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
         }
         if seg { bail!(insn_start, n); }
         let w = rex & 8 != 0;
-        let sz: u8 = if w { 8 } else { 4 };
+        let has_rex = rex != 0;
+        let sz: u8 = if w { 8 } else if op16 { 2 } else { 4 };
         let sf = sz == 8;
-        if op16 { bail!(insn_start, n); } // 16-bit operands: interpret
         let _ = rep;
         let op = d.u8();
         n += 1;
+        // 0x66 selects 16-bit operands for the ALU/MOV/shift core. Everything else
+        // (branches, stack, SSE prefixes, ...) still falls back to the interpreter.
+        if op16 && !matches!(op,
+            0x88 | 0x89 | 0x8a | 0x8b | 0xb8..=0xbf | 0x81 | 0x83 | 0x85 | 0xa9 | 0x8d | 0x90 |
+            0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b |
+            0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b |
+            0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d |
+            0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 | 0x69 | 0x6b | 0xf7 | 0xff | 0x0f) {
+            bail!(insn_start, n - 1);
+        }
+        // immediate width for the acc-imm / mov-imm / alu-imm forms
+        let imm_full = |d: &mut Dec| -> u64 {
+            if w { d.u64() } else if op16 { d.u16() as u64 } else { d.u32() as u64 }
+        };
         match op {
-            0x89 | 0x8b => { // MOV rm,r / r,rm (32/64)
+            0x88 | 0x89 | 0x8a | 0x8b => { // MOV rm,r / r,rm (8/16/32/64)
                 let (reg, rm) = d.modrm(rex);
-                if op == 0x89 {
-                    match rm {
-                        Addr::Reg(i) => { e.load_greg(A, reg, sz); e.store_greg(i, A); }
-                        Addr::Mem { .. } => { e.load_greg(B, reg, sz); e.addr(&rm); e.store_mem(sz); }
-                    }
+                let osz: u8 = if op & 1 == 0 { 1 } else { sz };
+                if op == 0x88 || op == 0x89 {
+                    e.load_op_reg(A, reg, osz, has_rex);
+                    e.store_rm(&rm, A, osz, has_rex);
                 } else {
-                    match rm {
-                        Addr::Reg(i) => { e.load_greg(A, i, sz); e.store_greg(reg, A); }
-                        Addr::Mem { .. } => { e.addr(&rm); e.load_mem(sz); e.store_greg(reg, A); }
-                    }
+                    e.load_rm(A, &rm, osz, has_rex);
+                    e.store_op_reg(reg, A, osz, has_rex);
                 }
             }
             0x88 | 0x8a => { bail!(insn_start, n - 1); } // 8-bit MOV: interpret
             0xb8..=0xbf => { // MOV r, imm
                 let mut idx = (op - 0xb8) as usize;
                 if rex & 1 != 0 { idx += 8; }
-                let imm = if w { d.u64() } else { d.u32() as u64 };
-                e.mov_imm(A, imm, sf); e.store_greg(idx, A);
+                let imm = imm_full(&mut d);
+                e.mov_imm(A, imm, sf);
+                if op16 { e.and_imm(A, A, 0xFFFF); }
+                e.store_op_reg(idx, A, sz, has_rex);
             }
             0xb0..=0xb7 => { bail!(insn_start, n - 1); }
-            0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b => {
-                // ALU rm,r (to_reg=false) / r,rm (to_reg=true)
-                let which = ((op >> 3) & 7) as u8; // 0=add,1=or,4=and,5=sub,6=xor,7=cmp
+            0x00 | 0x02 | 0x08 | 0x0a | 0x10 | 0x12 | 0x18 | 0x1a |
+            0x20 | 0x22 | 0x28 | 0x2a | 0x30 | 0x32 | 0x38 | 0x3a |
+            0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b |
+            0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b => {
+                // ALU rm,r (to_reg=false) / r,rm (to_reg=true); low opcode bit 0/1
+                // selects 8-bit vs full-size operands.
+                let s8 = op & 1 == 0;
+                let osz: u8 = if s8 { 1 } else { sz };
+                let which = ((op >> 3) & 7) as u8; // 0=add,1=or,2=adc,3=sbb,4=and,5=sub,6=xor,7=cmp
                 let to_reg = op & 2 != 0;
                 let (reg, rm) = d.modrm(rex);
-                alu_rm_reg(&mut e, which, reg, &rm, sz, to_reg);
+                alu_rm_reg(&mut e, which, reg, &rm, osz, to_reg, has_rex);
             }
-            0x81 | 0x83 => { // ALU rm, imm
+            0x80 | 0x81 | 0x83 => { // ALU rm, imm
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
-                let imm = if op == 0x83 { d.i8() as i64 as u64 } else { d.i32() as i64 as u64 };
-                alu_rm_imm(&mut e, which, &rm, sz, imm);
+                let osz: u8 = if op == 0x80 { 1 } else { sz };
+                let imm = if op == 0x83 || op == 0x80 { d.i8() as i64 as u64 }
+                          else if op16 { d.u16() as i16 as i64 as u64 }
+                          else { d.i32() as i64 as u64 };
+                alu_rm_imm(&mut e, which, &rm, osz, imm, has_rex);
             }
-            0x80 => { bail!(insn_start, n - 1); }
-            0x85 => { // TEST rm, r
+            0x84 | 0x85 => { // TEST rm, r
                 let (reg, rm) = d.modrm(rex);
-                test_op(&mut e, reg, &rm, sz, false, 0);
+                let osz: u8 = if op == 0x84 { 1 } else { sz };
+                test_op(&mut e, reg, &rm, osz, false, 0, has_rex);
             }
-            0xa9 => { // TEST rax, imm
-                let imm = if w { d.u64() } else { d.u32() as u64 };
-                e.load_greg(A, 0, sz); e.mov_imm(B, imm, sf);
-                e.and(R, A, B, sf); e.emit_flags(2, sf, false);
+            0xa8 | 0xa9 => { // TEST al/rax, imm
+                let osz: u8 = if op == 0xa8 { 1 } else { sz };
+                let imm = if op == 0xa8 { d.u8() as u64 } else { imm_full(&mut d) };
+                test_op(&mut e, 0, &Addr::Reg(0), osz, true, imm, has_rex);
             }
-            0xa8 => { bail!(insn_start, n - 1); }
-            0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d => { // ALU rax, imm
+            0x04 | 0x0c | 0x14 | 0x1c | 0x24 | 0x2c | 0x34 | 0x3c |
+            0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d => { // ALU al/rax, imm
+                let s8 = op & 1 == 0;
+                let osz: u8 = if s8 { 1 } else { sz };
                 let which = ((op >> 3) & 7) as u8;
-                let imm = if w { d.u64() } else { d.u32() as u64 };
-                e.load_greg(A, 0, sz); e.mov_imm(B, imm, sf);
-                let kind = alu_compute(&mut e, which, sf, false);
-                if which != 7 { e.store_greg(0, R); }
-                if kind != 9 { e.emit_flags(kind, sf, false); }
+                let imm = if s8 { d.u8() as u64 } else { imm_full(&mut d) };
+                alu_rm_imm(&mut e, which, &Addr::Reg(0), osz, imm, has_rex);
             }
-            0x04 | 0x0c | 0x24 | 0x2c | 0x34 | 0x3c => { bail!(insn_start, n - 1); }
-            0xc1 | 0xd1 | 0xd3 => { // SHL/SHR/SAR (32/64-bit): imm8 / by 1 / by CL
+            0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 => { // SHL/SHR/SAR: imm8 / by 1 / by CL
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
                 if which != 4 && which != 5 && which != 7 { bail!(insn_start, n - 1); }
-                let cnt = if op == 0xc1 { Some(d.u8()) } else if op == 0xd1 { Some(1) } else { None };
-                shift_op(&mut e, which, &rm, sz, cnt);
+                let osz: u8 = if op & 1 == 0 { 1 } else { sz };
+                let cnt = if op == 0xc0 || op == 0xc1 { Some(d.u8()) }
+                          else if op == 0xd0 || op == 0xd1 { Some(1) } else { None };
+                shift_op(&mut e, which, &rm, osz, cnt, has_rex);
             }
-            0xc0 | 0xd0 | 0xd2 => { bail!(insn_start, n - 1); } // 8-bit shifts: interpret
             0x69 | 0x6b => { // IMUL r, rm, imm
                 let (reg, rm) = d.modrm(rex);
-                let imm = if op == 0x6b { d.i8() as i64 as u64 } else { d.i32() as i64 as u64 };
-                match rm { Addr::Reg(i) => { e.load_greg(A, i, sz); }
-                           Addr::Mem { .. } => { e.addr(&rm); e.load_mem(sz); } }
+                let imm = if op == 0x6b { d.i8() as i64 as u64 }
+                          else if op16 { d.u16() as i16 as i64 as u64 }
+                          else { d.i32() as i64 as u64 };
+                e.load_rm(A, &rm, sz, has_rex);
                 e.mov_imm(B, imm, sf);
-                imul_flags(&mut e, sf);
-                e.store_greg(reg, R);
+                if sz < 8 { e.and_imm(B, B, mask_of(sz)); }
+                imul_flags(&mut e, sz);
+                e.store_op_reg(reg, R, sz, has_rex);
+            }
+            0xfe => { // INC/DEC rm8 (group /0,/1)
+                let (reg, rm) = d.modrm(rex);
+                let which = (reg & 7) as u8;
+                if which != 0 && which != 1 { bail!(insn_start, n - 1); }
+                e.load_rm(A, &rm, 1, has_rex); e.mov_imm(B, 1, true);
+                let kind = if which == 0 { e.add(R, A, B, true); 0 } else { e.sub(R, A, B, true); 1 };
+                e.and_imm(R, R, 0xFF);
+                e.emit_flags(kind, 1, true);
+                e.store_rm(&rm, R, 1, has_rex);
             }
             0xff => { // INC/DEC rm (group /0,/1)
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
                 if which != 0 && which != 1 { bail!(insn_start, n - 1); }
-                match rm {
-                    Addr::Reg(i) => {
-                        e.load_greg(A, i, sz); e.mov_imm(B, 1, sf);
-                        let kind = if which == 0 { e.add(R, A, B, sf); 0 } else { e.sub(R, A, B, sf); 1 };
-                        e.store_greg(i, R); e.emit_flags(kind, sf, true);
-                    }
-                    Addr::Mem { .. } => { bail!(insn_start, n - 1); }
-                }
+                e.load_rm(A, &rm, sz, has_rex); e.mov_imm(B, 1, sf);
+                let kind = if which == 0 { e.add(R, A, B, sf); 0 } else { e.sub(R, A, B, sf); 1 };
+                e.emit_flags(kind, sz, true);
+                e.store_rm(&rm, R, sz, has_rex);
             }
             0x40..=0x47 => { // INC r (x86 m32 only; x64 these are REX)
                 if !m32 { bail!(insn_start, n - 1); }
                 let i = (op - 0x40) as usize;
                 e.load_greg(A, i, sz); e.mov_imm(B, 1, sf); e.add(R, A, B, sf);
-                e.store_greg(i, R); e.emit_flags(0, sf, true);
+                e.store_greg(i, R); e.emit_flags(0, sz, true);
             }
             0x48..=0x4f => {
                 if !m32 { bail!(insn_start, n - 1); }
                 let i = (op - 0x48) as usize;
                 e.load_greg(A, i, sz); e.mov_imm(B, 1, sf); e.sub(R, A, B, sf);
-                e.store_greg(i, R); e.emit_flags(1, sf, true);
+                e.store_greg(i, R); e.emit_flags(1, sz, true);
             }
-            0xf7 => { // group: TEST/NOT/NEG (others interpret)
+            0xf6 | 0xf7 => { // group: TEST/NOT/NEG (others interpret)
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
+                let osz: u8 = if op == 0xf6 { 1 } else { sz };
                 match which {
-                    0 | 1 => { let imm = if w { d.u64() } else { d.u32() as u64 }; test_op(&mut e, 0, &rm, sz, true, imm); }
-                    2 => { // NOT
-                        match rm { Addr::Reg(i) => { e.load_greg(A, i, sz); e.mvn(R, A, sf); e.store_greg(i, R); }
-                                   Addr::Mem { .. } => { bail!(insn_start, n - 1); } }
+                    0 | 1 => {
+                        let imm = if op == 0xf6 { d.u8() as u64 } else { imm_full(&mut d) };
+                        test_op(&mut e, 0, &rm, osz, true, imm, has_rex);
+                    }
+                    2 => { // NOT: no flags changed
+                        e.load_rm(A, &rm, osz, has_rex);
+                        e.mvn(R, A, true); e.and_imm(R, R, mask_of(osz));
+                        e.store_rm(&rm, R, osz, has_rex);
                     }
                     3 => { // NEG = 0 - a
-                        match rm { Addr::Reg(i) => { e.load_greg(B, i, sz); e.mov_imm(A, 0, sf); e.sub(R, A, B, sf);
-                                                     e.store_greg(i, R); e.emit_flags(1, sf, false); }
-                                   Addr::Mem { .. } => { bail!(insn_start, n - 1); } }
+                        e.load_rm(B, &rm, osz, has_rex);
+                        e.mov_imm(A, 0, true); e.sub(R, A, B, true);
+                        if osz < 8 { e.and_imm(R, R, mask_of(osz)); }
+                        e.emit_flags(1, osz, false);
+                        e.store_rm(&rm, R, osz, has_rex);
                     }
                     _ => { bail!(insn_start, n - 1); }
                 }
@@ -556,6 +756,19 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
             }
             0x0f => {
                 let op2 = d.u8();
+                // SSE core (stage 16). Anything it declines falls back.
+                if matches!(op2, 0x10 | 0x11 | 0x28 | 0x29 | 0x6f | 0x7f |
+                                 0x54 | 0x55 | 0x56 | 0x57 | 0xdb | 0xdf | 0xeb | 0xef |
+                                 0x58 | 0x5c | 0x59 | 0x5e | 0x51 |
+                                 0x2a | 0x2c | 0x5a | 0x2e | 0x2f | 0x6e | 0x7e) {
+                    // n was already counted for the 0F opcode byte group
+                    if sse_a64(&mut e, &mut d, op2, rex, sz, op16, rep) { continue; }
+                    bail!(insn_start, n - 1);
+                }
+                // with 0x66 only MOVZX/MOVSX/IMUL are size-safe here
+                if op16 && !matches!(op2, 0xb6 | 0xb7 | 0xbe | 0xbf | 0xaf) {
+                    bail!(insn_start, n - 1);
+                }
                 match op2 {
                     0x80..=0x8f => { let rel = d.i32(); let t = tgt(m32, d.rip.wrapping_add(rel as i64 as u64));
                                      emit_jcc(&mut e, op2 - 0x80, d.rip, t, start, body_start, n); break; }
@@ -563,37 +776,34 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                         let (_r, rm) = d.modrm(rex);
                         e.ldr(FL, CX, CTX_FLAGS as u32, 3);
                         e.cond_bool(op2 - 0x90, A);
-                        match rm { Addr::Reg(i) => { e.str(A, CX, (i * 8) as u32, 0); }
-                                   Addr::Mem { .. } => { e.mov(B, A, true); e.addr(&rm); e.store_mem(1); } }
+                        e.store_rm(&rm, A, 1, has_rex);
                     }
                     0x40..=0x4f => { // CMOVcc (reg src)
                         let (reg, rm) = d.modrm(rex);
-                        if let Addr::Reg(i) = rm {
-                            e.ldr(FL, CX, CTX_FLAGS as u32, 3);
-                            e.cond_bool(op2 - 0x40, T0);
-                            let skip = e.cbz(T0, 0, true);
-                            e.load_greg(A, i, sz); e.store_greg(reg, A);
-                            let at = e.here(); e.patch_branch(skip, at);
-                        } else { bail!(insn_start, n - 1); }
+                        e.ldr(FL, CX, CTX_FLAGS as u32, 3);
+                        e.cond_bool(op2 - 0x40, T0);
+                        let skip = e.cbz(T0, 0, true);
+                        e.load_rm(A, &rm, sz, has_rex);
+                        e.store_op_reg(reg, A, sz, has_rex);
+                        let at = e.here(); e.patch_branch(skip, at);
                     }
                     0xb6 | 0xb7 | 0xbe | 0xbf => { // MOVZX/MOVSX
                         let src_sz: u8 = if matches!(op2, 0xb6 | 0xbe) { 1 } else { 2 };
                         let sign = matches!(op2, 0xbe | 0xbf);
                         let (reg, rm) = d.modrm(rex);
-                        match rm { Addr::Reg(i) => { e.load_greg(A, i, 8); }
-                                   Addr::Mem { .. } => { e.addr(&rm); e.load_mem(src_sz); } }
-                        if sign { e.sxt(A, A, src_sz as u32 * 8, sf); }
+                        e.load_rm(A, &rm, src_sz, has_rex);
+                        if sign { e.sxt(A, A, src_sz as u32 * 8, true); }
                         else { e.and_imm(A, A, if src_sz == 1 { 0xFF } else { 0xFFFF }); }
-                        if !sf { e.mov(A, A, false); }
-                        e.store_greg(reg, A);
+                        if sz == 4 { e.mov(A, A, false); }
+                        else if sz < 4 { e.and_imm(A, A, mask_of(sz)); }
+                        e.store_op_reg(reg, A, sz, has_rex);
                     }
                     0xaf => { // IMUL r, rm
                         let (reg, rm) = d.modrm(rex);
-                        match rm { Addr::Reg(i) => { e.load_greg(B, i, sz); }
-                                   Addr::Mem { .. } => { e.addr(&rm); e.load_mem(sz); e.mov(B, A, true); } }
-                        e.load_greg(A, reg, sz);
-                        imul_flags(&mut e, sf);
-                        e.store_greg(reg, R);
+                        e.load_rm(B, &rm, sz, has_rex);
+                        e.load_op_reg(A, reg, sz, has_rex);
+                        imul_flags(&mut e, sz);
+                        e.store_op_reg(reg, R, sz, has_rex);
                     }
                     0x1f => { let (_r, _rm) = d.modrm(rex); /* multi-byte NOP */ }
                     _ => { bail!(insn_start, n - 1); }
@@ -610,31 +820,34 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
 // ADC (which=2) / SBB (which=3). A,B are the masked operands. Computes R and
 // publishes all flags. x86 CF is the carry of the *whole* a+b+cin (a+b can carry
 // and the +cin can carry too), so a single `cmp R,A` is not enough.
-fn adc_sbb(e: &mut A64, which: u8, sf: bool) {
+fn adc_sbb(e: &mut A64, which: u8, sz: u8) {
+    let bits = sz as u32 * 8;
+    let m = mask_of(sz);
     e.ldr(FL, CX, CTX_FLAGS as u32, 3);
     e.and_imm(FL, FL, 1);                       // FL = carry-in
     if which == 2 {
-        if sf {
+        if sz == 8 {
             e.adds(R, A, B, true); e.cset(T0, HS, true);
             e.adds(R, R, FL, true); e.cset(T1, HS, true);
             e.orr(T0, T0, T1, true);
         } else {
+            // wide add: the carry out of bit `bits` is the x86 CF
             e.add(R, A, B, true); e.add(R, R, FL, true);
-            e.lsr_imm(T0, R, 32, true); e.and_imm(T0, T0, 1);
-            e.mov(R, R, false);
+            e.lsr_imm(T0, R, bits, true); e.and_imm(T0, T0, 1);
+            e.and_imm(R, R, m);
         }
     } else {
         // x86 SBB is a - (b + cin); fold cin into B first, tracking its carry.
-        if sf {
+        if sz == 8 {
             e.adds(B, B, FL, true); e.cset(T0, HS, true);
             e.sub(R, A, B, true);
             e.cmp(A, B, true); e.cset(T1, LO, true);
             e.orr(T0, T0, T1, true);
         } else {
             e.add(B, B, FL, true);
-            e.lsr_imm(T0, B, 32, true); e.and_imm(T0, T0, 1);
-            e.mov(B, B, false);
-            e.sub(R, A, B, true); e.mov(R, R, false);
+            e.lsr_imm(T0, B, bits, true); e.and_imm(T0, T0, 1);
+            e.and_imm(B, B, m);
+            e.sub(R, A, B, true); e.and_imm(R, R, m);
             e.cmp(A, B, false); e.cset(T1, LO, true);
             e.orr(T0, T0, T1, true);
         }
@@ -644,22 +857,28 @@ fn adc_sbb(e: &mut A64, which: u8, sf: bool) {
     e.bic_imm(T1, T1, 1);
     e.orr(T1, T1, T0, true);
     e.str(T1, CX, CTX_FLAGS as u32, 3);
-    // ZF/SF/PF + OF, keeping the CF just written
-    e.emit_flags(if which == 2 { 0 } else { 1 }, sf, true);
+    e.emit_flags(if which == 2 { 0 } else { 1 }, sz, true);
 }
 
 // IMUL: R = A*B (low half); CF=OF=signed overflow, ZF/SF/PF unchanged.
-fn imul_flags(e: &mut A64, sf: bool) {
-    if sf {
+fn imul_flags(e: &mut A64, sz: u8) {
+    let bits = sz as u32 * 8;
+    if sz == 8 {
         e.mul(R, A, B, true);
         e.smulh(T0, A, B);
         e.asr_imm(T1, R, 63, true);
         e.cmp(T0, T1, true); e.cset(T0, NE, true);
-    } else {
+    } else if sz == 4 {
         e.smull(R, A, B);
         e.sxt(T1, R, 32, true);
         e.cmp(R, T1, true); e.cset(T0, NE, true);
         e.mov(R, R, false);
+    } else {
+        e.sxt(A, A, bits, true); e.sxt(B, B, bits, true);
+        e.mul(R, A, B, true);
+        e.sxt(T1, R, bits, true);
+        e.cmp(R, T1, true); e.cset(T0, NE, true);
+        e.and_imm(R, R, mask_of(sz));
     }
     e.mov(FL, T0, true);
     e.lsl_imm(T1, T0, 11, true);
@@ -668,18 +887,16 @@ fn imul_flags(e: &mut A64, sf: bool) {
 }
 
 // SHL(4)/SHR(5)/SAR(7). cnt=Some(imm) or None for CL. Matches the interpreter:
-// count masked to 0x3f/0x1f, count 0 is a no-op, OF cleared, CF = last bit out.
-fn shift_op(e: &mut A64, which: u8, rm: &Addr, s: u8, cnt: Option<u8>) {
-    let sf = s == 8;
-    let bits: u32 = if sf { 64 } else { 32 };
-    let cmask: u64 = if sf { 0x3f } else { 0x1f };
+// count masked to 0x3f (64-bit) / 0x1f, count 0 is a no-op, OF cleared,
+// CF = last bit shifted out.
+fn shift_op(e: &mut A64, which: u8, rm: &Addr, sz: u8, cnt: Option<u8>, has_rex: bool) {
+    let bits = sz as u32 * 8;
+    let cmask: u64 = if sz >= 8 { 0x3f } else { 0x1f };
+    let m = mask_of(sz);
     let variable = cnt.is_none();
     let c: u32 = if variable { 0 } else { ((cnt.unwrap() as u64) & cmask) as u32 };
     if !variable && c == 0 { return; }
-    match rm {
-        Addr::Reg(i) => { let i = *i; e.load_greg(A, i, s); }
-        Addr::Mem { .. } => { e.addr(rm); e.load_mem(s); }
-    }
+    e.load_rm(A, rm, sz, has_rex);
     let mut skip = 0usize;
     if variable {
         e.load_greg(B, RCX, 8); e.and_imm(B, B, 0xFF); e.and_imm(B, B, cmask);
@@ -691,103 +908,300 @@ fn shift_op(e: &mut A64, which: u8, rm: &Addr, s: u8, cnt: Option<u8>) {
     } else {
         match which { 4 => e.lsl_imm(R, A, c, true), 5 => e.lsr_imm(R, A, c, true), _ => e.asr_imm(R, A, c, true) }
     }
-    if !sf { e.mov(R, R, false); }
-    e.emit_flags(2, sf, false);                  // ZF/SF/PF, CF=OF=0
-    if variable {
-        if which == 4 { e.mov_imm(T1, bits as u64, true); e.sub(T1, T1, B, true); }
-        else { e.sub_imm(T1, B, 1, true); }
-        e.lsrv(T0, A, T1, true);
+    if sz < 8 { e.and_imm(R, R, m); }
+    e.emit_flags(2, sz, false);                  // ZF/SF/PF, CF=OF=0 (clobbers T0/T1)
+    // CF = last bit shifted out. A and B survive emit_flags, so recompute here.
+    if which == 4 {
+        if sz == 8 {
+            if variable { e.mov_imm(T1, 64, true); e.sub(T1, T1, B, true); e.lsrv(T0, A, T1, true); }
+            else { e.lsr_imm(T0, A, bits - c, true); }
+        } else {
+            // the wide (64-bit) shift still holds the bit that left the operand,
+            // and yields 0 when count > bits, which is exactly x86's CF
+            if variable { e.lslv(T0, A, B, true); } else { e.lsl_imm(T0, A, c, true); }
+            e.lsr_imm(T0, T0, bits, true);
+        }
+        e.and_imm(T0, T0, 1);
     } else {
-        let sh = if which == 4 { bits - c } else { c - 1 };
-        e.lsr_imm(T0, A, sh, true);
+        if variable { e.sub_imm(T1, B, 1, true); e.lsrv(T0, A, T1, true); }
+        else { e.lsr_imm(T0, A, c - 1, true); }
+        e.and_imm(T0, T0, 1);
     }
-    e.and_imm(T0, T0, 1);
     e.ldr(T1, CX, CTX_FLAGS as u32, 3); e.orr(T1, T1, T0, true); e.str(T1, CX, CTX_FLAGS as u32, 3);
-    // write back last: store_mem's helper clobbers caller-saved regs on real ARM64
-    match rm {
-        Addr::Reg(i) => { let i = *i; e.store_greg(i, R); }
-        Addr::Mem { .. } => { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
-    }
+    // write back last: a memory store calls a helper that clobbers x9-x15
+    e.store_rm(rm, R, sz, has_rex);
     if variable { let at = e.here(); e.patch_branch(skip, at); }
 }
 
 // ALU compute R = A op B; returns flag kind (0=add,1=sub,2=logic,9=already emitted)
-fn alu_compute(e: &mut A64, which: u8, sf: bool, _carry: bool) -> u8 {
+fn alu_compute(e: &mut A64, which: u8, sz: u8) -> u8 {
+    let sf = sz == 8;
+    let m = mask_of(sz);
     match which {
-        0 => { e.add(R, A, B, sf); 0 }
-        1 => { e.orr(R, A, B, sf); 2 }
-        2 | 3 => { adc_sbb(e, which, sf); 9 }
+        0 => { e.add(R, A, B, sf); if sz < 4 { e.and_imm(R, R, m); } 0 }
+        1 => { e.orr(R, A, B, sf); if sz < 4 { e.and_imm(R, R, m); } 2 }
+        2 | 3 => { adc_sbb(e, which, sz); 9 }
         4 => { e.and(R, A, B, sf); 2 }
-        5 => { e.sub(R, A, B, sf); 1 }
+        5 => { e.sub(R, A, B, sf); if sz < 4 { e.and_imm(R, R, m); } 1 }
         6 => { e.eor(R, A, B, sf); 2 }
-        _ => { e.sub(R, A, B, sf); 1 } // 7 = CMP
+        _ => { e.sub(R, A, B, sf); 1 } // 7 = CMP (result unused)
     }
 }
 
-fn alu_rm_reg(e: &mut A64, which: u8, reg: usize, rm: &Addr, s: u8, to_reg: bool) {
-    let sf = s == 8;
-    match rm {
-        Addr::Reg(i) => {
-            let (dst, src) = if to_reg { (reg, *i) } else { (*i, reg) };
-            e.load_greg(A, dst, s); e.load_greg(B, src, s);
-            let kind = alu_compute(e, which, sf, false);
-            if which != 7 { e.store_greg(dst, R); }
-            if kind != 9 { e.emit_flags(kind, sf, false); }
+fn alu_rm_reg(e: &mut A64, which: u8, reg: usize, rm: &Addr, sz: u8, to_reg: bool, has_rex: bool) {
+    if to_reg {
+        e.load_rm(B, rm, sz, has_rex);            // src (addr() preserves B)
+        e.load_op_reg(A, reg, sz, has_rex);       // dst
+        let kind = alu_compute(e, which, sz);
+        if kind != 9 { e.emit_flags(kind, sz, false); }
+        if which != 7 { e.store_op_reg(reg, R, sz, has_rex); }
+    } else {
+        e.load_op_reg(B, reg, sz, has_rex);       // src
+        e.load_rm(A, rm, sz, has_rex);            // dst
+        let kind = alu_compute(e, which, sz);
+        if kind != 9 { e.emit_flags(kind, sz, false); }
+        if which != 7 { e.store_rm(rm, R, sz, has_rex); }
+    }
+}
+
+fn alu_rm_imm(e: &mut A64, which: u8, rm: &Addr, sz: u8, imm: u64, has_rex: bool) {
+    e.load_rm(A, rm, sz, has_rex);
+    e.mov_imm(B, imm, sz == 8);
+    if sz < 8 { e.and_imm(B, B, mask_of(sz)); }
+    let kind = alu_compute(e, which, sz);
+    if kind != 9 { e.emit_flags(kind, sz, false); }
+    if which != 7 { e.store_rm(rm, R, sz, has_rex); }
+}
+
+fn test_op(e: &mut A64, reg: usize, rm: &Addr, sz: u8, imm_form: bool, imm: u64, has_rex: bool) {
+    e.load_rm(A, rm, sz, has_rex);
+    if imm_form {
+        e.mov_imm(B, imm, sz == 8);
+        if sz < 8 { e.and_imm(B, B, mask_of(sz)); }
+    } else {
+        e.load_op_reg(B, reg, sz, has_rex);
+    }
+    e.and(R, A, B, sz == 8);
+    if sz < 4 { e.and_imm(R, R, mask_of(sz)); }
+    e.emit_flags(2, sz, false);
+}
+
+// ---- stage 16: SSE core ----
+// Translate one 0F SSE instruction. Returns false when the encoding is outside
+// the supported core, so the caller falls back to the interpreter.
+// Semantics mirror src/cpu.rs::sse and src/sse.rs exactly.
+fn sse_a64(e: &mut A64, d: &mut Dec, op2: u8, rex: u8, sz: u8, op16: bool, rep: u8) -> bool {
+    let scalar = rep == 0xF3 || rep == 0xF2;
+    let kind = fp_kind(if rep == 0xF3 { 4 } else { 8 });   // SS vs SD
+    let width: u8 = if rep == 0xF3 { 4 } else { 8 };
+    let has_rex = rex != 0;
+    let sf = sz == 8;
+    match op2 {
+        // MOVSS/MOVSD (scalar) and MOVUPS/MOVUPD/MOVAPS/MOVAPD (128-bit)
+        0x10 | 0x11 | 0x28 | 0x29 => {
+            let (reg, rm) = d.modrm(rex);
+            let load = matches!(op2, 0x10 | 0x28);
+            if scalar && matches!(op2, 0x10 | 0x11) {
+                if load {
+                    match rm {
+                        // memory form zeroes the upper lanes
+                        Addr::Mem { .. } => {
+                            e.addr(&rm); e.load_mem(width);
+                            e.fmov_in(FT, A, kind); e.store_xmm(FT, reg, 2);
+                        }
+                        // register form merges into the low lane only
+                        Addr::Reg(i) => {
+                            e.load_xmm(FR, reg, 2); e.load_xmm(FT, i, kind);
+                            e.vins_low(FR, FT, kind); e.store_xmm(FR, reg, 2);
+                        }
+                    }
+                } else {
+                    e.load_xmm(FT, reg, kind);
+                    match rm {
+                        Addr::Mem { .. } => {
+                            e.fmov_out(B, FT, kind);
+                            e.addr(&rm); e.store_mem(width);
+                        }
+                        Addr::Reg(i) => {
+                            e.load_xmm(FR, i, 2);
+                            e.vins_low(FR, FT, kind); e.store_xmm(FR, i, 2);
+                        }
+                    }
+                }
+            } else if !scalar || op2 == 0x28 || op2 == 0x29 {
+                // full 128-bit move (rep is ignored for 28/29)
+                if load {
+                    match rm {
+                        Addr::Mem { .. } => { e.xmm_mem128(&rm, reg, true); }
+                        Addr::Reg(i) => { e.load_xmm(FR, i, 2); e.store_xmm(FR, reg, 2); }
+                    }
+                } else {
+                    match rm {
+                        Addr::Mem { .. } => { e.xmm_mem128(&rm, reg, false); }
+                        Addr::Reg(i) => { e.load_xmm(FR, reg, 2); e.store_xmm(FR, i, 2); }
+                    }
+                }
+            } else { return false; }
         }
-        Addr::Mem { .. } => {
-            if to_reg {
-                e.addr(rm); e.load_mem(s); e.mov(B, A, true);
-                e.load_greg(A, reg, s);
-                let kind = alu_compute(e, which, sf, false);
-                if which != 7 { e.store_greg(reg, R); }
-                if kind != 9 { e.emit_flags(kind, sf, false); }
-            } else {
-                e.load_greg(B, reg, s); e.addr(rm); e.load_mem(s);
-                // A = mem value (dst), B = reg (src)
-                let kind = alu_compute(e, which, sf, false);
-                // Flags first: store_mem calls a helper, which on real ARM64 clobbers
-                // the caller-saved x9-x15 holding A/B/R.
-                if kind != 9 { e.emit_flags(kind, sf, false); }
-                if which != 7 { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
+        // MOVDQA / MOVDQU (66 0F 6F / 7F)
+        0x6f | 0x7f if op16 || rep == 0xF3 => {
+            let (reg, rm) = d.modrm(rex);
+            let load = op2 == 0x6f;
+            match rm {
+                Addr::Mem { .. } => { e.xmm_mem128(&rm, reg, load); }
+                Addr::Reg(i) => {
+                    let (src, dst) = if load { (i, reg) } else { (reg, i) };
+                    e.load_xmm(FR, src, 2); e.store_xmm(FR, dst, 2);
+                }
             }
         }
+        // ANDPS/ANDNPS/ORPS/XORPS (+PD) and PAND/PANDN/POR/PXOR: same bit ops
+        0x54 | 0x55 | 0x56 | 0x57 | 0xdb | 0xdf | 0xeb | 0xef => {
+            let (reg, rm) = d.modrm(rex);
+            let vop: u8 = match op2 {
+                0x54 | 0xdb => 0,          // AND
+                0x55 | 0xdf => 1,          // ANDN: dst = ~dst & src
+                0x56 | 0xeb => 2,          // OR
+                _ => 3,                    // XOR
+            };
+            match rm {
+                Addr::Mem { .. } => { e.xmm_scratch128(&rm); e.ldr_fp(FB, CX, CTX_XSCRATCH, 2); }
+                Addr::Reg(i) => { e.load_xmm(FB, i, 2); }
+            }
+            e.load_xmm(FR, reg, 2);
+            if vop == 1 { e.vlogic(1, FR, FB, FR); }   // ANDN: src AND NOT dst
+            else { e.vlogic(vop, FR, FR, FB); }
+            e.store_xmm(FR, reg, 2);
+        }
+        // scalar and packed arithmetic
+        0x58 | 0x5c | 0x59 | 0x5e | 0x51 => {
+            let (reg, rm) = d.modrm(rex);
+            if scalar {
+                let fop: u8 = match op2 { 0x58 => 2, 0x5c => 3, 0x59 => 0, 0x5e => 1, _ => 4 };
+                // memory source first: the helper clobbers v0-v7
+                match rm {
+                    Addr::Mem { .. } => {
+                        if op2 == 0x51 { return false; } // SQRTrm: interpreter reads a lane
+                        e.addr(&rm); e.load_mem(width); e.fmov_in(FB, A, kind);
+                    }
+                    Addr::Reg(i) => { e.load_xmm(FB, i, kind); }
+                }
+                e.load_xmm(FR, reg, 2);
+                if op2 == 0x51 {
+                    e.fsqrt(FT, FB, kind);
+                    // x86 SQRT of a negative operand yields -NaN; ARM FSQRT
+                    // yields +NaN. Copy the source sign bit onto the result.
+                    let bits = if kind == 0 { 31 } else { 63 };
+                    e.fmov_out(T0, FB, kind);
+                    e.lsr_imm(T0, T0, bits, true);
+                    e.lsl_imm(T0, T0, bits, true);
+                    e.fmov_out(T1, FT, kind);
+                    e.orr(T1, T1, T0, true);
+                    e.fmov_in(FT, T1, kind);
+                } else { e.fp_bin(fop, FT, FR, FB, kind); }
+                e.vins_low(FR, FT, kind);
+                e.store_xmm(FR, reg, 2);
+            } else if rep == 0 || op16 {
+                let k: u8 = if op16 { 1 } else { 0 };   // 2D vs 4S
+                let vop: u8 = match op2 { 0x58 => 0, 0x5c => 1, 0x59 => 2, 0x5e => 3, _ => 4 };
+                match rm {
+                    Addr::Mem { .. } => { e.xmm_scratch128(&rm); e.ldr_fp(FB, CX, CTX_XSCRATCH, 2); }
+                    Addr::Reg(i) => { e.load_xmm(FB, i, 2); }
+                }
+                e.load_xmm(FR, reg, 2);
+                if op2 == 0x51 {
+                    e.fsqrt_vec(FR, FB, k);
+                    // same -NaN fixup, lane-wise: FR |= (FB & sign-bit mask)
+                    let sm: u64 = if k == 0 { 0x8000_0000 } else { 0x8000_0000_0000_0000 };
+                    e.mov_imm(T0, sm, true);
+                    e.dup(FT, T0, k);
+                    e.vlogic(0, FT, FB, FT);
+                    e.vlogic(2, FR, FR, FT);
+                } else { e.fp_vec(vop, FR, FR, FB, k); }
+                e.store_xmm(FR, reg, 2);
+            } else { return false; }
+        }
+        // CVTSI2SS / CVTSI2SD
+        0x2a if scalar => {
+            let (reg, rm) = d.modrm(rex);
+            let isz: u8 = if sf { 8 } else { 4 };
+            e.load_rm(B, &rm, isz, has_rex);
+            e.scvtf(FT, B, kind, sf);
+            e.load_xmm(FR, reg, 2);
+            e.vins_low(FR, FT, kind);
+            e.store_xmm(FR, reg, 2);
+        }
+        // CVTTSS2SI / CVTTSD2SI (truncate). CVTxx2SI (0x2d) needs the guest
+        // rounding mode, so it stays in the interpreter.
+        0x2c if scalar => {
+            let (reg, rm) = d.modrm(rex);
+            match rm {
+                Addr::Mem { .. } => { e.addr(&rm); e.load_mem(width); e.fmov_in(FB, A, kind); }
+                Addr::Reg(i) => { e.load_xmm(FB, i, kind); }
+            }
+            e.fcvtzs(R, FB, kind, sf);
+            if !sf { e.mov(R, R, false); }
+            e.store_greg(reg, R);
+        }
+        // CVTSS2SD (F3) / CVTSD2SS (F2)
+        0x5a if scalar => {
+            let (reg, rm) = d.modrm(rex);
+            let src_kind: u8 = if rep == 0xF3 { 0 } else { 1 };
+            match rm {
+                Addr::Mem { .. } => {
+                    e.addr(&rm); e.load_mem(if rep == 0xF3 { 4 } else { 8 });
+                    e.fmov_in(FB, A, src_kind);
+                }
+                Addr::Reg(i) => { e.load_xmm(FB, i, src_kind); }
+            }
+            e.fcvt(FT, FB, rep == 0xF3);
+            e.load_xmm(FR, reg, 2);
+            // destination lane is the *other* width: SS2SD -> 64, SD2SS -> 32
+            e.vins_low(FR, FT, if rep == 0xF3 { 1 } else { 0 });
+            e.store_xmm(FR, reg, 2);
+        }
+        // UCOMISS/COMISS (+UD/SD with 66): ZF=eq, PF=unordered, CF=less, OF=SF=AF=0
+        0x2e | 0x2f if rep == 0 => {
+            let (reg, rm) = d.modrm(rex);
+            let k: u8 = if op16 { 1 } else { 0 };
+            let w: u8 = if op16 { 8 } else { 4 };
+            match rm {
+                Addr::Mem { .. } => { e.addr(&rm); e.load_mem(w); e.fmov_in(FB, A, k); }
+                Addr::Reg(i) => { e.load_xmm(FB, i, k); }
+            }
+            e.load_xmm(FR, reg, k);
+            e.fcmp(FR, FB, k);
+            // bic_imm uses T2 as its mask scratch, so clear first, then build
+            e.ldr(T1, CX, CTX_FLAGS as u32, 3);
+            e.bic_imm(T1, T1, 0x8D5);             // clear CF PF AF ZF SF OF
+            e.cset(T0, VS, true);                 // unordered
+            e.cset(T2, EQ, true);                 // equal
+            e.lsl_imm(T2, T2, 6, true);           // ZF bit6
+            e.orr(T1, T1, T2, true);
+            e.cset(T2, MI, true);                 // less (N)
+            e.orr(T2, T2, T0, true);              // CF = less | unordered
+            e.orr(T1, T1, T2, true);
+            e.lsl_imm(T0, T0, 2, true);           // PF bit2 = unordered
+            e.orr(T1, T1, T0, true);
+            e.str(T1, CX, CTX_FLAGS as u32, 3);
+        }
+        // MOVD / MOVQ between a GPR and the low lane (rest zeroed)
+        0x6e | 0x7e if op16 => {
+            let (reg, rm) = d.modrm(rex);
+            let k: u8 = if sf { 1 } else { 0 };
+            if op2 == 0x6e {
+                e.load_rm(B, &rm, if sf { 8 } else { 4 }, has_rex);
+                e.fmov_in(FT, B, k);
+                e.store_xmm(FT, reg, 2);          // scalar FMOV zeroes the upper lanes
+            } else {
+                e.load_xmm(FT, reg, k);
+                e.fmov_out(R, FT, k);
+                e.store_rm(&rm, R, if sf { 8 } else { 4 }, has_rex);
+            }
+        }
+        _ => return false,
     }
-}
-
-fn alu_rm_imm(e: &mut A64, which: u8, rm: &Addr, s: u8, imm: u64) {
-    let sf = s == 8;
-    match rm {
-        Addr::Reg(i) => {
-            let i = *i;
-            e.load_greg(A, i, s); e.mov_imm(B, imm, sf);
-            let kind = alu_compute(e, which, sf, false);
-            if which != 7 { e.store_greg(i, R); }
-            if kind != 9 { e.emit_flags(kind, sf, false); }
-        }
-        Addr::Mem { .. } => {
-            e.addr(rm); e.load_mem(s); e.mov_imm(B, imm, sf);
-            let kind = alu_compute(e, which, sf, false);
-            if kind != 9 { e.emit_flags(kind, sf, false); }
-            if which != 7 { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
-        }
-    }
-}
-
-fn test_op(e: &mut A64, reg: usize, rm: &Addr, s: u8, imm_form: bool, imm: u64) {
-    let sf = s == 8;
-    match rm {
-        Addr::Reg(i) => {
-            let i = *i;
-            e.load_greg(A, i, s);
-            if imm_form { e.mov_imm(B, imm, sf); } else { e.load_greg(B, reg, s); }
-            e.and(R, A, B, sf); e.emit_flags(2, sf, false);
-        }
-        Addr::Mem { .. } => {
-            e.addr(rm); e.load_mem(s);
-            if imm_form { e.mov_imm(B, imm, sf); } else { e.load_greg(B, reg, s); }
-            e.and(R, A, B, sf); e.emit_flags(2, sf, false);
-        }
-    }
+    true
 }
 
 fn push_reg(e: &mut A64, i: usize, m32: bool) {
@@ -853,10 +1267,9 @@ pub fn run_a64_native(cpu: &mut Cpu) -> Result<u64> {
             }
         };
         let mut ctx = JitCtx::new(&mut cpu.mem);
-        ctx.r = cpu.r; ctx.flags = cpu.flags; ctx.rip = rip;
-        ctx.budget = cpu.max_steps.saturating_sub(cpu.steps);
+        ctx_load(cpu, &mut ctx, rip);
         unsafe { entry.0(&mut ctx as *mut JitCtx); }
-        cpu.r = ctx.r; cpu.flags = ctx.flags; cpu.rip = ctx.rip;
+        ctx_store(cpu, &ctx);
         cpu.steps += if ctx.steps == 0 { entry.1 } else { ctx.steps };
     }
     if cpu.steps >= cpu.max_steps && !cpu.halted {
@@ -890,10 +1303,9 @@ pub fn run_a64_emu(cpu: &mut Cpu) -> Result<u64> {
         };
         let (code, _n) = entry;
         let mut ctx = JitCtx::new(&mut cpu.mem);
-        ctx.r = cpu.r; ctx.flags = cpu.flags; ctx.rip = cpu.rip; ctx.xmm = cpu.xmm;
-        ctx.budget = cpu.max_steps.saturating_sub(cpu.steps);
+        ctx_load(cpu, &mut ctx, cpu.rip);
         crate::a64emu::execute(&code, &mut ctx);
-        cpu.r = ctx.r; cpu.flags = ctx.flags; cpu.rip = ctx.rip; cpu.xmm = ctx.xmm;
+        ctx_store(cpu, &ctx);
         cpu.steps += ctx.steps;
     }
     if cpu.steps >= cpu.max_steps && !cpu.halted {
@@ -1107,4 +1519,272 @@ mod tests {
                        0x8B,0x7C,0x8B,0x08, 0xF4], 0x30000);
     }
 
+
+    // ---- stage 16: 8/16-bit ALU coverage ----
+
+    // Run one guest block from several seeded register states and compare the
+    // backend against the interpreter (registers, flags, exit code). Also asserts
+    // the whole block translated, i.e. nothing fell back to the interpreter.
+    fn seeds_cmp(code: &[u8]) {
+        let seeds = [1u64, 0x8000_0000_0000_0001, 0x0000_8000_8000_8000,
+                     0xFFFF_FFFF_FFFF_FFFF, 0x7f7f_7f7f_7f7f_7f7f, 0x0102_0304_0506_0708];
+        for k in 0..seeds.len() {
+            let sd = seeds[k];
+            let mut a = prep(code); let mut b = prep(code);
+            let mut x = sd;
+            for i in 0..16 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if i != RSP { a.r[i] = x; b.r[i] = x; }
+            }
+            a.flags = (sd & 0x8D5) | 2; b.flags = a.flags;
+            let (c2, _n, bl) = translate_a64(&b, 0x1000).expect("block must translate fully");
+            assert_eq!(bl as usize, code.len(), "no interpreter fallback expected");
+            assert!(c2.len() % 4 == 0);
+            a.run().unwrap();
+            run_a64(&mut b).unwrap();
+            assert_eq!(a.r, b.r, "seed {:#x} regs\n interp={:?}\n a64   ={:?}", sd, a.r, b.r);
+            assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "seed {:#x} flags interp={:#x} a64={:#x}",
+                       sd, a.flags & 0xCD5, b.flags & 0xCD5);
+            assert_eq!(a.exit_code, b.exit_code);
+        }
+    }
+
+    #[test]
+    fn a64_shl_carry_regression() {
+        // SHL must report the last bit shifted out as CF (the interpreter used to
+        // test bit `bits-cnt+1`, losing the carry). x64 native shifts were right,
+        // so interpreter and JIT disagreed on exactly these inputs.
+        let mut c = prep(&[0xB8,0x01,0,0,0x80, 0xC1,0xE0,0x01, 0xF4]); // mov eax,80000001h; shl eax,1
+        c.run().unwrap();
+        assert_eq!(c.flags & 1, 1, "shl eax,1 of 80000001h must set CF");
+        let mut c = prep(&[0xB8,0,0,0,0x40, 0xC1,0xE0,0x02, 0xF4]);    // shl eax,2 of 40000000h
+        c.run().unwrap();
+        assert_eq!(c.flags & 1, 1, "shl eax,2 of 40000000h must set CF");
+        let mut c = prep(&[0xB0,0x80, 0xD0,0xE0, 0xF4]);               // mov al,80h; shl al,1
+        c.run().unwrap();
+        assert_eq!(c.flags & 1, 1, "shl al,1 of 80h must set CF");
+    }
+
+    #[test]
+    fn a64_alu8_reg_forms() {
+        seeds_cmp(&[0x00,0xc8, 0x08,0xc8, 0x10,0xc8, 0x18,0xc8,
+                    0x20,0xc8, 0x28,0xc8, 0x30,0xc8, 0x38,0xc8, 0xF4]);
+        seeds_cmp(&[0x02,0xc1, 0x0a,0xc1, 0x12,0xc1, 0x1a,0xc1,
+                    0x22,0xc1, 0x2a,0xc1, 0x32,0xc1, 0x3a,0xc1, 0xF4]);
+    }
+
+    #[test]
+    fn a64_alu8_high_byte_regs() {
+        // without REX, rm/reg 4..7 are AH/CH/DH/BH (bits 8..15)
+        seeds_cmp(&[0x00,0xc4, 0x00,0xcc, 0x00,0xd4, 0x00,0xdc, 0x28,0xe7, 0xF4]);
+        // with a REX prefix the same encoding means SPL/BPL/SIL/DIL
+        seeds_cmp(&[0x40,0x00,0xc4, 0x40,0x28,0xe7, 0x41,0x00,0xc4, 0xF4]);
+    }
+
+    #[test]
+    fn a64_alu8_imm_forms() {
+        seeds_cmp(&[0x80,0xc0,0x7f, 0x80,0xc8,0x01, 0x80,0xe9,0x80,
+                    0x80,0xf1,0xff, 0x80,0xe0,0x0f, 0x80,0xf8,0x7f, 0xF4]);
+        seeds_cmp(&[0x04,0x7f, 0x0c,0x80, 0x14,0x01, 0x1c,0xff,
+                    0x24,0x0f, 0x2c,0x80, 0x34,0xaa, 0x3c,0x55, 0xF4]);
+        seeds_cmp(&[0x84,0xc8, 0xa8,0x0f, 0xF4]);
+    }
+
+    #[test]
+    fn a64_alu16_forms() {
+        seeds_cmp(&[0x66,0x01,0xc8, 0x66,0x11,0xc8, 0x66,0x19,0xc8,
+                    0x66,0x29,0xc8, 0x66,0x31,0xc8, 0x66,0x39,0xc8, 0xF4]);
+        seeds_cmp(&[0x66,0x81,0xc0,0x34,0x12, 0x66,0x83,0xc1,0xff,
+                    0x66,0x05,0xff,0x7f, 0x66,0xa9,0x0f,0xf0, 0xF4]);
+        seeds_cmp(&[0x66,0xb8,0x34,0x12, 0x66,0x89,0xc1, 0x66,0x8b,0xd0, 0xF4]);
+    }
+
+    #[test]
+    fn a64_shifts_all_sizes() {
+        // 8-bit: imm8, by 1, by CL
+        seeds_cmp(&[0xc0,0xe0,0x01, 0xc0,0xe8,0x03, 0xc0,0xf8,0x07, 0xF4]);
+        seeds_cmp(&[0xd0,0xe0, 0xd0,0xe9, 0xd0,0xf9, 0xF4]);
+        seeds_cmp(&[0xd2,0xe0, 0xd2,0xe8, 0xd2,0xf8, 0xF4]);
+        // 16-bit
+        seeds_cmp(&[0x66,0xc1,0xe0,0x0f, 0x66,0xc1,0xe8,0x10, 0x66,0xd3,0xf8, 0xF4]);
+        // 32/64-bit incl. counts >= width and count 0
+        seeds_cmp(&[0xc1,0xe0,0x1f, 0xc1,0xe1,0x20, 0xc1,0xe8,0x00, 0xd3,0xf8, 0xF4]);
+        seeds_cmp(&[0x48,0xc1,0xe0,0x3f, 0x48,0xc1,0xe8,0x40, 0x48,0xd3,0xf9, 0xF4]);
+    }
+
+    #[test]
+    fn a64_neg_not_test_sizes() {
+        seeds_cmp(&[0xf6,0xd8, 0xf6,0xd1, 0xf6,0xd9, 0xf7,0xdb, 0xF4]);
+        seeds_cmp(&[0x66,0xf7,0xd8, 0x66,0xf7,0xd2, 0xf6,0xc0,0x0f, 0xF4]);
+        seeds_cmp(&[0xfe,0xc0, 0xfe,0xc9, 0x66,0xff,0xc0, 0xff,0xc1, 0xF4]);
+    }
+
+    #[test]
+    fn a64_imul16_and_movsx() {
+        seeds_cmp(&[0x66,0x6b,0xc1,0xff, 0x66,0x69,0xc8,0x00,0x01, 0x66,0x0f,0xaf,0xc1, 0xF4]);
+        seeds_cmp(&[0x0f,0xb6,0xc4, 0x0f,0xbe,0xcc, 0x66,0x0f,0xb7,0xc1, 0xF4]);
+    }
+
+    #[test]
+    fn a64_alu8_mem_forms() {
+        // byte ALU against [rcx] with rcx pointing at a scratch page
+        let code = [0x00,0x01, 0x28,0x01, 0x80,0x01,0x7f, 0x8a,0x01, 0x88,0x01,
+                    0x38,0x01, 0xc0,0x21,0x03, 0xF4];
+        let vals = [0x80u8, 0xff, 0x01, 0x7f];
+        for k in 0..vals.len() {
+            let mut a = prep(&code); a.mem.map(0x30000, 0x1000);
+            let mut b = prep(&code); b.mem.map(0x30000, 0x1000);
+            a.r[RCX] = 0x30000; b.r[RCX] = 0x30000;
+            a.mem.w8(0x30000, vals[k]); b.mem.w8(0x30000, vals[k]);
+            a.r[0] = 0x1234_5678_9abc_def0; b.r[0] = a.r[0];
+            a.run().unwrap(); run_a64(&mut b).unwrap();
+            assert_eq!(a.r, b.r, "mem8 regs");
+            assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "mem8 flags");
+            assert_eq!(a.mem.r8(0x30000), b.mem.r8(0x30000), "mem8 result");
+            assert_eq!(a.exit_code, b.exit_code);
+        }
+    }
+
+    // ---- stage 16: SSE core ----
+
+    // Differential over the whole XMM file plus GPRs/flags. Upper lanes are
+    // filled with garbage so scalar-lane preservation is actually checked.
+    fn sse_cmp(code: &[u8], lo0: u64, lo1: u64) {
+        let hi: u128 = 0xAABB_CCDD_EEFF_0011;
+        let mut a = prep(code); let mut b = prep(code);
+        for i in 0..16 {
+            let v = (hi << 64) | (lo0.wrapping_mul(i as u64 + 1) ^ lo1) as u128;
+            a.xmm[i] = v; b.xmm[i] = v;
+        }
+        a.xmm[0] = (hi << 64) | lo0 as u128; b.xmm[0] = a.xmm[0];
+        a.xmm[1] = (hi << 64) | lo1 as u128; b.xmm[1] = a.xmm[1];
+        a.run().unwrap(); run_a64(&mut b).unwrap();
+        for i in 0..16 { assert_eq!(a.xmm[i], b.xmm[i], "xmm{} interp={:#x} a64={:#x}", i, a.xmm[i], b.xmm[i]); }
+        assert_eq!(a.r, b.r, "sse regs");
+        assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "sse flags interp={:#x} a64={:#x}", a.flags & 0xCD5, b.flags & 0xCD5);
+        assert_eq!(a.exit_code, b.exit_code);
+    }
+    fn f32b(x: f32) -> u64 { x.to_bits() as u64 }
+    fn f64b(x: f64) -> u64 { x.to_bits() }
+
+    #[test]
+    fn a64_sse_scalar_single() {
+        let pairs = [(1.0f32, 2.0f32), (-3.5, 0.25), (0.0, -0.0), (1e30, 1e-30)];
+        for k in 0..pairs.len() {
+            let (x, y) = pairs[k];
+            let (a, b) = (f32b(x), f32b(y));
+            sse_cmp(&[0xF3,0x0F,0x58,0xC1, 0xF4], a, b); // addss
+            sse_cmp(&[0xF3,0x0F,0x5C,0xC1, 0xF4], a, b); // subss
+            sse_cmp(&[0xF3,0x0F,0x59,0xC1, 0xF4], a, b); // mulss
+            sse_cmp(&[0xF3,0x0F,0x5E,0xC1, 0xF4], a, b); // divss
+        }
+        sse_cmp(&[0xF3,0x0F,0x51,0xC1, 0xF4], f32b(9.0), f32b(2.0)); // sqrtss
+    }
+
+    #[test]
+    fn a64_sse_scalar_double() {
+        let pairs = [(1.0f64, 2.0f64), (-3.5, 0.25), (0.0, -0.0), (1e300, 1e-300)];
+        for k in 0..pairs.len() {
+            let (x, y) = pairs[k];
+            let (a, b) = (f64b(x), f64b(y));
+            sse_cmp(&[0xF2,0x0F,0x58,0xC1, 0xF4], a, b);
+            sse_cmp(&[0xF2,0x0F,0x5C,0xC1, 0xF4], a, b);
+            sse_cmp(&[0xF2,0x0F,0x59,0xC1, 0xF4], a, b);
+            sse_cmp(&[0xF2,0x0F,0x5E,0xC1, 0xF4], a, b);
+        }
+        sse_cmp(&[0xF2,0x0F,0x51,0xC1, 0xF4], f64b(2.0), f64b(9.0));
+    }
+
+    #[test]
+    fn a64_sse_packed_arith() {
+        // four f32 lanes / two f64 lanes
+        let ps: u128 = (f32b(4.0) as u128) | ((f32b(8.0) as u128) << 32)
+                     | ((f32b(-1.5) as u128) << 64) | ((f32b(0.5) as u128) << 96);
+        let mut a = prep(&[0x0F,0x58,0xC1, 0x0F,0x59,0xC1, 0x0F,0x5C,0xC1, 0x0F,0x5E,0xC1, 0xF4]);
+        let mut b = prep(&[0x0F,0x58,0xC1, 0x0F,0x59,0xC1, 0x0F,0x5C,0xC1, 0x0F,0x5E,0xC1, 0xF4]);
+        a.xmm[0] = ps; a.xmm[1] = ps; b.xmm[0] = ps; b.xmm[1] = ps;
+        a.run().unwrap(); run_a64(&mut b).unwrap();
+        assert_eq!(a.xmm[0], b.xmm[0], "packed ps");
+        let pd: u128 = f64b(4.0) as u128 | ((f64b(-2.5) as u128) << 64);
+        let code = [0x66,0x0F,0x58,0xC1, 0x66,0x0F,0x59,0xC1, 0x66,0x0F,0x5E,0xC1, 0xF4];
+        let mut a = prep(&code); let mut b = prep(&code);
+        a.xmm[0] = pd; a.xmm[1] = pd; b.xmm[0] = pd; b.xmm[1] = pd;
+        a.run().unwrap(); run_a64(&mut b).unwrap();
+        assert_eq!(a.xmm[0], b.xmm[0], "packed pd");
+    }
+
+    #[test]
+    fn a64_sse_logic_and_moves() {
+        sse_cmp(&[0x66,0x0F,0xEF,0xC1, 0xF4], 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210); // pxor
+        sse_cmp(&[0x66,0x0F,0xDB,0xC1, 0xF4], 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210); // pand
+        sse_cmp(&[0x66,0x0F,0xEB,0xC1, 0xF4], 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210); // por
+        sse_cmp(&[0x66,0x0F,0xDF,0xC1, 0xF4], 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210); // pandn
+        sse_cmp(&[0x0F,0x57,0xC1, 0x0F,0x54,0xC1, 0xF4], 0xAAAA_5555_AAAA_5555, 0x1234_5678_9ABC_DEF0);
+        sse_cmp(&[0x0F,0x56,0xC1, 0x0F,0x55,0xC1, 0xF4], 0xAAAA_5555_AAAA_5555, 0x1234_5678_9ABC_DEF0);
+        sse_cmp(&[0x0F,0x28,0xC1, 0x0F,0x29,0xC2, 0xF4], 0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+        sse_cmp(&[0x66,0x0F,0x6F,0xC1, 0x66,0x0F,0x7F,0xC2, 0xF4], 0xDEAD_BEEF_CAFE_F00D, 0x0F0E_0D0C_0B0A_0908);
+        sse_cmp(&[0x0F,0x10,0xC1, 0x0F,0x11,0xC2, 0xF4], 0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321);
+    }
+
+    #[test]
+    fn a64_sse_scalar_moves_preserve_upper() {
+        sse_cmp(&[0xF3,0x0F,0x10,0xC1, 0xF4], f32b(1.5), f32b(-2.5));  // movss reg (merge)
+        sse_cmp(&[0xF2,0x0F,0x10,0xC1, 0xF4], f64b(1.5), f64b(-2.5));  // movsd reg (merge)
+        sse_cmp(&[0xF3,0x0F,0x11,0xC1, 0xF4], f32b(1.5), f32b(-2.5));  // movss store reg
+        sse_cmp(&[0xF2,0x0F,0x11,0xC1, 0xF4], f64b(1.5), f64b(-2.5));  // movsd store reg
+    }
+
+    #[test]
+    fn a64_sse_conversions() {
+        sse_cmp(&[0xF3,0x0F,0x2A,0xC0, 0xF4], 0, 0);                   // cvtsi2ss xmm0,eax
+        sse_cmp(&[0xF2,0x0F,0x2A,0xC0, 0xF4], 0, 0);                   // cvtsi2sd xmm0,eax
+        sse_cmp(&[0x48,0xF2,0x0F,0x2A,0xC0, 0xF4], 0, 0);              // cvtsi2sd xmm0,rax
+        sse_cmp(&[0xF3,0x0F,0x2C,0xD8, 0xF4], f32b(-3.9), 0);          // cvttss2si ebx,xmm0
+        sse_cmp(&[0x48,0xF2,0x0F,0x2C,0xD8, 0xF4], f64b(1e18), 0);     // cvttsd2si rbx,xmm0
+        sse_cmp(&[0xF3,0x0F,0x5A,0xC1, 0xF4], f32b(1.5), f32b(-2.5));  // cvtss2sd
+        sse_cmp(&[0xF2,0x0F,0x5A,0xC1, 0xF4], f64b(1.5), f64b(-2.5));  // cvtsd2ss
+    }
+
+    #[test]
+    fn a64_sse_compare_flags() {
+        // less / equal / greater / unordered, single and double
+        let cases32 = [(1.0f32, 2.0f32), (2.0, 2.0), (3.0, 2.0), (f32::NAN, 1.0)];
+        for k in 0..cases32.len() {
+            let (x, y) = cases32[k];
+            sse_cmp(&[0x0F,0x2E,0xC1, 0xF4], f32b(x), f32b(y));
+            sse_cmp(&[0x0F,0x2F,0xC1, 0xF4], f32b(x), f32b(y));
+        }
+        let cases64 = [(1.0f64, 2.0f64), (2.0, 2.0), (3.0, 2.0), (f64::NAN, 1.0)];
+        for k in 0..cases64.len() {
+            let (x, y) = cases64[k];
+            sse_cmp(&[0x66,0x0F,0x2E,0xC1, 0xF4], f64b(x), f64b(y));
+        }
+    }
+
+    #[test]
+    fn a64_sse_movd_movq() {
+        sse_cmp(&[0x66,0x0F,0x6E,0xC1, 0x66,0x0F,0x7E,0xC2, 0xF4], 0x1234_5678, 0x9ABC_DEF0);
+        sse_cmp(&[0x48,0x66,0x0F,0x6E,0xC1, 0x48,0x66,0x0F,0x7E,0xC2, 0xF4],
+                0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321);
+    }
+
+    #[test]
+    fn a64_sse_memory_forms() {
+        // movdqa xmm0,[rdx] ; addps xmm0,[rdx+16] ; movdqa [rdx+32],xmm0 ; movsd xmm1,[rdx]
+        let code = [0x66,0x0F,0x6F,0x02, 0x0F,0x58,0x42,0x10,
+                    0x66,0x0F,0x7F,0x42,0x20, 0xF2,0x0F,0x10,0x0A, 0xF4];
+        let mut a = prep(&code); a.mem.map(0x30000, 0x1000);
+        let mut b = prep(&code); b.mem.map(0x30000, 0x1000);
+        a.r[RDX] = 0x30000; b.r[RDX] = 0x30000;
+        let v: u128 = (f32b(1.5) as u128) | ((f32b(2.5) as u128) << 32)
+                    | ((f32b(-3.5) as u128) << 64) | ((f32b(4.5) as u128) << 96);
+        a.mem.store128(0x30000, v); b.mem.store128(0x30000, v);
+        a.mem.store128(0x30010, v); b.mem.store128(0x30010, v);
+        a.run().unwrap(); run_a64(&mut b).unwrap();
+        assert_eq!(a.xmm, b.xmm, "sse mem xmm");
+        assert_eq!(a.mem.load128(0x30020), b.mem.load128(0x30020), "sse mem store");
+        assert_eq!(a.r, b.r);
+        // every guest XMM must survive a memory-source op (no scratch aliasing)
+        for i in 2..16 { assert_eq!(a.xmm[i], b.xmm[i]); }
+    }
 }

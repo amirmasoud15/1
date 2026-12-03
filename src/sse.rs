@@ -187,7 +187,8 @@ impl Cpu {
                         let x = f64l(a, i); let y = f64l(b, i);
                         let z = match op2 {
                             0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                            0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y },
+                            0x51 => if y < 0.0 { f64::from_bits(0xFFF8_0000_0000_0000) } else { y.sqrt() },
+                            0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y },
                         };
                         o = sl(o, i, 8, z.to_bits());
                     }
@@ -196,7 +197,8 @@ impl Cpu {
                         let x = f32l(a, i); let y = f32l(b, i);
                         let z = match op2 {
                             0x58 => x + y, 0x5c => x - y, 0x59 => x * y, 0x5e => x / y,
-                            0x51 => x.sqrt(), 0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y },
+                            0x51 => if y < 0.0 { f32::from_bits(0xFFC0_0000) } else { y.sqrt() },
+                            0x5d => if x < y { x } else { y }, _ => if x > y { x } else { y },
                         };
                         o = sl(o, i, 4, z.to_bits() as u64);
                     }

@@ -68,6 +68,10 @@ pub struct JitCtx {
     pub store128: extern "C" fn(*mut u8, u64, *const u8), // 240
     pub _pad: u64,             // 248  pin xmm to 256 regardless of u128 align
     pub xmm: [u128; 16],       // 256
+    /// 512: host-side staging slot for 128-bit guest loads/stores. The AArch64
+    /// backend needs somewhere to land a `load128` before moving it into a V
+    /// register; using a guest XMM slot would corrupt guest state.
+    pub xscratch: [u128; 2],
 }
 
 extern "C" fn h_load8(o: *mut u8, a: u64) -> u64 { unsafe { (*(o as *mut GuestMemory)).load8(a) as u64 } }
@@ -89,6 +93,7 @@ impl JitCtx {
             load8: h_load8, load16: h_load16, load32: h_load32, load64: h_load64,
             store8: h_store8, store16: h_store16, store32: h_store32, store64: h_store64,
             budget: 0, load128: h_load128, store128: h_store128, _pad: 0, xmm: [0; 16],
+            xscratch: [0; 2],
         }
     }
 }

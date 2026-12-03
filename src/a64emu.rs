@@ -29,6 +29,7 @@ pub fn execute(code: &[u8], ctx: &mut JitCtx) -> u64 {
     let mut stack = [0u8; 256];
     sp = (stack.as_mut_ptr() as u64) + 256; // 16-aligned top
     let mut nzcv: u32 = 0; // N Z C V bits 31..28
+    let mut v = [0u128; 32]; // SIMD/FP registers (stage 16 SSE)
     x[0] = ctx as *mut JitCtx as u64;
     x[30] = SENTINEL;
     let mut pc: u64 = 0;
@@ -346,6 +347,189 @@ pub fn execute(code: &[u8], ctx: &mut JitCtx) -> u64 {
             let target = rd!(rn, false);
             pc = target; continue;
         }
+        // ---- stage 16: SIMD / FP subset emitted by the SSE backend ----
+        // LDR/STR (SIMD&FP, unsigned immediate), V=1
+        if (w & 0x3B00_0000) == 0x3900_0000 && (w & (1 << 26)) != 0 {
+            let size = (w >> 30) & 3;
+            let opc = (w >> 22) & 3;
+            let q = (opc >> 1) & 1 != 0;
+            let load = opc & 1 != 0;
+            let nbytes: u64 = if q { 16 } else { 1 << size };
+            let scale: u64 = if q { 16 } else { 1 << size };
+            let imm = ((w >> 10) & 0xFFF) as u64 * scale;
+            let addr = rd!(rn, true).wrapping_add(imm);
+            if load {
+                v[rd_n as usize] = unsafe { std::ptr::read_unaligned(addr as *const u128) } & lane_mask(nbytes);
+            } else {
+                let val = v[rd_n as usize] & lane_mask(nbytes);
+                unsafe {
+                    if nbytes == 16 { std::ptr::write_unaligned(addr as *mut u128, val); }
+                    else if nbytes == 8 { std::ptr::write_unaligned(addr as *mut u64, val as u64); }
+                    else if nbytes == 4 { std::ptr::write_unaligned(addr as *mut u32, val as u32); }
+                    else { std::ptr::write_unaligned(addr as *mut u8, val as u8); }
+                }
+            }
+            pc = next; continue;
+        }
+        // DUP Vd.4S/2D, Wn/Xn (broadcast)
+        if (w & 0x7F1F_FC00) == 0x4E00_0C00 {
+            let imm5 = (w >> 16) & 31;
+            let src = rd!(rn, false);
+            v[rd_n as usize] = if imm5 == 4 {
+                let x = (src as u32) as u128;
+                x | (x << 32) | (x << 64) | (x << 96)
+            } else {
+                let x = src as u128;
+                x | (x << 64)
+            };
+            pc = next; continue;
+        }
+        // vector bitwise AND/BIC/ORR/EOR (16B)
+        if (w & 0x9F00_FC00) == 0x0E00_1C00 {
+            let op = (((w >> 29) & 1) << 2) | ((w >> 22) & 3);
+            let a = v[rn as usize]; let b = v[rm as usize];
+            v[rd_n as usize] = match op { 0 => a & b, 1 => a & !b, 2 => a | b, _ => a ^ b };
+            pc = next; continue;
+        }
+        // INS Vd.lane[0], Vn.lane[0]
+        if (w & 0x7F00_FC00) == 0x6E00_0400 {
+            let imm5 = (w >> 16) & 31;
+            let m = if imm5 == 4 { 0xFFFF_FFFFu128 } else { 0xFFFF_FFFF_FFFF_FFFFu128 };
+            v[rd_n as usize] = (v[rd_n as usize] & !m) | (v[rn as usize] & m);
+            pc = next; continue;
+        }
+        // scalar FADD/FSUB/FMUL/FDIV
+        if (w & 0x7F20_0C00) == 0x1E20_0800 {
+            let single = ((w >> 22) & 3) == 0;
+            let opcode = (w >> 12) & 15;
+            let a = v[rn as usize]; let b = v[rm as usize];
+            v[rd_n as usize] = if single {
+                let x = f32::from_bits(a as u32); let y = f32::from_bits(b as u32);
+                let z = match opcode { 0 => x * y, 1 => x / y, 2 => x + y, _ => x - y };
+                z.to_bits() as u128
+            } else {
+                let x = f64::from_bits(a as u64); let y = f64::from_bits(b as u64);
+                let z = match opcode { 0 => x * y, 1 => x / y, 2 => x + y, _ => x - y };
+                z.to_bits() as u128
+            };
+            pc = next; continue;
+        }
+        // scalar FSQRT
+        if (w & 0x7F3F_FC00) == 0x1E21_C000 {
+            let single = ((w >> 22) & 3) == 0;
+            let a = v[rn as usize];
+            v[rd_n as usize] = if single {
+                let y = f32::from_bits(a as u32);
+                (if y < 0.0 { 0xFFC0_0000u32 } else { y.sqrt().to_bits() }) as u128
+            } else {
+                let y = f64::from_bits(a as u64);
+                (if y < 0.0 { 0xFFF8_0000_0000_0000u64 } else { y.sqrt().to_bits() }) as u128
+            };
+            pc = next; continue;
+        }
+        // packed FP arithmetic (4S / 2D) and FSQRT vector
+        if (w & 0x5F00_FC00) == 0x4E00_D400 || (w & 0x5F00_FC00) == 0x4E00_DC00
+            || (w & 0x5F00_FC00) == 0x4E00_FC00 || (w & 0x5F00_FC00) == 0x4E00_F800 {
+            let base = w & 0x5F00_FC00;
+            // for FADD/FSUB the opcode lives in bits 23:22 (bit23 = subtract,
+            // bit22 = double); FMUL/FDIV are separate opcode groups
+            let double = (w >> 22) & 1 != 0;
+            let sub = (w >> 23) & 1 != 0;
+            let a = v[rn as usize]; let b = v[rm as usize];
+            let mut o = 0u128;
+            let (lane, n) = if double { (8u32, 2u32) } else { (4u32, 4u32) };
+            for k in 0..n {
+                let sh = k * lane * 8;
+                let am = (a >> sh) & lane_mask(lane as u64);
+                let bm = (b >> sh) & lane_mask(lane as u64);
+                let z = if double {
+                    let x = f64::from_bits(am as u64); let y = f64::from_bits(bm as u64);
+                    let r = match base {
+                        0x4E00_D400 => if sub { x - y } else { x + y },
+                        0x4E00_DC00 => x * y,
+                        0x4E00_FC00 => x / y,
+                        _ => if y < 0.0 { f64::from_bits(0xFFF8_0000_0000_0000) } else { y.sqrt() },
+                    };
+                    r.to_bits() as u128
+                } else {
+                    let x = f32::from_bits(am as u32); let y = f32::from_bits(bm as u32);
+                    let r = match base {
+                        0x4E00_D400 => if sub { x - y } else { x + y },
+                        0x4E00_DC00 => x * y,
+                        0x4E00_FC00 => x / y,
+                        _ => if y < 0.0 { f32::from_bits(0xFFC0_0000) } else { y.sqrt() },
+                    };
+                    r.to_bits() as u128
+                };
+                o |= (z & lane_mask(lane as u64)) << sh;
+            }
+            v[rd_n as usize] = o;
+            pc = next; continue;
+        }
+        // SCVTF (signed integer -> FP)
+        if (w & 0x7F3F_FC00) == 0x1E22_0000 {
+            let single = ((w >> 22) & 3) == 0;
+            let src = rd!(rn, false);
+            let iv = if sf { src as i64 } else { src as u32 as i32 as i64 };
+            v[rd_n as usize] = if single { (iv as f32).to_bits() as u128 } else { (iv as f64).to_bits() as u128 };
+            pc = next; continue;
+        }
+        // FCVTZS (FP -> signed integer, toward zero)
+        if (w & 0x7F3F_FC00) == 0x1E38_0000 {
+            let single = ((w >> 22) & 3) == 0;
+            let a = v[rn as usize];
+            let iv = if single { f32::from_bits(a as u32).trunc() as i64 }
+                     else { f64::from_bits(a as u64).trunc() as i64 };
+            let out = if sf { iv as u64 } else { iv as u32 as u64 };
+            wr!(rd_n, out, false);
+            pc = next; continue;
+        }
+        // FCVT S->D
+        if (w & 0x7F7F_FC00) == 0x1E22_C000 {
+            let x = f32::from_bits(v[rn as usize] as u32) as f64;
+            v[rd_n as usize] = x.to_bits() as u128;
+            pc = next; continue;
+        }
+        // FCVT D->S
+        if (w & 0x7F7F_FC00) == 0x1E62_4000 {
+            let x = f64::from_bits(v[rn as usize] as u64) as f32;
+            v[rd_n as usize] = x.to_bits() as u128;
+            pc = next; continue;
+        }
+        // FCMP (scalar): N=less Z=equal-or-unordered C=not-less V=unordered
+        if (w & 0x7F20_FC1F) == 0x1E20_2000 {
+            let single = ((w >> 22) & 3) == 0;
+            let a = v[rn as usize]; let b = v[rm as usize];
+            let (lt, eq, un) = if single {
+                let x = f32::from_bits(a as u32); let y = f32::from_bits(b as u32);
+                (x < y, x == y, x.is_nan() || y.is_nan())
+            } else {
+                let x = f64::from_bits(a as u64); let y = f64::from_bits(b as u64);
+                (x < y, x == y, x.is_nan() || y.is_nan())
+            };
+            let mut f = 0u32;
+            if lt { f |= 1 << 31; }
+            if eq || un { f |= 1 << 30; }
+            if !lt { f |= 1 << 29; }
+            if un { f |= 1 << 28; }
+            nzcv = f;
+            pc = next; continue;
+        }
+        // FMOV general -> V low lane (upper zeroed)
+        if (w & 0x7F3F_FC00) == 0x1E27_0000 {
+            let single = ((w >> 22) & 3) == 0;
+            let src = rd!(rn, false);
+            v[rd_n as usize] = if single { (src as u32) as u128 } else { src as u128 };
+            pc = next; continue;
+        }
+        // FMOV V low lane -> general
+        if (w & 0x7F3F_FC00) == 0x1E26_0000 {
+            let single = ((w >> 22) & 3) == 0;
+            let a = v[rn as usize];
+            let out = if single { (a as u32) as u64 } else { a as u64 };
+            wr!(rd_n, out, false);
+            pc = next; continue;
+        }
         // NOP / unknown: skip
         pc = next;
     }
@@ -383,4 +567,10 @@ fn call_helper(target: u64, ctx: &JitCtx, x: &mut [u64; 31]) {
     else if t == ctx.store16 as usize as u64 { (ctx.store16)(a0 as *mut u8, a1, a2); }
     else if t == ctx.store32 as usize as u64 { (ctx.store32)(a0 as *mut u8, a1, a2); }
     else if t == ctx.store64 as usize as u64 { (ctx.store64)(a0 as *mut u8, a1, a2); }
+    else if t == ctx.load128 as usize as u64 { (ctx.load128)(a0 as *mut u8, a1, a2 as *mut u8); }
+    else if t == ctx.store128 as usize as u64 { (ctx.store128)(a0 as *mut u8, a1, a2 as *const u8); }
+}
+
+fn lane_mask(nbytes: u64) -> u128 {
+    if nbytes >= 16 { u128::MAX } else { (1u128 << (nbytes * 8)) - 1 }
 }
