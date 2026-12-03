@@ -201,6 +201,28 @@ pub fn execute(code: &[u8], ctx: &mut JitCtx) -> u64 {
             wr!(rd_n, r, false);
             pc = next; continue;
         }
+        // Data-processing (3 source), sf=1 op54=00: SMADDL/SMSUBL/SMULH/UMADDL/UMSUBL/UMULH
+        if (w & 0xFF00_0000) == 0x9B00_0000 {
+            let op31 = (w >> 21) & 7;
+            let sub = (w >> 15) & 1 != 0;
+            let ra = ((w >> 10) & 31) as u8;
+            let a = rd!(rn, false); let b = rd!(rm, false); let acc = rd!(ra, false);
+            let r = match op31 {
+                1 => { // SMADDL / SMSUBL (32x32 signed -> 64)
+                    let p = (a as i32 as i64).wrapping_mul(b as i32 as i64);
+                    if sub { (acc as i64).wrapping_sub(p) as u64 } else { (acc as i64).wrapping_add(p) as u64 }
+                }
+                2 => (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64, // SMULH
+                5 => { // UMADDL / UMSUBL
+                    let p = (a & 0xFFFF_FFFF).wrapping_mul(b & 0xFFFF_FFFF);
+                    if sub { acc.wrapping_sub(p) } else { acc.wrapping_add(p) }
+                }
+                6 => (((a as u128) * (b as u128)) >> 64) as u64,               // UMULH
+                _ => { pc = next; continue; }
+            };
+            wr!(rd_n, r, false);
+            pc = next; continue;
+        }
         // UBFM / SBFM: bits 30..29=opc, 100110, N bit22
         if (w & 0x7F00_0000) == 0x5300_0000 || (w & 0x7F00_0000) == 0x1300_0000 {
             let signed = (w >> 30) & 1 == 0;
@@ -214,11 +236,16 @@ pub fn execute(code: &[u8], ctx: &mut JitCtx) -> u64 {
                 let mask = if len == 64 { u64::MAX } else { (1u64 << len) - 1 };
                 (src >> immr) & mask
             } else {
-                // rotate right then extract (lsl case)
-                let rotated = src.rotate_right(immr as u32) & if sf { u64::MAX } else { 0xFFFF_FFFF };
+                // imms < immr: the element wraps. UBFM is ROR(src,immr) AND wmask
+                // where wmask = ROR(Ones(imms+1), immr) over the element size.
+                // (This is the LSL alias; masking with an unrotated Ones() is wrong.)
                 let len = imms + 1;
-                let mask = if len == 64 { u64::MAX } else { (1u64 << len) - 1 };
-                rotated & mask
+                let ones: u64 = if len >= 64 { u64::MAX } else { (1u64 << len) - 1 };
+                if sf {
+                    src.rotate_right(immr as u32) & ones.rotate_right(immr as u32)
+                } else {
+                    ((src as u32).rotate_right(immr as u32) & (ones as u32).rotate_right(immr as u32)) as u64
+                }
             };
             let r = if signed {
                 let len = if imms >= immr { imms - immr + 1 } else { imms + 1 };
@@ -232,13 +259,15 @@ pub fn execute(code: &[u8], ctx: &mut JitCtx) -> u64 {
         // Data-processing (2 source): LSLV/LSRV/ASRV/RORV: 1AC02x00
         if (w & 0x7FE0_F000) == 0x1AC0_2000 {
             let op2 = (w >> 10) & 3;
-            let a = rd!(rn, false); let b = rd!(rm, false);
+            let a0 = rd!(rn, false); let b = rd!(rm, false);
+            let a = if sf { a0 } else { a0 & 0xFFFF_FFFF };
             let cnt = (b & if sf { 63 } else { 31 }) as u32;
             let r = match op2 {
                 0 => a << cnt,
                 1 => a >> cnt,
-                2 => (a as i64 >> cnt) as u64,
-                _ => a.rotate_right(cnt),
+                // W-form ASRV/RORV operate on 32 bits, not the full X register
+                2 => if sf { (a as i64 >> cnt) as u64 } else { (a as i32 as i64 >> cnt) as u64 },
+                _ => if sf { a.rotate_right(cnt) } else { (a as u32).rotate_right(cnt) as u64 },
             };
             let r = if sf { r } else { r & 0xFFFF_FFFF };
             wr!(rd_n, r, false);

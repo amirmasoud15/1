@@ -102,20 +102,20 @@ extern "C" {
 #[cfg(target_arch = "aarch64")]
 extern "C" { fn __clear_cache(start: *mut u8, end: *mut u8); }
 
-struct ExecPool {
+pub(crate) struct ExecPool {
     base: *mut u8,
     cap: usize,
     used: usize,
 }
 
 impl ExecPool {
-    fn new(cap: usize) -> ExecPool {
+    pub(crate) fn new(cap: usize) -> ExecPool {
         // PROT_READ|WRITE|EXEC = 7, MAP_PRIVATE|ANONYMOUS = 0x22
         let p = unsafe { mmap(std::ptr::null_mut(), cap, 7, 0x22, -1, 0) };
         assert!(p as isize != -1, "JIT mmap failed");
         ExecPool { base: p, cap, used: 0 }
     }
-    fn alloc(&mut self, code: &[u8]) -> Option<*mut u8> {
+    pub(crate) fn alloc(&mut self, code: &[u8]) -> Option<*mut u8> {
         let align = (self.used + 15) & !15;
         if align + code.len() > self.cap { return None; }
         let dst = unsafe { self.base.add(align) };
@@ -125,7 +125,7 @@ impl ExecPool {
         self.used = align + code.len();
         Some(dst)
     }
-    fn reset(&mut self) { self.used = 0; }
+    pub(crate) fn reset(&mut self) { self.used = 0; }
 }
 
 impl Drop for ExecPool {

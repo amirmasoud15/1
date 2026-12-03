@@ -117,6 +117,20 @@ impl A64 {
     fn mul(&mut self, rd: u8, rn: u8, rm: u8, sf: bool) {
         self.w(0x1B00_0000 | Self::sfbit(sf) | (rm as u32) << 16 | (31 << 10) | (rn as u32) << 5 | rd as u32);
     }
+    // variable shifts (data-processing, 2 source)
+    fn dp2(&mut self, op2: u32, rd: u8, rn: u8, rm: u8, sf: bool) {
+        self.w(0x1AC0_2000 | Self::sfbit(sf) | (rm as u32) << 16 | (op2 << 10) | (rn as u32) << 5 | rd as u32);
+    }
+    fn lslv(&mut self, rd: u8, rn: u8, rm: u8, sf: bool) { self.dp2(0, rd, rn, rm, sf); }
+    fn lsrv(&mut self, rd: u8, rn: u8, rm: u8, sf: bool) { self.dp2(1, rd, rn, rm, sf); }
+    fn asrv(&mut self, rd: u8, rn: u8, rm: u8, sf: bool) { self.dp2(2, rd, rn, rm, sf); }
+    fn smulh(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.w(0x9B40_0000 | (rm as u32) << 16 | (31 << 10) | (rn as u32) << 5 | rd as u32);
+    }
+    fn smull(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.w(0x9B20_0000 | (rm as u32) << 16 | (31 << 10) | (rn as u32) << 5 | rd as u32);
+    }
+    fn bic_imm(&mut self, rd: u8, rn: u8, imm: u64) { self.mov_imm(T2, imm, true); self.bic(rd, rn, T2, true); }
     fn csel(&mut self, rd: u8, rn: u8, rm: u8, cond: u32, sf: bool) {
         self.w(0x1A80_0000 | Self::sfbit(sf) | (rm as u32) << 16 | (cond << 12) | (rn as u32) << 5 | rd as u32);
     }
@@ -221,14 +235,15 @@ impl A64 {
                     self.mov_imm(A, (*r as i64 + *disp) as u64, true);
                 } else {
                     match base { Some(b) => self.load_greg(A, *b, 8), None => self.mov_imm(A, 0, true) }
+                    // scratch is T0, never B: callers hold a live source value in B
                     if let Some(i) = index {
-                        self.load_greg(B, *i, 8);
-                        if *scale > 0 { self.lsl_imm(B, B, *scale as u32, true); }
-                        self.add(A, A, B, true);
+                        self.load_greg(T0, *i, 8);
+                        if *scale > 0 { self.lsl_imm(T0, T0, *scale as u32, true); }
+                        self.add(A, A, T0, true);
                     }
                     if *disp != 0 {
-                        self.mov_imm(B, *disp as u64, true);
-                        self.add(A, A, B, true);
+                        self.mov_imm(T0, *disp as u64, true);
+                        self.add(A, A, T0, true);
                     }
                 }
             }
@@ -427,7 +442,6 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
             0x81 | 0x83 => { // ALU rm, imm
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
-                if which == 2 || which == 3 { bail!(insn_start, n - 1); } // ADC/SBB: interpret
                 let imm = if op == 0x83 { d.i8() as i64 as u64 } else { d.i32() as i64 as u64 };
                 alu_rm_imm(&mut e, which, &rm, sz, imm);
             }
@@ -442,15 +456,32 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                 e.and(R, A, B, sf); e.emit_flags(2, sf, false);
             }
             0xa8 => { bail!(insn_start, n - 1); }
-            0x05 | 0x0d | 0x25 | 0x2d | 0x35 | 0x3d => { // ALU rax, imm
+            0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d => { // ALU rax, imm
                 let which = ((op >> 3) & 7) as u8;
                 let imm = if w { d.u64() } else { d.u32() as u64 };
                 e.load_greg(A, 0, sz); e.mov_imm(B, imm, sf);
                 let kind = alu_compute(&mut e, which, sf, false);
                 if which != 7 { e.store_greg(0, R); }
-                e.emit_flags(kind, sf, false);
+                if kind != 9 { e.emit_flags(kind, sf, false); }
             }
             0x04 | 0x0c | 0x24 | 0x2c | 0x34 | 0x3c => { bail!(insn_start, n - 1); }
+            0xc1 | 0xd1 | 0xd3 => { // SHL/SHR/SAR (32/64-bit): imm8 / by 1 / by CL
+                let (reg, rm) = d.modrm(rex);
+                let which = (reg & 7) as u8;
+                if which != 4 && which != 5 && which != 7 { bail!(insn_start, n - 1); }
+                let cnt = if op == 0xc1 { Some(d.u8()) } else if op == 0xd1 { Some(1) } else { None };
+                shift_op(&mut e, which, &rm, sz, cnt);
+            }
+            0xc0 | 0xd0 | 0xd2 => { bail!(insn_start, n - 1); } // 8-bit shifts: interpret
+            0x69 | 0x6b => { // IMUL r, rm, imm
+                let (reg, rm) = d.modrm(rex);
+                let imm = if op == 0x6b { d.i8() as i64 as u64 } else { d.i32() as i64 as u64 };
+                match rm { Addr::Reg(i) => { e.load_greg(A, i, sz); }
+                           Addr::Mem { .. } => { e.addr(&rm); e.load_mem(sz); } }
+                e.mov_imm(B, imm, sf);
+                imul_flags(&mut e, sf);
+                e.store_greg(reg, R);
+            }
             0xff => { // INC/DEC rm (group /0,/1)
                 let (reg, rm) = d.modrm(rex);
                 let which = (reg & 7) as u8;
@@ -556,6 +587,14 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
                         if !sf { e.mov(A, A, false); }
                         e.store_greg(reg, A);
                     }
+                    0xaf => { // IMUL r, rm
+                        let (reg, rm) = d.modrm(rex);
+                        match rm { Addr::Reg(i) => { e.load_greg(B, i, sz); }
+                                   Addr::Mem { .. } => { e.addr(&rm); e.load_mem(sz); e.mov(B, A, true); } }
+                        e.load_greg(A, reg, sz);
+                        imul_flags(&mut e, sf);
+                        e.store_greg(reg, R);
+                    }
                     0x1f => { let (_r, _rm) = d.modrm(rex); /* multi-byte NOP */ }
                     _ => { bail!(insn_start, n - 1); }
                 }
@@ -568,19 +607,116 @@ pub fn translate_a64(cpu: &Cpu, start: u64) -> Option<(Vec<u8>, u64, u64)> {
     Some((bytes, n, d.rip - start))
 }
 
-// ALU compute R = A op B; returns flag kind (0=add,1=sub,2=logic)
+// ADC (which=2) / SBB (which=3). A,B are the masked operands. Computes R and
+// publishes all flags. x86 CF is the carry of the *whole* a+b+cin (a+b can carry
+// and the +cin can carry too), so a single `cmp R,A` is not enough.
+fn adc_sbb(e: &mut A64, which: u8, sf: bool) {
+    e.ldr(FL, CX, CTX_FLAGS as u32, 3);
+    e.and_imm(FL, FL, 1);                       // FL = carry-in
+    if which == 2 {
+        if sf {
+            e.adds(R, A, B, true); e.cset(T0, HS, true);
+            e.adds(R, R, FL, true); e.cset(T1, HS, true);
+            e.orr(T0, T0, T1, true);
+        } else {
+            e.add(R, A, B, true); e.add(R, R, FL, true);
+            e.lsr_imm(T0, R, 32, true); e.and_imm(T0, T0, 1);
+            e.mov(R, R, false);
+        }
+    } else {
+        // x86 SBB is a - (b + cin); fold cin into B first, tracking its carry.
+        if sf {
+            e.adds(B, B, FL, true); e.cset(T0, HS, true);
+            e.sub(R, A, B, true);
+            e.cmp(A, B, true); e.cset(T1, LO, true);
+            e.orr(T0, T0, T1, true);
+        } else {
+            e.add(B, B, FL, true);
+            e.lsr_imm(T0, B, 32, true); e.and_imm(T0, T0, 1);
+            e.mov(B, B, false);
+            e.sub(R, A, B, true); e.mov(R, R, false);
+            e.cmp(A, B, false); e.cset(T1, LO, true);
+            e.orr(T0, T0, T1, true);
+        }
+    }
+    // publish CF before the flag helpers clobber T0
+    e.ldr(T1, CX, CTX_FLAGS as u32, 3);
+    e.bic_imm(T1, T1, 1);
+    e.orr(T1, T1, T0, true);
+    e.str(T1, CX, CTX_FLAGS as u32, 3);
+    // ZF/SF/PF + OF, keeping the CF just written
+    e.emit_flags(if which == 2 { 0 } else { 1 }, sf, true);
+}
+
+// IMUL: R = A*B (low half); CF=OF=signed overflow, ZF/SF/PF unchanged.
+fn imul_flags(e: &mut A64, sf: bool) {
+    if sf {
+        e.mul(R, A, B, true);
+        e.smulh(T0, A, B);
+        e.asr_imm(T1, R, 63, true);
+        e.cmp(T0, T1, true); e.cset(T0, NE, true);
+    } else {
+        e.smull(R, A, B);
+        e.sxt(T1, R, 32, true);
+        e.cmp(R, T1, true); e.cset(T0, NE, true);
+        e.mov(R, R, false);
+    }
+    e.mov(FL, T0, true);
+    e.lsl_imm(T1, T0, 11, true);
+    e.orr(FL, FL, T1, true);
+    e.flags_merge(0x801);                        // CF | OF only
+}
+
+// SHL(4)/SHR(5)/SAR(7). cnt=Some(imm) or None for CL. Matches the interpreter:
+// count masked to 0x3f/0x1f, count 0 is a no-op, OF cleared, CF = last bit out.
+fn shift_op(e: &mut A64, which: u8, rm: &Addr, s: u8, cnt: Option<u8>) {
+    let sf = s == 8;
+    let bits: u32 = if sf { 64 } else { 32 };
+    let cmask: u64 = if sf { 0x3f } else { 0x1f };
+    let variable = cnt.is_none();
+    let c: u32 = if variable { 0 } else { ((cnt.unwrap() as u64) & cmask) as u32 };
+    if !variable && c == 0 { return; }
+    match rm {
+        Addr::Reg(i) => { let i = *i; e.load_greg(A, i, s); }
+        Addr::Mem { .. } => { e.addr(rm); e.load_mem(s); }
+    }
+    let mut skip = 0usize;
+    if variable {
+        e.load_greg(B, RCX, 8); e.and_imm(B, B, 0xFF); e.and_imm(B, B, cmask);
+        skip = e.cbz(B, 0, true);
+    }
+    if which == 7 { e.sxt(A, A, bits, true); }   // SAR needs a signed operand
+    if variable {
+        match which { 4 => e.lslv(R, A, B, true), 5 => e.lsrv(R, A, B, true), _ => e.asrv(R, A, B, true) }
+    } else {
+        match which { 4 => e.lsl_imm(R, A, c, true), 5 => e.lsr_imm(R, A, c, true), _ => e.asr_imm(R, A, c, true) }
+    }
+    if !sf { e.mov(R, R, false); }
+    e.emit_flags(2, sf, false);                  // ZF/SF/PF, CF=OF=0
+    if variable {
+        if which == 4 { e.mov_imm(T1, bits as u64, true); e.sub(T1, T1, B, true); }
+        else { e.sub_imm(T1, B, 1, true); }
+        e.lsrv(T0, A, T1, true);
+    } else {
+        let sh = if which == 4 { bits - c } else { c - 1 };
+        e.lsr_imm(T0, A, sh, true);
+    }
+    e.and_imm(T0, T0, 1);
+    e.ldr(T1, CX, CTX_FLAGS as u32, 3); e.orr(T1, T1, T0, true); e.str(T1, CX, CTX_FLAGS as u32, 3);
+    // write back last: store_mem's helper clobbers caller-saved regs on real ARM64
+    match rm {
+        Addr::Reg(i) => { let i = *i; e.store_greg(i, R); }
+        Addr::Mem { .. } => { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
+    }
+    if variable { let at = e.here(); e.patch_branch(skip, at); }
+}
+
+// ALU compute R = A op B; returns flag kind (0=add,1=sub,2=logic,9=already emitted)
 fn alu_compute(e: &mut A64, which: u8, sf: bool, _carry: bool) -> u8 {
     match which {
         0 => { e.add(R, A, B, sf); 0 }
         1 => { e.orr(R, A, B, sf); 2 }
-        2 => { // ADC: add carry
-            e.ldr(FL, CX, CTX_FLAGS as u32, 3); e.and_imm(FL, FL, 1);
-            e.add(R, A, B, sf); e.add(R, R, FL, sf); 0
-        }
-        3 => { // SBB
-            e.ldr(FL, CX, CTX_FLAGS as u32, 3); e.and_imm(FL, FL, 1);
-            e.sub(R, A, B, sf); e.sub(R, R, FL, sf); 1
-        }
+        2 | 3 => { adc_sbb(e, which, sf); 9 }
         4 => { e.and(R, A, B, sf); 2 }
         5 => { e.sub(R, A, B, sf); 1 }
         6 => { e.eor(R, A, B, sf); 2 }
@@ -596,7 +732,7 @@ fn alu_rm_reg(e: &mut A64, which: u8, reg: usize, rm: &Addr, s: u8, to_reg: bool
             e.load_greg(A, dst, s); e.load_greg(B, src, s);
             let kind = alu_compute(e, which, sf, false);
             if which != 7 { e.store_greg(dst, R); }
-            e.emit_flags(kind, sf, false);
+            if kind != 9 { e.emit_flags(kind, sf, false); }
         }
         Addr::Mem { .. } => {
             if to_reg {
@@ -604,13 +740,15 @@ fn alu_rm_reg(e: &mut A64, which: u8, reg: usize, rm: &Addr, s: u8, to_reg: bool
                 e.load_greg(A, reg, s);
                 let kind = alu_compute(e, which, sf, false);
                 if which != 7 { e.store_greg(reg, R); }
-                e.emit_flags(kind, sf, false);
+                if kind != 9 { e.emit_flags(kind, sf, false); }
             } else {
                 e.load_greg(B, reg, s); e.addr(rm); e.load_mem(s);
                 // A = mem value (dst), B = reg (src)
                 let kind = alu_compute(e, which, sf, false);
+                // Flags first: store_mem calls a helper, which on real ARM64 clobbers
+                // the caller-saved x9-x15 holding A/B/R.
+                if kind != 9 { e.emit_flags(kind, sf, false); }
                 if which != 7 { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
-                e.emit_flags(kind, sf, false);
             }
         }
     }
@@ -624,13 +762,13 @@ fn alu_rm_imm(e: &mut A64, which: u8, rm: &Addr, s: u8, imm: u64) {
             e.load_greg(A, i, s); e.mov_imm(B, imm, sf);
             let kind = alu_compute(e, which, sf, false);
             if which != 7 { e.store_greg(i, R); }
-            e.emit_flags(kind, sf, false);
+            if kind != 9 { e.emit_flags(kind, sf, false); }
         }
         Addr::Mem { .. } => {
             e.addr(rm); e.load_mem(s); e.mov_imm(B, imm, sf);
             let kind = alu_compute(e, which, sf, false);
+            if kind != 9 { e.emit_flags(kind, sf, false); }
             if which != 7 { e.mov(B, R, true); e.addr(rm); e.store_mem(s); }
-            e.emit_flags(kind, sf, false);
         }
     }
 }
@@ -683,6 +821,57 @@ fn emit_jcc(e: &mut A64, cc: u8, fallthrough: u64, target: u64, start: u64, body
     let taken_at = e.here();
     e.patch_branch(taken_br, taken_at);
     if target == start { e.chain_self(body_start, start, n); } else { e.exit_to(target, n); }
+}
+
+/// Native AArch64 dispatcher: translate hot guest blocks into real ARM64 machine
+/// code, place them in RWX memory, flush the instruction cache, and call them
+/// directly. This is the path that gives ARM64 Linux hosts dynarec acceleration
+/// instead of the interpreter. Compiled only on AArch64 hosts; every other host
+/// uses the portable `run_a64_emu` reference dispatcher.
+#[cfg(target_arch = "aarch64")]
+pub fn run_a64_native(cpu: &mut Cpu) -> Result<u64> {
+    let mut pool = crate::jit::ExecPool::new(16 << 20);
+    let mut cache: std::collections::HashMap<u64, (unsafe extern "C" fn(*mut JitCtx), u64)> =
+        std::collections::HashMap::new();
+    while !cpu.halted && cpu.steps < cpu.max_steps {
+        if cpu.jit_dispatch_thunk() { cpu.steps += 1; continue; }
+        cpu.sched_tick();
+        let rip = cpu.rip;
+        let entry = if let Some(c) = cache.get(&rip) { *c } else {
+            match translate_a64(cpu, rip) {
+                Some((code, n, _len)) => {
+                    let ptr = match pool.alloc(&code) {
+                        Some(p) => p,
+                        None => { pool.reset(); match pool.alloc(&code) { Some(p) => p, None => {
+                            cpu.step_guarded()?; cpu.steps += 1; continue; } } }
+                    };
+                    let f: unsafe extern "C" fn(*mut JitCtx) = unsafe { std::mem::transmute(ptr) };
+                    cache.insert(rip, (f, n));
+                    (f, n)
+                }
+                None => { cpu.step_guarded()?; cpu.steps += 1; continue; }
+            }
+        };
+        let mut ctx = JitCtx::new(&mut cpu.mem);
+        ctx.r = cpu.r; ctx.flags = cpu.flags; ctx.rip = rip;
+        ctx.budget = cpu.max_steps.saturating_sub(cpu.steps);
+        unsafe { entry.0(&mut ctx as *mut JitCtx); }
+        cpu.r = ctx.r; cpu.flags = ctx.flags; cpu.rip = ctx.rip;
+        cpu.steps += if ctx.steps == 0 { entry.1 } else { ctx.steps };
+    }
+    if cpu.steps >= cpu.max_steps && !cpu.halted {
+        return Err(crate::error::Error::Fault("step limit exceeded".into()));
+    }
+    Ok(cpu.steps)
+}
+
+/// Run the guest with the AArch64 backend, using native execution on ARM64 hosts
+/// and the portable emulator elsewhere.
+pub fn run_a64(cpu: &mut Cpu) -> Result<u64> {
+    #[cfg(target_arch = "aarch64")]
+    { return run_a64_native(cpu); }
+    #[cfg(not(target_arch = "aarch64"))]
+    { return run_a64_emu(cpu); }
 }
 
 /// Portable dispatcher that runs guest blocks through the AArch64 emulator.
@@ -805,4 +994,117 @@ mod tests {
         assert_eq!((w0 >> 5) & 31, 31);             // Rn = sp
         let _ = (RAX, RBX, RCX, RDX);
     }
+    // ---- stage 15: expanded AArch64 coverage ----
+
+    // Differential with a scratch page mapped (for memory-operand forms).
+    fn equiv_mapped(code: &[u8], page: u64) {
+        let mut a = prep(code); a.mem.map(page, 0x1000);
+        let mut b = prep(code); b.mem.map(page, 0x1000);
+        a.run().unwrap();
+        run_a64_emu(&mut b).unwrap();
+        assert_eq!(a.r, b.r, "regs\n interp={:?}\n a64   ={:?}", a.r, b.r);
+        assert_eq!(a.flags & 0xCD5, b.flags & 0xCD5, "flags interp={:#x} a64={:#x}", a.flags & 0xCD5, b.flags & 0xCD5);
+        assert_eq!(a.exit_code, b.exit_code);
+    }
+
+    #[test]
+    fn a64_shifts_immediate() {
+        // mov eax,80000001h ; shl eax,1 ; mov ebx,0Fh ; shr ebx,2 ;
+        // mov ecx,FFFFFFF0h ; sar ecx,3 ; hlt
+        equiv(&[0xB8,0x01,0,0,0x80, 0xD1,0xE0,
+                0xBB,0x0F,0,0,0,    0xC1,0xEB,0x02,
+                0xB9,0xF0,0xFF,0xFF,0xFF, 0xC1,0xF9,0x03, 0xF4]);
+    }
+
+    #[test]
+    fn a64_shifts_by_cl() {
+        // shl eax,cl (cl=4) ; sar edx,cl (cl=31) ; shr eax,cl (cl=0 -> no-op) ;
+        // shl eax,cl (cl=41h -> masked to 1) ; hlt
+        equiv(&[0xB8,0x78,0x56,0x34,0x12, 0xB9,4,0,0,0, 0xD3,0xE0,
+                0xBA,0,0,0,0x80, 0xB9,31,0,0,0, 0xD3,0xFA,
+                0xB9,0,0,0,0, 0xD3,0xE8,
+                0xB9,0x41,0,0,0, 0xD3,0xE0, 0xF4]);
+    }
+
+    #[test]
+    fn a64_shifts_64bit() {
+        // mov rax,-1 ; shl rax,32 ; mov rbx,8000000000000000h ; sar rbx,63 ; hlt
+        let mut c = vec![0x48,0xC7,0xC0,0xFF,0xFF,0xFF,0xFF, 0x48,0xC1,0xE0,0x20];
+        c.extend_from_slice(&[0x48,0xBB]); c.extend_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+        c.extend_from_slice(&[0x48,0xC1,0xFB,0x3F, 0xF4]);
+        equiv(&c);
+    }
+
+    #[test]
+    fn a64_shifts_memory_operand() {
+        // mov ebx,30000h ; mov dword [ebx+16],0FFh ; shl dword [ebx+16],4 ;
+        // mov eax,[ebx+16] ; sar dword [ebx+16],2 ; mov edx,[ebx+16] ; hlt
+        equiv_mapped(&[0xBB,0,0,0x03,0,
+                       0xC7,0x43,0x10,0xFF,0,0,0,
+                       0xC1,0x63,0x10,0x04,
+                       0x8B,0x43,0x10,
+                       0xC1,0x7B,0x10,0x02,
+                       0x8B,0x53,0x10, 0xF4], 0x30000);
+    }
+
+    #[test]
+    fn a64_imul_forms() {
+        // imul eax,ebx (overflow) ; imul edx,ecx,1000 ; imul esi,ecx,-3 ; hlt
+        equiv(&[0xB8,0,0,0x01,0, 0xBB,0,0,0x01,0, 0x0F,0xAF,0xC3,
+                0xB9,0xE8,0x03,0,0, 0x69,0xD1,0xE8,0x03,0,0,
+                0x6B,0xF1,0xFD, 0xF4]);
+    }
+
+    #[test]
+    fn a64_imul_64bit() {
+        // mov rax,1000000000 ; mov rbx,1000000000 ; imul rax,rbx (signed overflow) ; hlt
+        let mut c = vec![0x48,0xB8]; c.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        c.extend_from_slice(&[0x48,0xBB]); c.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        c.extend_from_slice(&[0x48,0x0F,0xAF,0xC3, 0xF4]);
+        equiv(&c);
+    }
+
+    #[test]
+    fn a64_adc_sbb_double_carry() {
+        // The hard case: a+b carries AND +cin carries again, so `cmp R,A` alone
+        // would lose CF. cmp eax,6 sets CF=1; adc eax,ebx with ebx=FFFFFFFFh.
+        equiv(&[0xB8,5,0,0,0, 0xBB,0xFF,0xFF,0xFF,0xFF, 0x83,0xF8,6, 0x13,0xC3,
+                0xB9,0,0,0,0, 0x83,0xD1,0,
+                0xBA,0,0,0,0, 0x83,0xEA,1, 0xBE,0,0,0,0, 0x83,0xDE,0, 0xF4]);
+    }
+
+    #[test]
+    fn a64_adc_sbb_64bit_chain() {
+        // 128-bit add via add/adc then 128-bit subtract via sub/sbb
+        let mut c = vec![0x48,0xB8]; c.extend_from_slice(&u64::MAX.to_le_bytes());       // rax = -1
+        c.extend_from_slice(&[0x48,0xBB]); c.extend_from_slice(&2u64.to_le_bytes());    // rbx = 2
+        c.extend_from_slice(&[0x48,0x01,0xD8]);                                        // add rax,rbx -> CF=1
+        c.extend_from_slice(&[0x48,0xB9]); c.extend_from_slice(&0u64.to_le_bytes());    // rcx = 0
+        c.extend_from_slice(&[0x48,0x83,0xD1,0x00]);                                   // adc rcx,0 -> 1
+        c.extend_from_slice(&[0x48,0x83,0xD9,0x00]);                                   // sbb rcx,0 -> 0
+        c.extend_from_slice(&[0xF4]);
+        equiv(&c);
+    }
+
+    #[test]
+    fn a64_mem_displacement_keeps_source() {
+        // Regression: address computation used to clobber the live source register,
+        // so `mov [ebx+16],eax` / `add [ebx+16],imm` wrote the wrong value.
+        equiv_mapped(&[0xB8,0x44,0x33,0x22,0x11, 0xBB,0,0,0x03,0,
+                       0x89,0x43,0x10,
+                       0x8B,0x53,0x10,
+                       0x83,0x43,0x10,0x05,
+                       0x8B,0x73,0x10, 0xF4], 0x30000);
+    }
+
+    #[test]
+    fn a64_mem_index_scale_keeps_source() {
+        // mov [ebx+ecx*4+8],eax  — index+scale+disp all in one address
+        equiv_mapped(&[0xB8,0x78,0x56,0x34,0x12, 0xBB,0,0,0x03,0, 0xB9,2,0,0,0,
+                       0x89,0x44,0x8B,0x08,
+                       0x8B,0x54,0x8B,0x08,
+                       0x01,0x74,0x8B,0x08,
+                       0x8B,0x7C,0x8B,0x08, 0xF4], 0x30000);
+    }
+
 }

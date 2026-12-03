@@ -1118,7 +1118,7 @@ fn run_a64_on_pe(raw: Vec<u8>, name: &str) -> (Option<u32>, Vec<u8>) {
     cpu.max_steps = 20_000_000;
     cpu.init_process(pe.image_base);
     cpu.init_tls_module(&pe, pe.image_base);
-    simorgh::jit_a64::run_a64_emu(&mut cpu).unwrap();
+    simorgh::jit_a64::run_a64(&mut cpu).unwrap();
     (cpu.exit_code, cpu.output.clone())
 }
 

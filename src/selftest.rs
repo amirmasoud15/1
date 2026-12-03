@@ -1541,9 +1541,9 @@ fn a64_jit() -> (bool, String) {
     let mk = || { let mut c = Cpu::new(GuestMemory::new()); c.mem.write(0x1000, code); c.rip = 0x1000; c.r[RSP] = 0x80000; c };
     let mut a = mk(); let mut b = mk();
     if let Err(e) = a.run() { return (false, format!("interp: {}", e)); }
-    if let Err(e) = crate::jit_a64::run_a64_emu(&mut b) { return (false, format!("a64: {}", e)); }
+    if let Err(e) = crate::jit_a64::run_a64(&mut b) { return (false, format!("a64: {}", e)); }
     let ok = a.r == b.r && (a.flags & 0xCD5) == (b.flags & 0xCD5) && b.r[0] == 55;
-    if ok { (true, "AArch64 JIT backend (portable): sum 1..10 = 55, flags match x86 interpreter".into()) }
+    if ok { (true, "AArch64 JIT backend (native on ARM64 hosts): sum 1..10 = 55, flags match x86 interpreter".into()) }
     else { (false, format!("a64 rax={} interp rax={} flags a={:#x} i={:#x}", b.r[0], a.r[0], b.flags & 0xCD5, a.flags & 0xCD5)) }
 }
 
